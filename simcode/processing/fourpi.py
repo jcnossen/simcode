@@ -74,16 +74,69 @@ def context(c):
     if f.get('intensity_net'):
         from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
         int_net, int_meta = load_fourpi_intensity_net(f['intensity_net'], dev=dev)
-        print(f"{c['name']}: loaded 4Pi intensity net {int_meta['arch']} from {f['intensity_net']}", flush=True)
+        mode_tag = 'WLS-free' if getattr(int_net, 'wls_free', False) else 'WLS'
+        print(f"{c['name']}: loaded 4Pi intensity net {int_meta['arch']} ({mode_tag}) from {f['intensity_net']}", flush=True)
+        if getattr(int_net, 'wls_free', False) and f.get('use_wcan_lut', False):
+            sv.build_wcan_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))
     M = dict(bg_start='auto', psf=f['psf'], psf_use=use, intensity_net=f.get('intensity_net'))
     return dict(A=A, J=J, int_net=int_net, meta=M, calib=load_scale(cal) if cal else None, stacked=(A.window == 4 * T),
                 pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000)
 
 
+class _DiskStream:
+    """Stream large per-candidate arrays to temporary files and memory-map them back to avoid host RAM OOM."""
+
+    def __init__(self, tmp_dir, prefix, disk_keys):
+        self.tmp_dir = tmp_dir
+        self.prefix = prefix
+        self.disk_keys = set(disk_keys)
+        self.fps = {}
+        self.meta = {}
+        self.paths = []
+        os.makedirs(tmp_dir, exist_ok=True)
+
+    def append(self, k, arr):
+        arr = np.ascontiguousarray(arr)
+        if k not in self.fps:
+            p = os.path.join(self.tmp_dir, f'{self.prefix}_{k}.bin')
+            self.paths.append(p)
+            self.fps[k] = open(p, 'wb')
+            self.meta[k] = [arr.dtype, arr.shape[1:], 0]
+        self.fps[k].write(arr.tobytes())
+        self.meta[k][2] += arr.shape[0]
+
+    def finalize(self):
+        out = {}
+        for k, fp in self.fps.items():
+            fp.close()
+            dt, tail, n = self.meta[k]
+            p = os.path.join(self.tmp_dir, f'{self.prefix}_{k}.bin')
+            out[k] = np.memmap(p, dtype=dt, mode='r', shape=(n, *tail)) if n > 0 else np.zeros((0, *tail), dtype=dt)
+        self.fps.clear()
+        return out
+
+    def cleanup(self):
+        for fp in self.fps.values():
+            try:
+                fp.close()
+            except OSError:
+                pass
+        self.fps.clear()
+        for p in self.paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        self.paths.clear()
+
+
 def process_file(rd, fr, ctx, a, fi, nfr):
-    """Run unified DetectorNet + FourPiJointIntensitySolve + pattern/phase + FourPiSolve on one 4Pi file."""
+    """Run unified DetectorNet + (WLS-free FourPiIntensityUNet OR FourPiJointIntensitySolve) + pattern/phase + FourPiSolve."""
     from simcode.intensity_solve import templates as PI, fourpi as J4
     A, J, calib, stacked = ctx['A'], ctx['J'], ctx['calib'], ctx['stacked']
+    int_net = ctx.get('int_net')
+    wls_free = bool(int_net is not None and getattr(int_net, 'wls_free', False))
+    sv = ctx['sv']
     P, XLIM, H, W, C = fr.P, fr.xlim, fr.H, fr.W, fr.C
     if P != J.P:
         raise ValueError(f'fourpi.patch {P} != FourPiJointIntensitySolve patch {J.P}')
@@ -91,90 +144,155 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     p_nb = getattr(a, 'p_nb', 0.3); jb = int(getattr(a, 'joint_batch', 4))
     plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
     pf = Prefetch(rd, plan)
-    field = getattr(J, 'solve_mode', 'local') == 'field'
-    if field:
+    field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
+    if wls_free:
+        keys = ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'Wsum', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
+    elif field:
         keys = ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'Wq', 'Wscale', 'Wsum', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
     else:
         keys = ('w', 'cx', 'cy', 'doff', 'img', 'bt', 'Wp', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc',
                 'nb_dxy', 'nb_z', 'nb_doff', 'nb_shift', 'nb_have')
-    acc = {k: [] for k in keys}
+    tmp_dir = os.environ.get('FOURPI_TMP_DIR') or getattr(a, 'tmp_dir', None)
+    disk_keys = ('Wq', 'img', 'bt', 'Wp') if (tmp_dir and not wls_free) else ()
+    dstream = _DiskStream(tmp_dir, f'{a.cell}_{fi}_{os.getpid()}', disk_keys) if disk_keys else None
+    acc = {k: [] for k in keys if k not in disk_keys}
     grids = fr.native_grids()
+    luts_use = [J.lut] if getattr(J, 'luts_angle', None) is None else list(J.luts_angle)
     t0 = time.time()
-    for a0, a1 in plan:
-        raw = pf.read(a0, a1)
-        with torch.no_grad():
-            E = fr.to_e(raw); nW = E.shape[0] // T
-            if nW == 0:
-                continue
-            En = E[:nW * T].reshape(nW, T, C, H, W)
-            for s0 in range(0, nW, jb):
-                Eb = En[s0:s0 + jb]; nb = len(Eb)
-                X = Eb.reshape(nb * T, C, H, W)
-                Rf = fr.registered_stack(X).reshape(nb, T * C, H, W) if stacked else fr.registered_sum(X).reshape(nb, T, H, W)
-                out = A(Rf)
-                r = PI.calibrated_rows(out, A, p_nb, calib)
-                if not len(r['p']):
+    try:
+        for a0, a1 in plan:
+            raw = pf.read(a0, a1)
+            with torch.no_grad():
+                E = fr.to_e(raw); nW = E.shape[0] // T
+                if nW == 0:
                     continue
-                b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
-                cx = torch.round(x).long().clamp(0, W - 1); cy = torch.round(y).long().clamp(0, H - 1)
-                _, ctr, doff = fr.native_centres(cy, cx)
-                det = dict(b=b, x=x, y=y, dxy=torch.stack([x - cx.float(), y - cy.float()], 1), z=r['z'].float(), ctr=ctr.long(), doff=doff,
-                           p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
-                b0 = J4.bg_start(A, out, grids[None].expand(nb, -1, -1, -1, -1), Eb, stacked, mode=ctx['meta'].get('bg_start', 'auto'))
-                o = J(Eb, b0, det)
-                if ctx.get('int_net') is not None:
-                    o = ctx['int_net'].refine_out(o, det)
-                dd = nn_dist(b, cx, cy)
-                valid = o['patches']['valid'].reshape(len(b), -1).all(1)
-                kp = ((det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1) & valid
-                      & (o['Y'][..., 0].sum((1, 2)) >= a.min_photons))
-                k = torch.nonzero(kp)[:, 0]
-                if not len(k):
-                    continue
-                sig = torch.stack([det['sx'], det['sy'], det['sz']], 1).clamp(min=1e-6)
-                common = (('w', b + s0 + a0 // T), ('cx', cx), ('cy', cy), ('doff', doff), ('ah', o['a_head']), ('dxy', det['dxy']), ('z', det['z']),
-                          ('ls', sig.log()), ('I', o['Y'][..., 0].sum(2)), ('pdet', det['p']), ('nn', dd), ('bgc', o['bt'].mean((1, 3))))
-                if field:
-                    Wx = o['W'] if o['W'].dim() == 6 else o['W'][:, None].expand(-1, T, -1, -1, -1, -1)
-                    Wsx = o['Wsum'] if o['Wsum'].dim() == 4 else o['Wsum'][:, None].expand(-1, T, -1, -1)
-                    wsc = Wx.abs().amax((-1, -2)).clamp(min=1e-30)
-                    vals = common + (('Y', o['Y']), ('Lb', o['Lb']), ('Wq', (Wx / wsc[..., None, None]).half()), ('Wscale', wsc), ('Wsum', Wsx))
-                else:
-                    rec = J4.neighbour_record(det, o['nbr'])
-                    vals = common + (('img', o['patches']['y'].half()), ('bt', o['bt'].half()), ('Wp', o['Wp'].half()),
-                                     *[(kk, rec[kk]) for kk in ('nb_dxy', 'nb_z', 'nb_doff', 'nb_shift', 'nb_have')])
-                for kk, v in vals:
-                    acc[kk].append(v[k].cpu().numpy())
-    pf.close()
-    R = {k: np.concatenate(v) if v else np.zeros(0) for k, v in acc.items()}; del acc
-    n = len(R['w'])
-    tA = time.time() - t0
-    mem = sum(R[k].nbytes for k in (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))) / 1e9
-    print(f'{a.cell} {fi}: {n} candidates ({n / max(nfr // T, 1):.1f} per window), patches {mem:.2f} GB in RAM, read + detector + intensity_solve {tA:.0f}s', flush=True)
+                En = E[:nW * T].reshape(nW, T, C, H, W)
+                for s0 in range(0, nW, jb):
+                    Eb = En[s0:s0 + jb]; nb = len(Eb)
+                    X = Eb.reshape(nb * T, C, H, W)
+                    Rf = fr.registered_stack(X).reshape(nb, T * C, H, W) if stacked else fr.registered_sum(X).reshape(nb, T, H, W)
+                    out = A(Rf)
+                    r = PI.calibrated_rows(out, A, p_nb, calib)
+                    if not len(r['p']):
+                        continue
+                    b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
+                    cx = torch.round(x).long().clamp(0, W - 1); cy = torch.round(y).long().clamp(0, H - 1)
+                    _, ctr, doff = fr.native_centres(cy, cx)
+                    det = dict(b=b, x=x, y=y, dxy=torch.stack([x - cx.float(), y - cy.float()], 1), z=r['z'].float(), ctr=ctr.long(), doff=doff,
+                               p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
+                    dd = nn_dist(b, cx, cy)
+                    if wls_free:
+                        pre = (det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1)
+                        kp_idx = torch.nonzero(pre)[:, 0]
+                        if not len(kp_idx):
+                            continue
+                        det_t = {kk: vv[kp_idx] for kk, vv in det.items()}
+                        o = int_net(Eb, det_t, out[:, 0, 0], luts_use, cand=det, coh=1.0, ang=sv.ang, vread=J.vread)
+                        valid = o['valid'].reshape(len(kp_idx), -1).all(1)
+                        kp2 = valid & (o['Y'][..., 0].sum((1, 2)) >= a.min_photons)
+                        k = torch.nonzero(kp2)[:, 0]
+                        if not len(k):
+                            continue
+                        b_t, cx_t, cy_t, doff_t, dd_t = det_t['b'], cx[kp_idx], cy[kp_idx], det_t['doff'], dd[kp_idx]
+                        sig = torch.stack([det_t['sx'], det_t['sy'], det_t['sz']], 1).clamp(min=1e-6)
+                        # Map per-angle Wsum [n, nA, C, K] -> per-frame [n, T, C, K]
+                        ang_idx = [0 if o['Wsum'].shape[1] == 1 else ag for ag in sv.ang]
+                        Wsx = o['Wsum'][:, ang_idx]
+                        ah = torch.zeros(len(kp_idx), T + C * int_net.K, device=dev)
+                        vals = (('w', b_t + s0 + a0 // T), ('cx', cx_t), ('cy', cy_t), ('doff', doff_t), ('ah', ah),
+                                ('dxy', det_t['dxy']), ('z', det_t['z']), ('ls', sig.log()), ('I', o['Y'][..., 0].sum(2)),
+                                ('pdet', det_t['p']), ('nn', dd_t), ('bgc', o['b0'].mean(1)),
+                                ('Y', o['Y']), ('Lb', o['Lb']), ('Wsum', Wsx))
+                    else:
+                        b0 = J4.bg_start(A, out, grids[None].expand(nb, -1, -1, -1, -1), Eb, stacked, mode=ctx['meta'].get('bg_start', 'auto'))
+                        o = J(Eb, b0, det)
+                        if int_net is not None:
+                            o = int_net.refine_out(o, det)
+                        valid = o['patches']['valid'].reshape(len(b), -1).all(1)
+                        kp = ((det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1) & valid
+                              & (o['Y'][..., 0].sum((1, 2)) >= a.min_photons))
+                        k = torch.nonzero(kp)[:, 0]
+                        if not len(k):
+                            continue
+                        sig = torch.stack([det['sx'], det['sy'], det['sz']], 1).clamp(min=1e-6)
+                        common = (('w', b + s0 + a0 // T), ('cx', cx), ('cy', cy), ('doff', doff), ('ah', o['a_head']), ('dxy', det['dxy']), ('z', det['z']),
+                                  ('ls', sig.log()), ('I', o['Y'][..., 0].sum(2)), ('pdet', det['p']), ('nn', dd), ('bgc', o['bt'].mean((1, 3))))
+                        if field:
+                            Wx = o['W'] if o['W'].dim() == 6 else o['W'][:, None].expand(-1, T, -1, -1, -1, -1)
+                            Wsx = o['Wsum'] if o['Wsum'].dim() == 4 else o['Wsum'][:, None].expand(-1, T, -1, -1)
+                            wsc = Wx.abs().amax((-1, -2)).clamp(min=1e-30)
+                            vals = common + (('Y', o['Y']), ('Lb', o['Lb']), ('Wq', (Wx / wsc[..., None, None]).half()), ('Wscale', wsc), ('Wsum', Wsx))
+                        else:
+                            rec = J4.neighbour_record(det, o['nbr'])
+                            vals = common + (('img', o['patches']['y'].half()), ('bt', o['bt'].half()), ('Wp', o['Wp'].half()),
+                                             *[(kk, rec[kk]) for kk in ('nb_dxy', 'nb_z', 'nb_doff', 'nb_shift', 'nb_have')])
+                    for kk, v in vals:
+                        arr = v[k].cpu().numpy()
+                        if dstream is not None and kk in dstream.disk_keys:
+                            dstream.append(kk, arr)
+                        else:
+                            acc[kk].append(arr)
+        pf.close()
+        R = {k: np.concatenate(v) if v else np.zeros(0) for k, v in acc.items()}; del acc
+        if dstream is not None:
+            R.update(dstream.finalize())
+        n = len(R['w'])
+        tA = time.time() - t0
+        mem_keys = ('Y', 'Lb', 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
+        mem = sum(R[k].nbytes for k in mem_keys if k in R and k not in disk_keys) / 1e9
+        tag_m = 'WLS-free' if wls_free else ('field' if field else 'local')
+        print(f'{a.cell} {fi}: {n} candidates ({n / max(nfr // T, 1):.1f} per window), {tag_m} {mem:.2f} GB in RAM, read + detector + intensity {tA:.0f}s', flush=True)
 
-    def chunk_out(j):
-        g = lambda k: torch.tensor(R[k][j], device=dev)
-        m = len(j)
-        if field:
-            Wx = g('Wq').float() * g('Wscale')[..., None, None]
-            o = dict(bgc=g('bgc').float(), cs=torch.exp(g('ah').float()).mean(1))
-            return dict(Y=g('Y'), Lb=g('Lb'), dxy=g('dxy').float(), z=g('z').float(), ls=g('ls').float(), W=Wx, Wsum=g('Wsum'),
+        def chunk_out(j):
+            g = lambda k: torch.tensor(np.asarray(R[k][j]), device=dev)
+            m = len(j)
+            if wls_free:
+                dxy_ = g('dxy').float(); z_ = g('z').float()
+                o = dict(bgc=g('bgc').float(), cs=torch.exp(g('ah').float()).mean(1))
+                return dict(Y=g('Y'), Lb=g('Lb'), dxy=dxy_, z=z_, ls=g('ls').float(),
+                            p0=torch.stack([dxy_[:, 0], dxy_[:, 1], z_], 1),
+                            Wsum=g('Wsum'), sb=torch.full((m, 4), a.sb, device=dev)), o
+            if field:
+                Wx = g('Wq').float() * g('Wscale')[..., None, None]
+                o = dict(bgc=g('bgc').float(), cs=torch.exp(g('ah').float()).mean(1))
+                return dict(Y=g('Y'), Lb=g('Lb'), dxy=g('dxy').float(), z=g('z').float(), ls=g('ls').float(), W=Wx, Wsum=g('Wsum'),
+                            sb=torch.full((m, 4), a.sb, device=dev)), o
+            rec = dict(nb_dxy=g('nb_dxy').float(), nb_z=g('nb_z').float(), nb_doff=g('nb_doff').float(), nb_shift=g('nb_shift'), nb_have=g('nb_have'))
+            det, nbr = J4.stored_det(J, g('dxy').float(), g('z').float(), g('doff').float(), rec)
+            with torch.no_grad():
+                o = J.solve_core(det, nbr, g('img').float().reshape(m, T, C, Q), g('bt').float().reshape(m, T, C, Q),
+                                 g('Wp').float().reshape(m, T, C, Q), a_head=g('ah').float())
+            o['bgc'] = g('bgc').float(); o['cs'] = torch.exp(g('ah').float()).mean(1)
+            return dict(Y=o['Y'], Lb=o['Lb'], dxy=det['dxy'], z=det['z'], ls=g('ls').float(), W=o['W'], Wsum=o['Wsum'],
                         sb=torch.full((m, 4), a.sb, device=dev)), o
-        rec = dict(nb_dxy=g('nb_dxy').float(), nb_z=g('nb_z').float(), nb_doff=g('nb_doff').float(), nb_shift=g('nb_shift'), nb_have=g('nb_have'))
-        det, nbr = J4.stored_det(J, g('dxy').float(), g('z').float(), g('doff').float(), rec)
-        with torch.no_grad():
-            o = J.solve_core(det, nbr, g('img').float().reshape(m, T, C, Q), g('bt').float().reshape(m, T, C, Q),
-                             g('Wp').float().reshape(m, T, C, Q), a_head=g('ah').float())
-        o['bgc'] = g('bgc').float(); o['cs'] = torch.exp(g('ah').float()).mean(1)
-        return dict(Y=o['Y'], Lb=o['Lb'], dxy=det['dxy'], z=det['z'], ls=g('ls').float(), W=o['W'], Wsum=o['Wsum'],
-                    sb=torch.full((m, 4), a.sb, device=dev)), o
 
-    return solve_file(R, chunk_out, J.K, ctx, a, fi, nfr, t0, tA, (H, W))
+        K_out = int_net.K if wls_free else J.K
+        return solve_file(R, chunk_out, K_out, ctx, a, fi, nfr, t0, tA, (H, W), wls_free=wls_free)
+    finally:
+        if dstream is not None:
+            # Close memmaps before removing temp files
+            R_local = locals().get('R')
+            if isinstance(R_local, dict):
+                for k in list(dstream.disk_keys):
+                    R_local.pop(k, None)
+            dstream.cleanup()
 
 
-def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None):
+def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None, wls_free=False):
     """Stages B-E of a 4Pi file: pattern estimation, phase field, explicit 4Pi position solve, optional unwrapping."""
     sv, pat0 = ctx['sv'], ctx['pat0']
+    int_net = ctx.get('int_net')
+    wcan_tau = getattr(int_net, 'tau', 0.003) if wls_free else 0.003
+    wcan_ridge = getattr(int_net, 'ridge', 1e-6) if wls_free else 1e-6
+    polish_iters = int(getattr(a, 'polish_iters', 5))
+
+    use_lut = bool(getattr(a, 'use_wcan_lut', False))
+
+    def _run_solve(oo, *args, **kw):
+        if wls_free:
+            return sv.solve_wcan(oo, *args, polish_iters=polish_iters, tau=wcan_tau, ridge=wcan_ridge, use_lut=use_lut, **kw)
+        return sv.solve(oo, *args, **kw)
+
     T = int(a.window); H, W = HW
     n = len(R['w']); cx, cy = R['cx'].astype(np.float64), R['cy'].astype(np.float64)
     I = R['I']; mI = I.mean(1); Tsum = I.sum(1)
@@ -191,8 +309,8 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None):
 
     def _resolve_at(j, z0):
         oo, o = chunk_out(j); jt = torch.tensor(j, device=dev)
-        r = sv.solve(dict(oo, z0=torch.tensor(z0, device=dev, dtype=torch.float32)), Phi0[jt], tdoff[jt], m[jt], psi[jt], mode='on',
-                     iters=a.iters, zstarts=(0.0,))
+        r = _run_solve(dict(oo, z0=torch.tensor(z0, device=dev, dtype=torch.float32)), Phi0[jt], tdoff[jt], m[jt], psi[jt], mode='on',
+                       iters=a.iters, zstarts=(0.0,))
         return {k: v.cpu().numpy() for k, v in r.items()}, o['bgc'].cpu().numpy()
 
     cand = np.nonzero((Tsum > 800) & (R['nn'] > 4))[0]
@@ -201,7 +319,7 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None):
     phi = np.zeros(len(cand)); sphi = np.zeros(len(cand))
     for i in range(0, len(cand), a.batch):
         j = cand[i:i + a.batch]; oo, _ = chunk_out(j); jt = torch.tensor(j, device=dev)
-        rp = sv.solve(oo, torch.zeros(len(j), device=dev), tdoff[jt], m[jt], psi[jt], mode='free', fit_phi=True, iters=a.iters, Lam=a.z_period_um)
+        rp = _run_solve(oo, torch.zeros(len(j), device=dev), tdoff[jt], m[jt], psi[jt], mode='free', fit_phi=True, iters=a.iters, Lam=a.z_period_um)
         phi[i:i + len(j)] = rp['th'][:, -5].cpu().numpy(); sphi[i:i + len(j)] = rp['sig'][:, -5].cpu().numpy()
     gphi = sphi < 0.8
     f, diag = PP.phase_field(Xp[cand, 0], Xp[cand, 1], R['w'][cand], phi, gphi / np.maximum(sphi, 0.05) ** 2, tile=a.tile, tblk=a.tblk, H=H, Wd=W)
@@ -225,12 +343,29 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None):
     for i in range(0, n, a.batch):
         j = np.arange(i, min(i + a.batch, n)); oo, o = chunk_out(j); jt = torch.tensor(j, device=dev)
         arg = (Phi0[jt], tdoff[jt], m[jt], psi[jt])
-        ron = sv.solve(oo, *arg, mode='on', iters=a.iters, Lam=a.z_period_um, zstarts=tuple(a.zstarts))
+        ron = _run_solve(oo, *arg, mode='on', iters=a.iters, Lam=a.z_period_um, zstarts=tuple(a.zstarts))
         if T > 1:
             o2 = dict(oo, z0=ron['th'][:, 2], xy0=ron['th'][:, :2])
-            k1, k2 = kin_starts({'th': torch.cat([ron['th'][:, :3], oo['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)}, m[jt], psi[jt], sv)
-            rk = best_of(sv.solve(o2, *arg, mode='kin', kin0=k1, iters=a.iters, zstarts=(0.0,)),
-                         sv.solve(o2, *arg, mode='kin', kin0=k2, iters=a.iters, zstarts=(0.0,)))
+            k1, _ = kin_starts({'th': torch.cat([ron['th'][:, :3], oo['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)}, m[jt], psi[jt], sv)
+            # Spots with ton <= 0 and toff >= T have zero dq_on/dq_off gradient -> identical to ron; skip mode='kin' on them!
+            ton_def = torch.full((len(j), 1), -0.5, device=dev)
+            toff_def = torch.full((len(j), 1), float(T) + 0.5, device=dev)
+            rk = dict(
+                th=torch.cat([ron['th'][:, :4], ton_def, toff_def, ron['th'][:, 4:]], 1),
+                sig=torch.cat([ron['sig'][:, :4], torch.zeros(len(j), 2, device=dev), ron['sig'][:, 4:]], 1),
+                chi2=ron['chi2'].clone(),
+                obj=ron['obj'].clone(),
+            )
+            need_k = torch.nonzero((k1[:, 1] > 0) | (k1[:, 2] < T))[:, 0]
+            if len(need_k) > 0:
+                o2_k = {kk: (vv[need_k] if torch.is_tensor(vv) else vv) for kk, vv in o2.items()}
+                arg_k = (Phi0[jt][need_k], tdoff[jt][need_k], m[jt][need_k], psi[jt][need_k])
+                rk_sub = _run_solve(o2_k, *arg_k, mode='kin', kin0=k1[need_k], iters=a.iters, zstarts=(0.0,))
+                better = rk_sub['obj'] < rk['obj'][need_k]
+                if bool(better.any()):
+                    idx_b = need_k[better]
+                    for kk in ('th', 'sig', 'chi2', 'obj'):
+                        rk[kk][idx_b] = rk_sub[kk][better]
         else:
             nan = torch.full((len(j),), float('nan'), device=dev)
             rk = dict(th=torch.cat([ron['th'][:, :4], nan[:, None], nan[:, None], ron['th'][:, 4:]], 1), sig=ron['sig'], chi2=nan)

@@ -1,8 +1,8 @@
-"""Self-supervised 12-frame real-data refinement of 4Pi intensity networks (FourPiIntensityUNet / FourPiResidWLSNet).
+"""Self-supervised 12-frame real-data refinement of WLS-based 4Pi intensity networks (FourPiIntensityUNet_WLS / FourPiResidWLSNet).
 
 Exploits emitters in real 4Pi NPC movies that remain ON across 4 consecutive T-frame SIM cycles (C0, C1, C2, C3):
   - Cycles A = C1 and B = C2 are strictly interior (no blinking on/off edges) and have ZERO overlapping frames,
-    so both frozen 4Pi DetectorNet and FourPiIntensityUNet see independent shot/read noise and independent
+    so both frozen 4Pi DetectorNet and FourPiIntensityUNet_WLS see independent shot/read noise and independent
     neighbor blinking on the exact same physical 3D molecule.
   - A fast, exact 1-step Implicit Function Theorem (IFT) differentiable 3D 4Pi-SIMFLUX solver (`diff_fourpi_xyz`)
     maps (Y, Lb) -> (x, y, z, cov_xyz) for cycle A and cycle B separately, matching FourPiSolve bit-for-bit in
@@ -663,7 +663,7 @@ def main(argv=None):
     px_nm = float(ctx['px_nm'])
     z_period_um = float(c_proc['fourpi']['z_period_um'])
 
-    # Load starting FourPiIntensityUNet weights
+    # Load starting WLS 4Pi intensity network weights
     net, net_meta = load_fourpi_intensity_net(cfg['init_weights'], dev=dev)
     net.train()
     print(f'[4pi-ref12f] loaded {net_meta["arch"]} from {cfg["init_weights"]} ({sum(p.numel() for p in net.parameters()):,} params)', flush=True)

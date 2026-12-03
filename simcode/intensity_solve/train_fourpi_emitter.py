@@ -1,4 +1,6 @@
-"""Unified trainer for 4Pi intensity networks (FourPiResidWLSNet and FourPiIntensityUNet) on top of a frozen 4Pi DetectorNet.
+"""Unified trainer for WLS-based 4Pi intensity networks (FourPiResidWLSNet and FourPiIntensityUNet_WLS)
+on top of a frozen 4Pi DetectorNet + FourPiJointIntensitySolve.
+(For the WLS-free FourPiIntensityUNet, see simcode.intensity_solve.train_fourpi_direct.)
 
 Usage:
   python -m simcode.intensity_solve.train_fourpi_emitter --config RUN/run.json [--steps N --out DIR]
@@ -149,7 +151,7 @@ def evaluate(net, J, val_data):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Train FourPiResidWLSNet or FourPiIntensityUNet')
+    ap = argparse.ArgumentParser(description='Train WLS-based FourPiResidWLSNet or FourPiIntensityUNet_WLS')
     ap.add_argument('--config', required=True)
     ap.add_argument('--steps', type=int)
     ap.add_argument('--out')
@@ -204,7 +206,7 @@ def main(argv=None):
     cfg['model'] = dict(cfg['model'], T=J.T, C=J.C, K=J.K, P=J.P)
     (out / 'config.resolved.json').write_text(json.dumps(cfg, indent=1))
 
-    net = build_fourpi_intensity_net(arch, **cfg['model']).to(dev)
+    net = build_fourpi_intensity_net(arch, wls_free=False, **cfg['model']).to(dev)
     print(f'[{arch}] params={sum(p.numel() for p in net.parameters()):,} model={cfg["model"]}', flush=True)
 
     S_val = Sim4Pi(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg.get('halo', 0),

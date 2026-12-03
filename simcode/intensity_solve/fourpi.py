@@ -473,6 +473,15 @@ class FourPiJointIntensitySolve(nn.Module):
         return A, r.permute(0, 2, 3, 1)
 
     def field_ls(self, A, r, inverse=True):
+        if A.shape[-1] > 1500 and A.shape[1] > 1:
+            # Slice over independent time frames T to cut peak VRAM 6x on ultra-dense frames (bit-identical)
+            us_l, ainv_l = [], []
+            for t in range(A.shape[1]):
+                ut, ait = self.field_ls(A[:, t:t + 1], r[:, t:t + 1], inverse=inverse)
+                us_l.append(ut)
+                if inverse:
+                    ainv_l.append(ait)
+            return torch.cat(us_l, 1), (torch.cat(ainv_l, 1) if inverse else None)
         d = A.diagonal(dim1=-2, dim2=-1)
         empty = d <= 1e-12 * d.amax(-1, keepdim=True).clamp(min=1e-30)
         A = A + torch.diag_embed(empty.to(A.dtype))
@@ -514,7 +523,10 @@ class FourPiJointIntensitySolve(nn.Module):
         Ap = Ainv.permute(0, 3, 4, 1, 2)
         p5 = lambda X: X.permute(0, 3, 4, 1, 2)
         h = p5(Ap[b[:, None, None], Rexp[:, :, None], R[:, None, :]]) @ g['Bj']
-        h = h + p5(Ap[b[:, None, None], Rexp[:, :, None], Pi[None, None, :]]) @ g['pp'][:, None]
+        lhs_p = p5(Ap[b[:, None, None], Rexp[:, :, None], Pi[None, None, :]])
+        rhs_p = g['pp'][:, None]
+        # Elementwise outer product avoids PyTorch cuBLAS bug on high-density (..., r, 1) @ (..., 1, Q)
+        h = h + (lhs_p * rhs_p if lhs_p.shape[-1] == 1 and rhs_p.shape[-2] == 1 else (lhs_p @ rhs_p))
         pj, pi = g['pj'], g['pi']
         for k0 in range(0, len(pj), chunk):
             sl = slice(k0, k0 + chunk)
@@ -528,6 +540,8 @@ class FourPiJointIntensitySolve(nn.Module):
         return Mp[g['b'][:, None, None], g['Rexp'][:, :, None], g['Rexp'][:, None, :]].permute(0, 3, 4, 1, 2)
 
     def field_gram(self, g, Ainv, M):
+        if M.shape[-1] > 1500 and M.shape[1] > 1:
+            return torch.cat([self.field_gram(g, Ainv[:, t:t + 1], M[:, t:t + 1]) for t in range(M.shape[1])], 1)
         d = M.diagonal(dim1=-2, dim2=-1)
         empty = d <= 1e-12 * d.amax(-1, keepdim=True).clamp(min=1e-30)
         M = M + torch.diag_embed(empty.to(M.dtype))
@@ -547,15 +561,19 @@ class FourPiJointIntensitySolve(nn.Module):
 
     def field_response(self, o, X):
         """Read-outs of an image X [B, T, C, H, W] through the full-field effective windows of every detection -> [n, T, C, K]."""
+        if o.get('Ainv') is None:
+            raise RuntimeError('field_response requires dense Ainv; set J.use_cc = False before calling J(...)')
         g = o['geo']
         _, r = self.field_system(g, o['Vf'], o['Vf'] * X)
         u = (o['Ainv'] @ r[..., None])[..., 0]
         return u.permute(0, 3, 1, 2)[g['b'][:, None], g['Rexp']].permute(0, 2, 3, 1)
 
     def field_chunks(self, b, B):
+        cnt = torch.bincount(b, minlength=B).cpu().numpy() if len(b) else np.zeros(B, int)
+        if getattr(self, 'use_cc', True) and B > 1 and int(cnt.max()) >= 40:
+            return [[w] for w in range(B)]
         budget = float(getattr(self, 'field_mem_gb', 4.0)) * 1e9
         kd = self.Kt + (1 if self.export_flat else 0)
-        cnt = torch.bincount(b, minlength=B).cpu().numpy() if len(b) else np.zeros(B, int)
         cost = 12 * 4 * self.T * self.C * (cnt * kd + 1.0) ** 2
         if cost.sum() <= budget or B == 1:
             return [list(range(B))]
@@ -608,7 +626,265 @@ class FourPiJointIntensitySolve(nn.Module):
         return out
 
     @torch.no_grad()
+    def _forward_field_cc(self, frames, b0, det):
+        """Exact connected-component block Cholesky + rank-1 Schur complement for B=1 dense windows.
+        Mathematically equivalent to dense _forward_field without allocating U x U matrices."""
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        B, T, C, H, W = frames.shape
+        assert B == 1
+        P = self.P
+        Q = P * P
+        dev = frames.device
+        g = self.field_geometry(det, 1, H, W)
+        n, kd = g['n'], g['kd']
+        if n == 0:
+            return self._forward_field_dense(frames, b0, det)
+
+        pj_np = g['pj'].cpu().numpy()
+        pi_np = g['pi'].cpu().numpy()
+        adj = csr_matrix((np.ones(len(pj_np), np.int8), (pj_np, pi_np)), shape=(n, n))
+        nc, labels = connected_components(adj, directed=False)
+        comp_members = [[] for _ in range(nc)]
+        for i_em, lb in enumerate(labels):
+            comp_members[lb].append(i_em)
+
+        buckets = {}
+        for mem in comp_members:
+            m = len(mem)
+            pad = m if m <= 4 else (8 if m <= 8 else (16 if m <= 16 else (32 if m <= 32 else (64 if m <= 64 else m))))
+            buckets.setdefault(pad, []).append(mem)
+
+        em_to_loc = np.zeros((n, 3), dtype=np.int64)
+        bucket_list = []
+        for bid, (pad, grps) in enumerate(sorted(buckets.items())):
+            G_n = len(grps)
+            em_idx = np.full((G_n, pad), -1, dtype=np.int64)
+            for gi, mem in enumerate(grps):
+                for li, e_id in enumerate(mem):
+                    em_idx[gi, li] = e_id
+                    em_to_loc[e_id] = (bid, gi, li)
+            bucket_list.append((pad, G_n, torch.as_tensor(em_idx, device=dev)))
+
+        pair_b = [[] for _ in range(len(bucket_list))]
+        for idx_p, (ej, ei) in enumerate(zip(pj_np, pi_np)):
+            bid, gi, lj = em_to_loc[ej]
+            _, _, li = em_to_loc[ei]
+            pair_b[bid].append((idx_p, gi, lj, li))
+        pair_tensors = []
+        for lst in pair_b:
+            if lst:
+                arr = np.array(lst, dtype=np.int64)
+                pair_tensors.append(tuple(torch.as_tensor(arr[:, k], device=dev) for k in range(4)))
+            else:
+                pair_tensors.append(None)
+
+        Bj = g['Bj'].expand(n, T, C, kd, Q)
+        pp = g['pp'][:, None]
+        b_zero, ctr, Bs = g['b'], g['ctr'], g['Bs']
+        rk = torch.arange(kd, device=dev)
+        rows_loc = self.rows_field()
+
+        def build_blocks(Vf, Rf=None):
+            Vp = gather_patches(Vf, b_zero, ctr, P)[0].reshape(n, T, C, Q)
+            BV = Bj * Vp[:, :, :, None]
+            D_diag = BV @ Bj.transpose(-1, -2)
+            c_em = (BV @ pp.transpose(-1, -2))[..., 0]
+            s_bg = Vf.reshape(T, C, H * W).sum(-1)
+            n_pairs = len(g['pj'])
+            D_off = None
+            if n_pairs:
+                offs = []
+                for k0 in range(0, n_pairs, 1024):
+                    sl = slice(k0, k0 + 1024)
+                    offs.append(BV[g['pj'][sl]] @ Bs[sl].transpose(-1, -2))
+                D_off = torch.cat(offs, 0)
+            D_list = []
+            for bid, (pad, G_n, em_t) in enumerate(bucket_list):
+                mU = pad * kd
+                Db = torch.zeros((G_n, mU, mU, T, C), device=dev, dtype=Vf.dtype)
+                gi_v, li_v = torch.nonzero(em_t >= 0, as_tuple=True)
+                e_v = em_t[gi_v, li_v]
+                r0 = li_v[:, None] * kd + rk[None, :]
+                Db[gi_v[:, None, None], r0[:, :, None], r0[:, None, :]] = D_diag[e_v].permute(0, 3, 4, 1, 2)
+                pt = pair_tensors[bid]
+                if pt is not None:
+                    p_idx, p_gi, p_lj, p_li = pt
+                    rj = p_lj[:, None] * kd + rk[None, :]
+                    ri = p_li[:, None] * kd + rk[None, :]
+                    Db.index_put_((p_gi[:, None, None], rj[:, :, None], ri[:, None, :]),
+                                  D_off[p_idx].permute(0, 3, 4, 1, 2), accumulate=True)
+                D_list.append(Db.permute(0, 3, 4, 1, 2))
+            if Rf is None:
+                return D_list, c_em, s_bg
+            Rp = gather_patches(Rf, b_zero, ctr, P)[0].reshape(n, T, C, Q)
+            r_em = (Bj @ Rp[..., None])[..., 0]
+            r_bg = Rf.reshape(T, C, H * W).sum(-1)
+            return D_list, c_em, s_bg, r_em, r_bg
+
+        def solve_blocks(D_list, c_em, s_bg, r_em, r_bg, need_inv=False):
+            z_em = torch.empty((n, T, C, kd), device=dev, dtype=c_em.dtype)
+            x_em = torch.empty((n, T, C, kd), device=dev, dtype=c_em.dtype)
+            Dinv_list = [] if need_inv else None
+            for bid, (pad, G_n, em_t) in enumerate(bucket_list):
+                Db = D_list[bid]
+                mU = pad * kd
+                gi_v, li_v = torch.nonzero(em_t >= 0, as_tuple=True)
+                e_v = em_t[gi_v, li_v]
+                d = Db.diagonal(dim1=-2, dim2=-1)
+                empty = d <= 1e-12 * d.amax(-1, keepdim=True).clamp(min=1e-30)
+                Db_reg = Db + torch.diag_embed(empty.to(Db.dtype))
+                sc = torch.where(empty, torch.ones_like(d), d).clamp(min=1e-30).rsqrt()
+                As = sc[..., :, None] * Db_reg * sc[..., None, :]
+                rhs = torch.zeros((G_n, pad, kd, T, C, 2), device=dev, dtype=c_em.dtype)
+                rhs[gi_v, li_v, :, :, :, 0] = c_em[e_v].permute(0, 3, 1, 2)
+                rhs[gi_v, li_v, :, :, :, 1] = r_em[e_v].permute(0, 3, 1, 2)
+                rhs = rhs.reshape(G_n, mU, T, C, 2).permute(0, 2, 3, 1, 4)
+                eye = torch.eye(mU, device=dev, dtype=As.dtype)
+                L, info = torch.linalg.cholesky_ex(As + self.ridge * eye)
+                for eps in (1e-5, 1e-4, 1e-3, 1e-2):
+                    bad = (info > 0) | ~torch.isfinite(L).flatten(-2).all(-1)
+                    if not bool(bad.any()):
+                        break
+                    L2, i2 = torch.linalg.cholesky_ex(As + eps * eye)
+                    L = torch.where(bad[..., None, None], L2, L)
+                    info = torch.where(bad, i2, info)
+                sol = torch.cholesky_solve(rhs * sc[..., None], L) * sc[..., None]
+                sol_u = sol.reshape(G_n, T, C, pad, kd, 2)
+                z_em[e_v] = sol_u[gi_v, :, :, li_v, :, 0]
+                x_em[e_v] = sol_u[gi_v, :, :, li_v, :, 1]
+                if need_inv:
+                    Dinv_list.append(sc[..., :, None] * torch.cholesky_inverse(L) * sc[..., None, :])
+            schur = (s_bg * (1.0 + self.ridge) - (c_em * z_em).sum((0, 3))).clamp(min=1e-12)
+            u_bg = (r_bg - (z_em * r_em).sum((0, 3))) / schur
+            u_em = x_em - z_em * u_bg[None, :, :, None]
+            return u_em, u_bg, z_em, schur, Dinv_list
+
+        # Pass 0 IRLS
+        mu = b0.clamp(min=self.eps)
+        u_em0 = None
+        for _ in range(max(1, self.n_irls0)):
+            Vf0 = 1.0 / (mu.clamp(min=self.eps) + self.vread)
+            Dl, ce, sb, re, rb = build_blocks(Vf0, Vf0 * (frames - b0))
+            u_em0, u_bg0, _, _, _ = solve_blocks(Dl, ce, sb, re, rb, need_inv=False)
+            allp0 = (u_em0[..., None] * Bj).sum(3).reshape(n, T, C, P, P)
+            mu = b0 + paint(frames.shape, b_zero, ctr, allp0, dev) + u_bg0[None, :, :, None, None]
+
+        Vf, var_extra, ve_ratio = self._residual_weights(frames, mu)
+        Dl, ce, sb, re, rb = build_blocks(Vf, Vf * (frames - b0))
+        u_em, u_bg, z_em, schur, Dinv_list = solve_blocks(Dl, ce, sb, re, rb, need_inv=True)
+        Y = u_em[..., rows_loc]
+        inv_s = 1.0 / schur
+
+        # Exact effective windows Weff
+        h = torch.zeros((n, T, C, len(rows_loc), Q), device=dev, dtype=Vf.dtype)
+        z_patch = (z_em[..., None] * Bj).sum(3) - 1.0
+        if len(g['pj']):
+            for k0 in range(0, len(g['pj']), 1024):
+                sl = slice(k0, k0 + 1024)
+                z_patch = z_patch.index_add(0, g['pj'][sl], (z_em[g['pi'][sl]][..., None] * Bs[sl]).sum(3))
+        h = h + (z_em[..., rows_loc] * inv_s[None, :, :, None])[..., None] * z_patch[:, :, :, None, :]
+        for bid, (pad, G_n, em_t) in enumerate(bucket_list):
+            Dinv = Dinv_list[bid].reshape(G_n, T, C, pad, kd, pad, kd)
+            gi_v, li_v = torch.nonzero(em_t >= 0, as_tuple=True)
+            e_v = em_t[gi_v, li_v]
+            h[e_v] = h[e_v] + Dinv[gi_v, :, :, li_v, :, li_v, :][..., rows_loc, :] @ Bj[e_v]
+            pt = pair_tensors[bid]
+            if pt is not None:
+                p_idx, p_gi, p_lj, p_li = pt
+                for k0 in range(0, len(p_idx), 1024):
+                    sl = slice(k0, k0 + 1024)
+                    D_pair = Dinv[p_gi[sl], :, :, p_lj[sl], :, p_li[sl], :][..., rows_loc, :]
+                    h = h.index_add(0, g['pj'][p_idx[sl]], D_pair @ Bs[p_idx[sl]])
+        Vp = gather_patches(Vf, b_zero, ctr, P)[0].reshape(n, T, C, Q)
+        Weff = h * Vp[:, :, :, None]
+
+        # Exact model1, own, and guaranteed-PSD block-Cholesky sandwich S
+        own = (u_em[..., :self.Kt, None] * Bj[..., :self.Kt, :]).sum(3).reshape(n, T, C, P, P)
+        allp = (u_em[..., None] * Bj).sum(3).reshape(n, T, C, P, P)
+        mu1f = b0 + paint(frames.shape, b_zero, ctr, allp, dev) + u_bg[None, :, :, None, None]
+        Vf_var = mu1f.clamp(min=self.eps) + self.vread + var_extra.expand_as(frames)
+        Ml, mc, ms = build_blocks(Vf * Vf * Vf_var)
+
+        w_em = torch.empty_like(z_em)
+        dw_em = torch.empty_like(z_em)
+        S = torch.empty((n, T, C, len(rows_loc), len(rows_loc)), device=dev, dtype=Vf.dtype)
+        for bid, (pad, G_n, em_t) in enumerate(bucket_list):
+            Mb = Ml[bid]
+            Dinv = Dinv_list[bid]
+            mU = pad * kd
+            gi_v, li_v = torch.nonzero(em_t >= 0, as_tuple=True)
+            e_v = em_t[gi_v, li_v]
+            zb = torch.zeros((G_n, pad, kd, T, C), device=dev, dtype=Vf.dtype)
+            zb[gi_v, li_v] = z_em[e_v].permute(0, 3, 1, 2)
+            zb = zb.reshape(G_n, mU, T, C).permute(0, 2, 3, 1)
+            cb = torch.zeros((G_n, pad, kd, T, C), device=dev, dtype=Vf.dtype)
+            cb[gi_v, li_v] = mc[e_v].permute(0, 3, 1, 2)
+            cb = cb.reshape(G_n, mU, T, C).permute(0, 2, 3, 1)
+            wb = (Mb @ zb[..., None])[..., 0] - cb
+            dwb = (Dinv @ wb[..., None])[..., 0]
+            w_em[e_v] = wb.reshape(G_n, T, C, pad, kd)[gi_v, :, :, li_v, :]
+            dw_em[e_v] = dwb.reshape(G_n, T, C, pad, kd)[gi_v, :, :, li_v, :]
+            # Guaranteed-PSD bucket sandwich: X = L_M^T @ (sc_M * Dinv), S_i = X_i^T @ X_i
+            dm = Mb.diagonal(dim1=-2, dim2=-1)
+            em_m = dm <= 1e-12 * dm.amax(-1, keepdim=True).clamp(min=1e-30)
+            Mb_reg = Mb + torch.diag_embed(em_m.to(Mb.dtype))
+            sc_m = torch.where(em_m, torch.ones_like(dm), dm).clamp(min=1e-30).sqrt()
+            Ms = Mb_reg / (sc_m[..., :, None] * sc_m[..., None, :])
+            eye_m = torch.eye(mU, device=dev, dtype=Ms.dtype)
+            Lm, im = torch.linalg.cholesky_ex(Ms + 1e-7 * eye_m)
+            for eps in (1e-6, 1e-5, 1e-4, 1e-3):
+                bad = (im > 0) | ~torch.isfinite(Lm).flatten(-2).all(-1)
+                if not bool(bad.any()):
+                    break
+                L2, i2 = torch.linalg.cholesky_ex(Ms + eps * eye_m)
+                Lm = torch.where(bad[..., None, None], L2, Lm)
+                im = torch.where(bad, i2, im)
+            Xb = Lm.transpose(-1, -2) @ (sc_m[..., :, None] * Dinv)           # [G_n, T, C, mU, mU]
+            Xb_u = Xb.reshape(G_n, T, C, mU, pad, kd)
+            Xe = Xb_u[gi_v, :, :, :, li_v][..., rows_loc]                     # [nv, T, C, mU, K]
+            S[e_v] = Xe.transpose(-1, -2) @ Xe
+
+        w_bg = (mc * z_em).sum((0, 3)) - ms
+        q = ((z_em * w_em).sum((0, 3)) - w_bg).clamp(min=0.0)
+        zi = z_em[..., rows_loc]
+        dwi = dw_em[..., rows_loc]
+        S = (S
+             + inv_s[None, :, :, None, None] * (dwi[..., :, None] * zi[..., None, :] + zi[..., :, None] * dwi[..., None, :])
+             + (q * inv_s * inv_s)[None, :, :, None, None] * (zi[..., :, None] * zi[..., None, :]))
+        S = 0.5 * (S + S.transpose(-1, -2))
+        S = S + 1e-6 * torch.diag_embed(S.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12))
+        L0 = chol_robust(S)
+
+        yq, valid = gather_patches(frames, b_zero, ctr, P)
+        mu1 = gather_patches(mu1f, b_zero, ctr, P)[0].reshape(n, T, C, Q)
+        btp = gather_patches(b0, b_zero, ctr, P)[0].reshape(n, T, C, Q)
+        cnt = torch.bincount(g['pj'], minlength=n) if len(g['pj']) else torch.zeros(n, dtype=torch.long, device=dev)
+        nbr = (torch.where(torch.arange(self.M, device=dev)[None] < cnt[:, None].clamp(max=self.M), 0, -1)
+               if self.M else torch.full((n, 0), -1, dtype=torch.long, device=dev))
+        ownq = own.reshape(n, T, C, Q)
+        Wx, Wsx = Weff.reshape(n, T, C, self.K, P, P), Weff.sum(-1)
+        if g['Bt'].shape[1] == 1:
+            Wx, Wsx = Wx[:, 0], Wsx[:, 0]
+        return dict(
+            Y=Y, W=Wx, Wsum=Wsx, S=S, L0=L0, Lb=L0,
+            a_head=torch.zeros(n, T + C * self.K, device=dev),
+            Bt=g['Bt'], own=ownq, mu1=mu1, bt=btp, Wp=Vp, bgmap=b0, nbr=nbr,
+            Y0=u_em0[..., :1],
+            patches=dict(y=yq, valid=valid), geo=g, Ainv=None, Vf=Vf,
+            n_unknowns=g['U'], n_pairs=len(g['pj']),
+            var_extra=var_extra, ve_ratio=ve_ratio,
+        )
+
+    @torch.no_grad()
     def _forward_field(self, frames, b0, det):
+        if frames.shape[0] == 1 and len(det['b']) >= 40 and getattr(self, 'use_cc', True) and not getattr(self, 'field_diag', False):
+            return self._forward_field_cc(frames, b0, det)
+        return self._forward_field_dense(frames, b0, det)
+
+    @torch.no_grad()
+    def _forward_field_dense(self, frames, b0, det):
         B, T, C, H, W = frames.shape
         P = self.P
         Q = P * P
@@ -657,14 +933,80 @@ class FourPiJointIntensitySolve(nn.Module):
 
 
 # ------------------------------------------------------------------------------------------------ helpers
+def canonical_basis_and_W(luts, pos_c, coh=1.0, tau=0.003, ridge=1e-6):
+    """Single-emitter K=7 basis B [n, nA, 4, 7, Q] and biorthogonal readout W_can [n, nA, 4, 7, Q]
+    at per-channel positions pos_c [n, 4, 3] = (off_x + doff_x, off_y + doff_y, z).
+
+    Matches FourPiJointIntensitySolve.templates conventions:
+      - z clamped to [-0.58, 0.58] um,
+      - [inc, cr, ci, dx, dy, 0.1 * dz] normalized by s = sum_px(inc) per channel so Y[..., 0] is in
+        channel photons (and Y[..., 0].sum(2) is total photons across all 4 channels),
+      - basis vector 6 is flat 1.0, so W_can @ B^T == I_7 identically (exact constant-bg invariance on k=0..5).
+    Depends ONLY on the single emitter's own position (zero neighbors, zero WLS, tiny 7x7 solve).
+    """
+    n = pos_c.shape[0]
+    dev = pos_c.device
+    nA = len(luts)
+    P = luts[0].spline.roisize
+    Q = P * P
+    K = 7
+    eye = torch.eye(K, device=dev, dtype=torch.float32)
+    B_list, W_list = [], []
+    pos_cl = torch.stack([pos_c[..., 0], pos_c[..., 1], pos_c[..., 2].clamp(-0.58, 0.58)], -1).float()
+    pos_q = pos_cl[:, :, None, :]                                             # [n, 4, 1, 3]
+    for lut in luts:
+        Sp = lut.spline
+        idx = Sp.spline_index.T[None]                                         # [1, 4, 3]
+        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+            v, gx, gy, gz = Sp.evaluate_splines(pos_q, idx, True)             # [n, 4, 3, P, P]
+        inc_raw = v[:, :, 0].reshape(n, 4, Q)
+        s = inc_raw.sum(-1, keepdim=True).clamp(min=1e-6)                     # [n, 4, 1]
+        inc = inc_raw / s
+        cr = v[:, :, 1].reshape(n, 4, Q) * (float(coh) / s)
+        ci = v[:, :, 2].reshape(n, 4, Q) * (float(coh) / s)
+        dx = gx[:, :, 0].reshape(n, 4, Q) / s
+        dy = gy[:, :, 0].reshape(n, 4, Q) / s
+        dz = 0.1 * gz[:, :, 0].reshape(n, 4, Q) / s
+        one = torch.ones_like(inc)
+        B = torch.stack([inc, cr, ci, dx, dy, dz, one], 2)                    # [n, 4, 7, Q]
+        V0 = 1.0 / (inc_raw.clamp(min=0.0) + float(tau))                      # [n, 4, Q]
+        BV = B * V0[:, :, None, :]
+        G = BV @ B.transpose(-1, -2)                                          # [n, 4, 7, 7]
+        d = G.diagonal(dim1=-2, dim2=-1).clamp(min=1e-30)
+        sc = d.rsqrt()
+        Gs = sc[..., :, None] * G * sc[..., None, :]
+        L, info = torch.linalg.cholesky_ex(Gs + ridge * eye)
+        for eps in (1e-5, 1e-4, 1e-3, 1e-2):
+            bad = (info > 0) | ~torch.isfinite(L).flatten(-2).all(-1)
+            if not bool(bad.any()):
+                break
+            L2, i2 = torch.linalg.cholesky_ex(Gs + eps * eye)
+            L = torch.where(bad[..., None, None], L2, L)
+            info = torch.where(bad, i2, info)
+        Ginv = sc[..., :, None] * torch.cholesky_inverse(L) * sc[..., None, :]
+        W_can = Ginv @ BV                                                     # [n, 4, 7, Q]
+        B_list.append(B)
+        W_list.append(W_can)
+    return torch.stack(B_list, 1), torch.stack(W_list, 1)                     # [n, nA, 4, 7, Q]
+
+
 def project(W, img):
     """Apply effective windows W ([n, T, C, K, P, P] or frame-shared [n, C, K, P, P]) to img [n, T, C, P, P] -> [n, T, C, K]."""
     return torch.einsum('nckpq,ntcpq->ntck', W, img) if W.dim() == 5 else torch.einsum('ntckpq,ntcpq->ntck', W, img)
 
 
 def block_nll(r, Lb):
-    """Gaussian NLL of r [n, T, C, K] under block-Cholesky Lb [n, T, C, K, K] -> nll [n], whitened z [n, T, C, K]."""
-    z = torch.linalg.solve_triangular(Lb, r[..., None], upper=False)[..., 0]
+    """Gaussian NLL of r [n, T, C, K] under block-Cholesky Lb [n, T, C, K, K] -> nll [n], whitened z [n, T, C, K].
+    Uses explicit forward substitution (matching simcode.intensity_solve.templates.forward_subst) so backward
+    does not invoke PyTorch's Triton bmm_outer_product kernel (which requires ptxas on PATH)."""
+    K = r.shape[-1]
+    zs = []
+    for k in range(K):
+        s = r[..., k]
+        if k:
+            s = s - (Lb[..., k, :k] * torch.stack(zs, -1)).sum(-1)
+        zs.append(s / Lb[..., k, k].clamp(min=1e-12))
+    z = torch.stack(zs, -1)
     ld = torch.log(Lb.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12)).sum(-1)
     return (0.5 * z.pow(2).sum(-1) + ld).sum((1, 2)), z
 
