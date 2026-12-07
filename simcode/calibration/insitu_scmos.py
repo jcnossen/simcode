@@ -39,6 +39,13 @@ def _box_blur(x, k=9):
     return F.avg_pool2d(y, k, stride=1)[0]
 
 
+def _box_blur_1d_x(x, k=9):
+    """Reflect-padded 1D box blur along the last (column x) axis."""
+    p = k // 2
+    y = F.pad(x, (p, p), mode='reflect')
+    return F.avg_pool1d(y.reshape(-1, 1, y.shape[-1]), k, stride=1).reshape(x.shape)
+
+
 def _pearson(a, b, mask=None):
     """Pearson correlation between two arrays over optional boolean mask."""
     if mask is not None:
@@ -102,6 +109,9 @@ class ScmosStreamingAccum:
         else:
             self.o0_map = torch.full((C, H, W), float(o0), device=self.dev, dtype=torch.float32)
         self.o0_scalar = float(self.o0_map.mean().item())
+        # Per-pixel lag-T noise scale [C, H, W] initialized lazily on the first background chunk
+        # via robust MAD so high-RN pixels (4-15 e-) are never tail-clipped by scalar sigma_bg.
+        self.sigma_d_map = None
         self.halves = (_HalfStats(C, H, W, self.n_bins, self.dev),
                        _HalfStats(C, H, W, self.n_bins, self.dev))
 
@@ -117,14 +127,27 @@ class ScmosStreamingAccum:
         # Clip extreme single-frame cosmic/hot outliers relative to baseline offset + mild bg
         sigma_bg = math.sqrt(max(self.v0 + self.a0 * self.a0 * 2.0, 1e-6))
         y = raw_adu.float()
-        ok_y = free & ((y - self.o0_map[None]).abs() < max(12.0 * sigma_bg, 60.0))
+
+        L = self.lag
+        if self.sigma_d_map is None and raw_adu.shape[0] > L:
+            # Estimate per-pixel lag-T robust scale (MAD / 0.6745 / sqrt(2)) on first chunk
+            d0 = (y[L:] - y[:-L]).abs()
+            free_d0 = free[L:] & free[:-L]
+            d0_nan = torch.where(free_d0, d0, torch.full_like(d0, float('nan')))
+            mad_d = torch.nanmedian(d0_nan, dim=0).values  # [C, H, W]
+            sig_pix = (1.4826 / math.sqrt(2.0)) * torch.where(torch.isfinite(mad_d), mad_d, torch.full_like(mad_d, sigma_bg))
+            self.sigma_d_map = sig_pix.clamp(min=sigma_bg, max=max(25.0 * self.a0, 10.0 * sigma_bg))
+
+        sig_map = self.sigma_d_map if self.sigma_d_map is not None else y.new_full((self.C, self.H, self.W), sigma_bg)
+        y_lim = torch.clamp(12.0 * sig_map, min=max(60.0, 15.0 * self.a0))
+        ok_y = free & ((y - self.o0_map[None]).abs() < y_lim[None])
         st.bg_n.add_(ok_y.sum(0, dtype=torch.float64))
         st.bg_sum_y.add_(torch.where(ok_y, y, y.new_zeros(())).sum(0, dtype=torch.float64))
 
-        L = self.lag
         if raw_adu.shape[0] > L:
             d = y[L:] - y[:-L]
-            ok_d = ok_y[L:] & ok_y[:-L] & (d.abs() < self.clip_diff_sig * math.sqrt(2.0) * sigma_bg)
+            d_lim = (self.clip_diff_sig * math.sqrt(2.0)) * sig_map
+            ok_d = ok_y[L:] & ok_y[:-L] & (d.abs() < d_lim[None])
             st.diff_n.add_(ok_d.sum(0, dtype=torch.float64))
             st.diff_sum_d2.add_(torch.where(ok_d, 0.5 * d * d, d.new_zeros(())).sum(0, dtype=torch.float64))
 
@@ -185,7 +208,8 @@ class ScmosStreamingAccum:
 
 
 def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
-                       ptc_weight=1.0, highpass_pix_gain=False, blur_k=9, n_iters=60):
+                       ptc_weight=1.0, highpass_col_gain=True, highpass_pix_gain=True,
+                       blur_k=9, n_iters=60):
     """Fit hierarchical Empirical-Bayes sCMOS maps from one _HalfStats object."""
     dev = st.bg_n.device
     C, H, W = st.bg_n.shape
@@ -198,16 +222,39 @@ def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
     offset_adu = (o0_scalar + fpn_o).float()
     bg_e = ((smooth_y - o0_scalar) / max(a0, 1e-6)).clamp(min=0.0)
 
-    # 2. Per-pixel read noise from lag-T difference variance minus background shot noise
+    # 2. Per-pixel read noise from lag-T difference variance minus background shot noise.
+    #    Keep decoupled from fitted gain a_fit so spatial PSF/density bias cannot distort RN.
     diff_n = st.diff_n.clamp(min=1.0)
     var_bg = torch.where(st.diff_n > 20, st.diff_sum_d2 / diff_n, torch.full_like(diff_n, v0))
     rn2_adu = (var_bg - (a0 * a0) * bg_e).clamp(min=0.05 * v0)
+    rn_e = (rn2_adu.sqrt() / max(a0, 1e-6)).float()
 
     # 3. Hierarchical Empirical Bayes for log(a_p) = log(a0) + d_col[C,1,W] + d_pix[C,H,W]
     #    using exact mean-PRNU quadratic term + optional binned PTC Gaussian NLL
     S_ws2 = st.S_ws2
     S_wsy = st.S_wsy
+    has_patches = bool((S_ws2.sum() > 1e-6) or (st.bin_n.sum() > 0))
     a_mle_mean = torch.where(S_ws2 > 1e-6, S_wsy / S_ws2.clamp(min=1e-6), torch.full_like(S_ws2, a0))
+
+    log_a0 = math.log(max(a0, 1e-6))
+    if not has_patches:
+        z_col = torch.zeros(C, W, device=dev, dtype=torch.float32)
+        z_pix = torch.zeros(C, H, W, device=dev, dtype=torch.float32)
+        g0_f = float(1.0 / max(a0, 1e-6))
+        return dict(
+            offset_adu=offset_adu.cpu().numpy(),
+            gain_e_per_adu=np.full((C, H, W), g0_f, dtype=np.float32),
+            col_gain_e_per_adu=np.full((C, W), g0_f, dtype=np.float32),
+            col_gain_ptc_e_per_adu=np.full((C, W), g0_f, dtype=np.float32),
+            readnoise_e=rn_e.cpu().numpy(),
+            rn2_adu=rn2_adu.float().cpu().numpy(),
+            bg_e=bg_e.float().cpu().numpy(),
+            hit_count=st.S_n.float().cpu().numpy(),
+            bg_count=st.bg_n.float().cpu().numpy(),
+            a_mle_mean=a_mle_mean.float().cpu().numpy(),
+            d_col=z_col.cpu().numpy(),
+            d_pix=z_pix.cpu().numpy(),
+        )
 
     bin_n = st.bin_n
     bin_ok = bin_n > 0
@@ -215,7 +262,6 @@ def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
     bin_r2 = torch.where(bin_ok, st.bin_r2 / bin_n.clamp(min=1.0), torch.zeros_like(bin_n))
     v_b = rn2_adu[None]  # [1, C, H, W]
 
-    log_a0 = math.log(max(a0, 1e-6))
     d_col = torch.zeros(C, 1, W, device=dev, dtype=torch.float64, requires_grad=True)
     d_pix = torch.zeros(C, H, W, device=dev, dtype=torch.float64, requires_grad=True)
     inv_tc2 = 1.0 / (tau_col * tau_col)
@@ -244,15 +290,14 @@ def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
     with torch.no_grad():
         dc = d_col.detach()
         dp = d_pix.detach()
+        if highpass_col_gain and W >= 7:
+            dc = dc - _box_blur_1d_x(dc.float(), k=7).to(torch.float64)
         if highpass_pix_gain:
             dp = dp - _box_blur(dp.float(), k=5).to(torch.float64)
         a_fit = torch.exp((log_a0 + dc + dp).clamp(log_a0 - 0.5, log_a0 + 0.5))
         a_col = torch.exp((log_a0 + dc[:, 0, :]).clamp(log_a0 - 0.5, log_a0 + 0.5))
-        # Refine rn2 with fitted a_fit
-        rn2_fit = (var_bg - (a_fit * a_fit) * bg_e).clamp(min=0.05 * v0)
         gain_map = (1.0 / a_fit).float()
         col_gain = (1.0 / a_col).float()
-        rn_e = (rn2_fit.sqrt() / a_fit).float()
 
         # Diagnostic: PTC-only per-column gain (independent of mean-PRNU!)
         dc_ptc = torch.zeros(C, 1, W, device=dev, dtype=torch.float64, requires_grad=True)
@@ -268,7 +313,10 @@ def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
 
         with torch.enable_grad():
             opt_p.step(cl_p)
-        col_gain_ptc = (1.0 / torch.exp((log_a0 + dc_ptc.detach()[:, 0, :]).clamp(log_a0 - 0.5, log_a0 + 0.5))).float()
+        dc_p = dc_ptc.detach()
+        if highpass_col_gain and W >= 7:
+            dc_p = dc_p - _box_blur_1d_x(dc_p.float(), k=7).to(torch.float64)
+        col_gain_ptc = (1.0 / torch.exp((log_a0 + dc_p[:, 0, :]).clamp(log_a0 - 0.5, log_a0 + 0.5))).float()
 
     return dict(
         offset_adu=offset_adu.cpu().numpy(),
@@ -276,7 +324,7 @@ def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
         col_gain_e_per_adu=col_gain.cpu().numpy(),
         col_gain_ptc_e_per_adu=col_gain_ptc.cpu().numpy(),
         readnoise_e=rn_e.cpu().numpy(),
-        rn2_adu=rn2_fit.float().cpu().numpy(),
+        rn2_adu=rn2_adu.float().cpu().numpy(),
         bg_e=bg_e.float().cpu().numpy(),
         hit_count=st.S_n.float().cpu().numpy(),
         bg_count=st.bg_n.float().cpu().numpy(),
@@ -287,20 +335,20 @@ def _solve_single_half(st, a0, o0_scalar, v0, tau_col=0.05, tau_pix=0.02,
 
 
 def fit_scmos_maps(accum, tau_col=0.05, tau_pix=0.02, ptc_weight=1.0,
-                   highpass_pix_gain=False, min_hits_val=200):
+                   highpass_col_gain=True, highpass_pix_gain=True, min_hits_val=200):
     """Fit full maps + split-half cross-validation diagnostics from ScmosStreamingAccum."""
     h0 = _solve_single_half(accum.halves[0], accum.a0, accum.o0_scalar, accum.v0,
                             tau_col=tau_col, tau_pix=tau_pix, ptc_weight=ptc_weight,
-                            highpass_pix_gain=highpass_pix_gain)
+                            highpass_col_gain=highpass_col_gain, highpass_pix_gain=highpass_pix_gain)
     h1 = _solve_single_half(accum.halves[1], accum.a0, accum.o0_scalar, accum.v0,
                             tau_col=tau_col, tau_pix=tau_pix, ptc_weight=ptc_weight,
-                            highpass_pix_gain=highpass_pix_gain)
+                            highpass_col_gain=highpass_col_gain, highpass_pix_gain=highpass_pix_gain)
     tot = _HalfStats(accum.C, accum.H, accum.W, accum.n_bins, accum.dev)
     tot.add_other(accum.halves[0])
     tot.add_other(accum.halves[1])
     full = _solve_single_half(tot, accum.a0, accum.o0_scalar, accum.v0,
                               tau_col=tau_col, tau_pix=tau_pix, ptc_weight=ptc_weight,
-                              highpass_pix_gain=highpass_pix_gain)
+                              highpass_col_gain=highpass_col_gain, highpass_pix_gain=highpass_pix_gain)
 
     well_bg = (h0['bg_count'] > 500) & (h1['bg_count'] > 500)
     well_pix = (h0['hit_count'] >= min_hits_val) & (h1['hit_count'] >= min_hits_val)
@@ -416,7 +464,7 @@ def _render_fourpi_patches(luts, coh, delta, patf, x, y, cx_i, cy_i, z, Phi0, N_
 
 def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1.35,
                            nn_min=6.0, min_photons=1000.0, mask_r=7, dev='cuda',
-                           tau_col=0.05, tau_pix=0.02, ptc_weight=1.0):
+                           tau_col=0.05, tau_pix=0.02, ptc_weight=1.0, bg_only=False):
     """Single-pass streaming sCMOS calibration on 4Pi-SIMFLUX movie files + solved locs_*.npz."""
     from simcode.setups.fourpi import FourPiSetup
     from simcode.processing.fourpi import Prefetch, settings
@@ -435,10 +483,12 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
     v0 = (float(cam['readnoise_e']) * a0) ** 2
     o0 = cam['offset']
 
-    # Load 4Pi PSF LUTs (angle 0 and optional angle 1)
-    luts = [lut_of(st.psf, dev=dev)]
-    if getattr(st, 'psf_angle1', None):
-        luts.append(lut_of(st.psf_angle1, dev=dev))
+    # Load 4Pi PSF LUTs (angle 0 and optional angle 1) only when estimating gain/PTC
+    luts = None
+    if not bg_only:
+        luts = [lut_of(st.psf, dev=dev)]
+        if getattr(st, 'psf_angle1', None):
+            luts.append(lut_of(st.psf_angle1, dev=dev))
     delta = S.delta(c)
 
     accum = ScmosStreamingAccum(L.C, L.H, L.W, a0=a0, o0=o0, v0=v0, dev=dev, lag=T)
@@ -502,6 +552,8 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
                 accum.update_background(raw_t, em_mask, half=half)
 
                 # 2. Clean emitter patches -> mean-PRNU + binned PTC update
+                if bg_only:
+                    continue
                 sel_cl = (w_cl >= w0_c) & (w_cl < w1_c)
                 if not bool(sel_cl.any()):
                     continue
@@ -574,11 +626,14 @@ def main(argv=None):
     ap.add_argument('--tau_col', type=float, default=0.05)
     ap.add_argument('--tau_pix', type=float, default=0.02)
     ap.add_argument('--ptc_weight', type=float, default=1.0)
+    ap.add_argument('--bg_only', action='store_true', help='Skip PSF patch gain fit; estimate offset + read noise only (fast)')
+    ap.add_argument('--dev', default='cuda')
     a = ap.parse_args(argv)
     calibrate_fourpi_scmos(
         a.config, a.locs_dir, a.out, max_files=a.max_files,
         chi2_max=a.chi2_max, nn_min=a.nn_min, min_photons=a.min_photons,
         tau_col=a.tau_col, tau_pix=a.tau_pix, ptc_weight=a.ptc_weight,
+        bg_only=a.bg_only, dev=a.dev,
     )
 
 

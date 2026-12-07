@@ -26,10 +26,10 @@ def test_insitu_scmos_synthetic_recovery():
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
     true_bg_e = (0.8 + 0.4 * np.exp(-((yy - H / 2) ** 2 + (xx - W / 2) ** 2) / (2 * 12.0 ** 2)))[None].repeat(C, 0)
 
-    # 2. Heterogeneous read noise with 5% hot/noisy pixels (3x-5x read noise)
+    # 2. Heterogeneous read noise with 5% hot/noisy pixels (3x-10x read noise, up to 12 e-)
     true_rn_e = rng.uniform(0.9, 1.6, size=(C, H, W)).astype(np.float32)
     hot = rng.random((C, H, W)) < 0.05
-    true_rn_e[hot] = rng.uniform(3.0, 5.5, size=int(hot.sum())).astype(np.float32)
+    true_rn_e[hot] = rng.uniform(3.0, 12.0, size=int(hot.sum())).astype(np.float32)
 
     # 3. Column ADC gain (+/- 4%) + pixel PRNU (+/- 2%)
     true_d_col = rng.normal(0.0, 0.04, size=(C, 1, W)).astype(np.float32)
@@ -75,7 +75,8 @@ def test_insitu_scmos_synthetic_recovery():
                 half=half,
             )
 
-    res = fit_scmos_maps(accum, tau_col=0.06, tau_pix=0.03, ptc_weight=1.0, min_hits_val=100)
+    res = fit_scmos_maps(accum, tau_col=0.06, tau_pix=0.03, ptc_weight=1.0,
+                         highpass_col_gain=False, highpass_pix_gain=False, min_hits_val=100)
     d = res['diagnostics']
 
     # High-pass offset recovery (true FPN vs recovered FPN)
@@ -87,12 +88,42 @@ def test_insitu_scmos_synthetic_recovery():
     r_gain_gt = float(np.corrcoef(res['gain_e_per_adu'].ravel(), true_gain.ravel())[0, 1])
 
     assert r_off_gt > 0.96, f'offset recovery r={r_off_gt:.3f}'
-    assert r_rn_gt > 0.96, f'readnoise recovery r={r_rn_gt:.3f}'
+    assert r_rn_gt > 0.98, f'readnoise recovery r={r_rn_gt:.3f}'
     assert r_col_gt > 0.95, f'col gain recovery r={r_col_gt:.3f}'
     assert r_gain_gt > 0.92, f'pixel gain recovery r={r_gain_gt:.3f}'
     assert d['split_half_r_offset'] > 0.95
-    assert d['split_half_r_rn'] > 0.95
+    assert d['split_half_r_rn'] > 0.98
     assert d['split_half_r_col_gain'] > 0.90
     assert d['split_half_r_pix_gain'] > 0.80
-    # Verify hot pixels are recovered accurately (within 10% relative error)
-    assert np.median(np.abs(res['readnoise_e'][hot] - true_rn_e[hot]) / true_rn_e[hot]) < 0.10
+    # Verify high-RN hot pixels (up to 12 e-) are recovered with zero tail clipping!
+    assert np.median(np.abs(res['readnoise_e'][hot] - true_rn_e[hot]) / true_rn_e[hot]) < 0.08
+    very_hot = true_rn_e > 7.0
+    if very_hot.any():
+        ratio = float(np.median(res['readnoise_e'][very_hot] / true_rn_e[very_hot]))
+        assert 0.90 < ratio < 1.10, f'very-hot RN tail clipped: ratio={ratio:.3f}'
+
+
+def test_insitu_scmos_bg_only_high_rn():
+    """Background-only mode (no emitter patches) recovers offset + unclipped 10 e- read noise."""
+    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+    rng = np.random.default_rng(7)
+    torch.manual_seed(7)
+    C, H, W = 1, 24, 24
+    a0, o0, rn0 = 2.35, 104.0, 0.9
+    v0 = (rn0 * a0) ** 2
+    true_rn = np.full((C, H, W), 0.9, dtype=np.float32)
+    true_rn[0, :4, :4] = 9.5  # extreme noisy/RTN pixels (>10x nominal)
+    true_off = (o0 + rng.normal(0.0, 1.5, size=(C, H, W))).astype(np.float32)
+    accum = ScmosStreamingAccum(C, H, W, a0=a0, o0=o0, v0=v0, dev=dev, lag=6)
+    t_off = torch.as_tensor(true_off, device=dev)
+    t_rn = torch.as_tensor(true_rn * a0, device=dev)
+    for half in (0, 1):
+        for _ in range(4):
+            n_fr = 300
+            phot = torch.poisson(torch.full((n_fr, C, H, W), 1.5, device=dev))
+            raw = t_off[None] + a0 * phot + torch.randn_like(phot) * t_rn[None]
+            accum.update_background(raw, torch.zeros_like(raw, dtype=torch.bool), half=half)
+    res = fit_scmos_maps(accum)
+    hot_est = float(np.median(res['readnoise_e'][0, :4, :4]))
+    assert 8.8 < hot_est < 10.2, f'bg_only hot RN={hot_est:.2f} (expected ~9.5)'
+    assert res['diagnostics']['split_half_r_rn'] > 0.99
