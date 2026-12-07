@@ -543,7 +543,8 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
                 )
         finally:
             pf.close()
-            rd.close()
+            if hasattr(rd, 'close'):
+                rd.close()
         if (idx_f + 1) % 5 == 0 or idx_f == len(pairs) - 1:
             print(f'[insitu_scmos] {idx_f + 1}/{len(pairs)} files ({n_emit_used:,} clean emitters), {time.time() - t0:.1f}s', flush=True)
 

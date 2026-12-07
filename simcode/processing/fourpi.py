@@ -93,9 +93,14 @@ def context(c, device=None):
     if f.get('intensity_net'):
         from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
         int_net, int_meta = load_fourpi_intensity_net(f['intensity_net'], dev=d)
+        if f.get('linear_readout', False):
+            int_net.linear_readout = True
+            int_net.dxy_sigma_scale = float(f.get('dxy_sigma_scale', 20.0))
         if torch.cuda.is_available() and str(d).startswith('cuda'):
             int_net = int_net.to(memory_format=torch.channels_last)
         mode_tag = 'WLS-free' if getattr(int_net, 'wls_free', False) else 'WLS'
+        if getattr(int_net, 'linear_readout', False):
+            mode_tag += f'+lin(dxy*{getattr(int_net, "dxy_sigma_scale", 20.0):g})'
         print(f"{c['name']} [{d}]: loaded 4Pi intensity net {int_meta['arch']} ({mode_tag}) from {f['intensity_net']}", flush=True)
         if getattr(int_net, 'wls_free', False) and f.get('use_wcan_lut', False):
             sv.build_wcan_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))

@@ -64,7 +64,8 @@ DEFAULTS = dict(frame_dt_s=5.575e-3, xlim=[55, 305], patch=15, window=6, pattern
                 files=None, nframes=0,
                 chunk=600, p_min=0.5, tile=12.0, tblk=50, dnll=9.21, chi2_max=2.5, coh=1.0, iters=15, batch=1500,
                 min_photons=300.0, regions='', nphi=60000, tag='', claim=0, redo=0, order='fwd', min_free_gb=10.0,
-                pattern_depth='median', pattern_file=None, m_override=None, polish_iters=5, use_wcan_lut=False)
+                pattern_depth='median', pattern_file=None, m_override=None, polish_iters=5, use_wcan_lut=False,
+                linear_readout=False, dxy_sigma_scale=20.0)
 
 
 def file_index(fn, field=-1):

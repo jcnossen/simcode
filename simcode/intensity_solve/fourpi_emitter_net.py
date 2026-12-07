@@ -205,7 +205,20 @@ class FourPiIntensityUNet_WLS(IntensityUNetBase):
         a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
         ti, tj = self._tril(Y0.device)
         Y = Y0 + dY_lin + dY_add
-        Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+        if getattr(self, 'linear_readout', False):
+            # Strict unit-gain neighbor-subtracted linear readout (zero nonlinear dY_add shrinkage),
+            # CRLB covariance floor (a_diag >= 0), and downweighted dx/dy to avoid double-counting xprior.
+            Y = Y0 + dY_lin
+            a_diag = a_diag.clamp(min=0.0)
+            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+            dxy_w = float(getattr(self, 'dxy_sigma_scale', 20.0))
+            if dxy_w != 1.0:
+                sc = Lb.new_ones(K)
+                sc[3] = dxy_w
+                sc[4] = dxy_w
+                Lb = Lb * sc[None, None, None, :, None]
+        else:
+            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
         return dict(Y=Y, Lb=Lb)
 
     @torch.no_grad()
@@ -381,7 +394,20 @@ class FourPiIntensityUNet(IntensityUNetBase):
         a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
         ti, tj = self._tril(dev)
         Y = Y0 + dY_lin + dY_add
-        Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+        if getattr(self, 'linear_readout', False):
+            # Strict unit-gain neighbor-subtracted linear readout (zero nonlinear dY_add shrinkage),
+            # CRLB covariance floor (a_diag >= 0), and downweighted dx/dy to avoid double-counting xprior.
+            Y = Y0 + dY_lin
+            a_diag = a_diag.clamp(min=0.0)
+            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+            dxy_w = float(getattr(self, 'dxy_sigma_scale', 20.0))
+            if dxy_w != 1.0:
+                sc = Lb.new_ones(K)
+                sc[3] = dxy_w
+                sc[4] = dxy_w
+                Lb = Lb * sc[None, None, None, :, None]
+        else:
+            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
         return dict(
             Y=Y, Lb=Lb, Y0=Y0, L0=L0,
             B_ang=B_ang, W_ang=W_ang, Wsum=W_ang.sum(-1),
