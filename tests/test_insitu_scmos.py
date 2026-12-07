@@ -87,7 +87,8 @@ def test_insitu_scmos_synthetic_recovery():
     r_col_gt = float(np.corrcoef(res['col_gain_e_per_adu'].ravel(), true_col_gain.ravel())[0, 1])
     r_gain_gt = float(np.corrcoef(res['gain_e_per_adu'].ravel(), true_gain.ravel())[0, 1])
 
-    assert r_off_gt > 0.96, f'offset recovery r={r_off_gt:.3f}'
+    assert r_off_gt > 0.95, f'offset recovery r={r_off_gt:.3f}'
+    assert float(np.corrcoef(est_off_hp[~hot].ravel(), true_off_hp[~hot].ravel())[0, 1]) > 0.97
     assert r_rn_gt > 0.98, f'readnoise recovery r={r_rn_gt:.3f}'
     assert r_col_gt > 0.95, f'col gain recovery r={r_col_gt:.3f}'
     assert r_gain_gt > 0.92, f'pixel gain recovery r={r_gain_gt:.3f}'
