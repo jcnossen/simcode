@@ -418,13 +418,11 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
                            nn_min=6.0, min_photons=1000.0, mask_r=7, dev='cuda',
                            tau_col=0.05, tau_pix=0.02, ptc_weight=1.0):
     """Single-pass streaming sCMOS calibration on 4Pi-SIMFLUX movie files + solved locs_*.npz."""
-    from simcode.config import load as load_cfg
-    from simcode.setups import of as setup_of
-    from simcode.processing.fourpi import Prefetch, settings
-    from simcode.psf import fourpi_lut
+    from simcode.setups.fourpi import FourPiSetup
+    from simcode.processing.fourpi import Prefetch, settings, lut_of
 
-    c = load_cfg(cfg_path)
-    S = setup_of(c)
+    c = json.load(open(cfg_path))
+    S = FourPiSetup()
     st = settings(c)
     cam = S.camera(c)
     L = S.layout(c)
@@ -437,9 +435,9 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
     o0 = cam['offset']
 
     # Load 4Pi PSF LUTs (angle 0 and optional angle 1)
-    luts = [fourpi_lut(st.psf, P, device=dev)]
+    luts = [lut_of(st.psf, dev=dev)]
     if getattr(st, 'psf_angle1', None):
-        luts.append(fourpi_lut(st.psf_angle1, P, device=dev))
+        luts.append(lut_of(st.psf_angle1, dev=dev))
     delta = S.delta(c)
 
     accum = ScmosStreamingAccum(L.C, L.H, L.W, a0=a0, o0=o0, v0=v0, dev=dev, lag=T)
