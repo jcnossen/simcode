@@ -215,6 +215,54 @@ class FourPiSolve:
         self.tab_lim = (xr, zr)
         self._mf_meta = dict(coh=coh, tau=float(tau))
 
+    def build_k3_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.01, tau=0.003, ridge=1e-6, chunk=4096):
+        """Tabulate K=3 biorthogonal W3(p) @ [inc, coh*cr, coh*ci] and PSF gradients per angle LUT for FourPi3BasisIntensityUNet.
+        Stores self.tabs_angle: list of [4, 63, nz, ny, nx] (~107 MB/angle, builds in ~2.5 s)."""
+        from simcode.intensity_solve.fourpi_emitter_net import canonical_basis3_and_W3
+        dev = self.dev
+        K = 3
+        self.K = K
+        coh = float(getattr(self, 'coh_scale', 1.0))
+        la = getattr(self, 'luts_angle', None)
+        luts = [self.lut] if la is None else list(la)
+        zr = self.zr if zr is None else tuple(zr)
+        xs = torch.arange(-xr, xr + 1e-6, hx, device=dev)
+        zs = torch.arange(zr[0], zr[1] + 1e-6, hz, device=dev)
+        Z, Y, X = torch.meshgrid(zs, xs, xs, indexing='ij')
+        pos = torch.stack([X.reshape(-1), Y.reshape(-1), Z.reshape(-1)], 1)
+        nz, ny, nx = len(zs), len(xs), len(xs)
+        tabs = []
+        with torch.no_grad():
+            for lut_ in luts:
+                Sp = lut_.spline
+                idx = Sp.spline_index.T[None]
+                vals = []
+                for i in range(0, len(pos), chunk):
+                    p = pos[i:i + chunk]
+                    m_ = len(p)
+                    pc = p[:, None, :].expand(m_, 4, 3)
+                    _, W3, _, _ = canonical_basis3_and_W3([lut_], pc, coh=1.0, tau=tau, ridge=ridge)
+                    Wc = W3[:, 0]                                             # [m, 4, 3, Q]
+                    with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+                        v, gx, gy, gz = Sp.evaluate_splines(pc[:, :, None, :], idx, True)
+                    Q = v.shape[-2] * v.shape[-1]
+                    ev = torch.stack([v, gx, gy, gz], 2).reshape(m_, 4, 4, 3, Q)
+                    if coh != 1.0:
+                        ev = torch.cat([ev[..., :1, :], ev[..., 1:, :] * coh], -2)
+                    Kt = torch.matmul(Wc, ev.reshape(m_, 4, 12, Q).transpose(-1, -2)).reshape(m_, 4, K, 4, 3)
+                    vals.append(Kt.permute(0, 1, 3, 4, 2))
+                VG = torch.cat(vals, 0)
+                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12 * K, nz, ny, nx)
+                V = VG[:, :3 * K]
+                dX = torch.gradient(V, spacing=hx, dim=4)[0]
+                dY = torch.gradient(V, spacing=hx, dim=3)[0]
+                dZ = torch.gradient(V, spacing=hz, dim=2)[0]
+                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3 * K:]], 1).contiguous()
+                tabs.append(tab_a)
+        self.tabs_angle = tabs
+        self.tab_lim = (xr, zr)
+        self._k3_meta = dict(coh=coh, tau=float(tau), ridge=float(ridge))
+
     def readout_k(self, x, y, z, Phi, doff):
         """A [n,A (angle),4,K,5]: value, d/dx, d/dy, d/dz, d/dPhi (window co-moving); G [n,A,4,K,3]: d/d(x, y, z) of the
         PSF under a fixed window"""
@@ -639,6 +687,49 @@ class FourPiSolve:
         with torch.no_grad():
             w0_ang, _, _, _, _ = _mf_w0_and_orth4(luts, pos_c, tau=tau)
         W_ang = w0_ang.reshape(n, len(luts), 4, 1, self.P, self.P)
+        o_ex = dict(o_lut, W=W_ang, W_per_angle=True)
+        res = self.solve(o_ex, Phi0, doff, m, psi, mode=mode, iters=polish_iters, prior_w=prior_w,
+                         fit_phi=fit_phi, init_th=r1['th'])
+        if 'obj2' in r1:
+            close = torch.nonzero((r1['obj2'] - r1['obj']) < runnerup_gap)[:, 0]
+            if len(close) > 0:
+                o_c = {k: (v[close] if torch.is_tensor(v) else v) for k, v in o_ex.items()}
+                m_c = None if m is None else m[close]
+                psi_c = None if psi is None else psi[close]
+                r2 = self.solve(o_c, Phi0[close], doff[close], m_c, psi_c, mode=mode, iters=polish_iters,
+                                prior_w=prior_w, fit_phi=fit_phi, init_th=r1['th2'][close])
+                better = r2['obj'] < res['obj'][close]
+                if bool(better.any()):
+                    idx_b = close[better]
+                    for k in ('th', 'obj', 'chi2', 'sig'):
+                        res[k][idx_b] = r2[k][better]
+        return res
+
+    def solve_k3(self, o, Phi0, doff, m, psi, mode='on', iters=20, polish_iters=0, Lam=0.257,
+                 zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None,
+                 tau=0.003, ridge=1e-6, runnerup_gap=25.0):
+        """Fast K=3 biorthogonal LUT solver for FourPi3BasisIntensityUNet (Option B: inc/cr/ci, zero derivatives)."""
+        n = o['Y'].shape[0]
+        p0 = o.get('p0')
+        if p0 is None:
+            p0 = torch.stack([o['dxy'][:, 0], o['dxy'][:, 1], o['z']], 1)
+        if getattr(self, 'tabs_angle', None) is None or getattr(self, 'K', None) != 3:
+            self.build_k3_tables(tau=tau, ridge=ridge)
+        o_lut = {k: v for k, v in o.items() if k != 'W'}
+        o_lut['p0'] = p0
+        n_starts = len(phistarts if phistarts is not None else (0.0, 2.1, 4.2)) if fit_phi else len(zstarts)
+        r1 = self.solve(o_lut, Phi0, doff, m, psi, mode=mode, iters=iters, Lam=Lam, zstarts=zstarts,
+                        prior_w=prior_w, fit_phi=fit_phi, phistarts=phistarts, kin0=kin0,
+                        return_top2=(polish_iters > 0 and n_starts > 1 and runnerup_gap > 0))
+        if polish_iters <= 0:
+            return {k: v for k, v in r1.items() if k in ('th', 'obj', 'chi2', 'sig')}
+        from simcode.intensity_solve.fourpi_emitter_net import canonical_basis3_and_W3
+        la = getattr(self, 'luts_angle', None)
+        luts = [self.lut] if la is None else list(la)
+        pos_c = torch.stack([p0[:, 0:1] + doff[:, :, 0], p0[:, 1:2] + doff[:, :, 1], p0[:, 2:3].expand(n, 4)], -1)
+        with torch.no_grad():
+            _, W3, _, _ = canonical_basis3_and_W3(luts, pos_c, coh=1.0, tau=tau, ridge=ridge)
+        W_ang = W3.reshape(n, len(luts), 4, 3, self.P, self.P)
         o_ex = dict(o_lut, W=W_ang, W_per_angle=True)
         res = self.solve(o_ex, Phi0, doff, m, psi, mode=mode, iters=polish_iters, prior_w=prior_w,
                          fit_phi=fit_phi, init_th=r1['th'])

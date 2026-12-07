@@ -112,6 +112,10 @@ def context(c, device=None):
             sv.K = 1
             sv.wins = (('mf', getattr(int_net, 'tau', 0.003)),)
             sv.build_mf_tables(tau=getattr(int_net, 'tau', 0.003))
+        elif getattr(int_net, 'arch', '') == 'fourpi_3_unet':
+            sv.K = 3
+            sv.wins = (('inc', 0.0),) * 3
+            sv.build_k3_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))
         elif getattr(int_net, 'wls_free', False) and f.get('use_wcan_lut', False):
             sv.build_wcan_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))
     M = dict(bg_start='auto', psf=f['psf'], psf_use=use, intensity_net=f.get('intensity_net'))
@@ -309,6 +313,10 @@ def _run_solver(sv, int_net, a, wls_free, oo, *args, **kw):
         if getattr(int_net, 'arch', '') == 'fourpi_24_unet':
             polish_iters = int(getattr(a, 'polish_iters', 0))
             return sv.solve_mf(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003), **kw)
+        if getattr(int_net, 'arch', '') == 'fourpi_3_unet':
+            polish_iters = int(getattr(a, 'polish_iters', 0))
+            return sv.solve_k3(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003),
+                               ridge=getattr(int_net, 'ridge', 1e-6), **kw)
         wcan_tau = getattr(int_net, 'tau', 0.003)
         wcan_ridge = getattr(int_net, 'ridge', 1e-6)
         polish_iters = int(getattr(a, 'polish_iters', 5))

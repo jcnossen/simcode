@@ -263,7 +263,7 @@ class FourPiIntensityTask:
 
         arch = cfg.get('arch', 'fourpi_intensity_unet')
         model_kw = dict(cfg['model'])
-        if arch == 'fourpi_24_unet':
+        if arch in ('fourpi_24_unet', 'fourpi_3_unet'):
             model_kw.pop('K', None)
         raw_net = build_fourpi_intensity_net(arch, wls_free=True, **model_kw).to(dev)
         meta = dict(
