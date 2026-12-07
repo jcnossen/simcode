@@ -100,7 +100,7 @@ class WidefieldFront:
         n = len(d['b']); dev = frames.device; T = frames.shape[1]
         if self.cfg['mode'] in ('emitter_net', 'intensity_unet'):
             det_all = {k: d_raw[k] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
-            o = self.int_net(frames, det_all, p_map, self.tmpl, cand=det_all)
+            o = self.int_net(frames, det_all, p_map, self.tmpl, cand=det_all, rn2=rn2)
             return o['I'].float(), o['L'].float(), o['bg_t'].float()
         hi = d['p'] >= self.p_joint
         ih = torch.nonzero(hi)[:, 0]; il = torch.nonzero(~hi)[:, 0]

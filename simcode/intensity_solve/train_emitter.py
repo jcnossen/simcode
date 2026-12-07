@@ -123,7 +123,7 @@ def forward_batch(net, arch, v, wls=None, jf=None, tmpl=None):
             o_wls = wls(v['frames'], v['bgA'], v['det'], jf, v['rn2'], extra=True)
             g, _, _ = WF.JI.stamps(jf.tmpl, v['det']['x'], v['det']['y'], v['det']['z'], None, v['frames'].shape[-2:])
         return net(v['frames'], v['det'], o_wls, g)
-    return net(v['frames'], v['det'], v['p_map'], tmpl, cand=v['cand'])
+    return net(v['frames'], v['det'], v['p_map'], tmpl, cand=v['cand'], rn2=v.get('rn2'))
 
 
 def loss_fn(o, v, w_slope=0.0):

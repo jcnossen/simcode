@@ -222,7 +222,7 @@ class FullEmitterIntNet(nn.Module):
             self._idx_cache = c
         return c[1:]
 
-    def forward(self, frames, det, p_map, tmpl, cand=None):
+    def forward(self, frames, det, p_map, tmpl, cand=None, rn2=None):
         """frames [B, T, H, W], det dict (b, x, y, z, p, ...), p_map [B, H, W] detector prob map (at image res),
         tmpl: PSFTemplate(calib, P=self.P), cand: optional full candidate dict (p >= 0.2) for neighbor splat (defaults to det).
         Returns dict(I [n, T], L [n, T, T], sig [n, T], bg_t [n, T], Ilin [n, T])."""
@@ -319,11 +319,12 @@ class IntensityUNet(IntensityUNetBase):
 
     arch = 'intensity_unet'
 
-    def __init__(self, T=6, P=21, ch=48, bf16=True):
+    def __init__(self, T=6, P=21, ch=48, bf16=True, use_rn=False):
         super().__init__()
         self.T = int(T)
         self.P = int(P)
-        in_ch = 2 * self.T + 7  # norm(pt), norm(mean), lin, lin_mean, cx, cy, nbr(2), g_norm
+        self.use_rn = bool(use_rn)
+        in_ch = 2 * self.T + (8 if self.use_rn else 7)  # norm(pt), norm(mean), lin, lin_mean, cx, cy, nbr(2), g_norm[, log1p(rn2)]
         nsc = self.T + 3        # norm(b0) [T], off [2], z [1]
         nt = self.T * (self.T + 1) // 2
         self._init_unet(in_ch=in_ch, ch=ch, dmap_out=self.T, nsc=nsc, out_dim=self.T + nt + self.T,
@@ -337,7 +338,7 @@ class IntensityUNet(IntensityUNetBase):
             self._idx_cache = c
         return c[1:]
 
-    def forward(self, frames, det, p_map, tmpl, cand=None):
+    def forward(self, frames, det, p_map, tmpl, cand=None, rn2=None):
         B, T, H, W = frames.shape
         dev = frames.device
         b = det['b'].long()
@@ -361,6 +362,18 @@ class IntensityUNet(IntensityUNetBase):
         pt = extract_patches(frames.float(), b, cy, cx, P)
         nbrp = nbr_patches(nmap, b, cy, cx, x, y, det['p'].float(), P=P)
 
+        rn2_pt = None
+        if self.use_rn:
+            if rn2 is None:
+                rn2_pt = frames.new_zeros(n, 1, P, P)
+            elif torch.is_tensor(rn2) and rn2.dim() == 3:
+                rn2_pt = extract_patches(rn2.float()[:, None], b, cy, cx, P)
+            elif torch.is_tensor(rn2) and rn2.dim() == 2:
+                rn2_pt = extract_patches(rn2.float()[None, None].expand(B, 1, H, W), b, cy, cx, P)
+            else:
+                val = float(rn2.item() if torch.is_tensor(rn2) else rn2)
+                rn2_pt = frames.new_full((n, 1, P, P), max(val, 0.0))
+
         with torch.no_grad():
             g = tmpl(off, z)
         g = _crop_center(g.float(), P)
@@ -377,11 +390,14 @@ class IntensityUNet(IntensityUNetBase):
         cx_m = dx.expand(n, P, P) / max(P // 2, 1)
         cy_m = dy.expand(n, P, P) / max(P // 2, 1)
         lin = (pt - lvl) / 100.0
-        inp = torch.cat([
+        parts = [
             norm_photons(pt), norm_photons(pt.mean(1, keepdim=True)),
             lin, lin.mean(1, keepdim=True),
             cx_m[:, None], cy_m[:, None], nbrp, g_norm,
-        ], 1)
+        ]
+        if self.use_rn:
+            parts.append(torch.log1p(rn2_pt.clamp(min=0.0)) / 3.0)
+        inp = torch.cat(parts, 1)
         sc = torch.cat([norm_photons(b0), off, z[:, None]], 1)
 
         hmap, df1, hm = self._run_unet(inp, sc, P)
@@ -392,19 +408,34 @@ class IntensityUNet(IntensityUNetBase):
         d = self.dmap[2](df1.float())
         q = self.out(hm.float())
 
-        gg = (g_2d * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
-        w0 = g_2d / gg
-        w = w0 * torch.exp(m.clamp(-5.0, 5.0))
-        w = w / (w * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
-        D = d * w0.amax((1, 2), keepdim=True)[:, None]
-        D = D - ((D * g_2d[:, None]).sum((2, 3), keepdim=True) / gg[:, None]) * g_2d[:, None]
-        wt = w[:, None] + D
+        if self.use_rn:
+            iv = 1.0 / (b0.clamp(min=0.0).mean(1)[:, None, None] + rn2_pt[:, 0].clamp(min=0.0) + 1.0)
+            g_iv = g_2d * iv
+            gg_iv = (g_iv * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
+            w0 = g_iv / gg_iv
+            w = w0 * torch.exp(m.clamp(-5.0, 5.0))
+            w = w / (w * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
+            D = d * w0.amax((1, 2), keepdim=True)[:, None]
+            D = D - (D * g_2d[:, None]).sum((2, 3), keepdim=True) * w0[:, None]
+            wt = w[:, None] + D
+        else:
+            gg = (g_2d * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
+            w0 = g_2d / gg
+            w = w0 * torch.exp(m.clamp(-5.0, 5.0))
+            w = w / (w * g_2d).sum((1, 2), keepdim=True).clamp(min=1e-12)
+            D = d * w0.amax((1, 2), keepdim=True)[:, None]
+            D = D - ((D * g_2d[:, None]).sum((2, 3), keepdim=True) / gg[:, None]) * g_2d[:, None]
+            wt = w[:, None] + D
 
         nt = T * (T + 1) // 2
         dbg = q[:, T + nt:T + nt + T]
         bg = b0 + dbg * (b0.abs() + 1.0).sqrt()
         Ilin = (wt.reshape(n, T, -1) * (flat - bg[..., None])).sum(-1)
-        c = (Ilin.clamp(min=0.0).sum(1, keepdim=True) / T + bg.clamp(min=0.0).mean(1, keepdim=True) * 9.0).sqrt().clamp(min=3.0)
+        if self.use_rn:
+            rn_var = (wt.square() * rn2_pt.clamp(min=0.0)).sum((2, 3)).mean(1, keepdim=True)
+            c = (Ilin.clamp(min=0.0).sum(1, keepdim=True) / T + bg.clamp(min=0.0).mean(1, keepdim=True) * 9.0 + rn_var).sqrt().clamp(min=3.0)
+        else:
+            c = (Ilin.clamp(min=0.0).sum(1, keepdim=True) / T + bg.clamp(min=0.0).mean(1, keepdim=True) * 9.0).sqrt().clamp(min=3.0)
         dI = q[:, :T]
         ld = q[:, T:2 * T]
         od = q[:, 2 * T:T + nt]

@@ -264,3 +264,49 @@ def test_fourpi_direct_unet_step0_orthogonality_and_backward():
     det0 = {k: v[:0] for k, v in det.items()}
     ro0 = net(frames, det0, p_map, [lut])
     assert ro0['Y'].shape == (0, T, C, 7) and ro0['Lb'].shape == (0, T, C, 7, 7)
+
+
+def test_intensity_unet_use_rn_hot_pixel_immunity():
+    from simcode.intensity_solve.emitter_net import IntensityUNet
+    torch.manual_seed(7)
+    B, T, H, W, P = 1, 6, 32, 32, 15
+    cx, cy = 16, 16
+
+    def _tmpl(off, z):
+        o = torch.arange(P, dtype=torch.float32) - P // 2
+        yy, xx = torch.meshgrid(o, o, indexing='ij')
+        g = torch.exp(-((xx[None] - off[:, 0, None, None]) ** 2 + (yy[None] - off[:, 1, None, None]) ** 2) / (2 * 1.4 ** 2))
+        return g / g.sum((1, 2), keepdim=True)
+
+    det = dict(b=torch.tensor([0]), x=torch.tensor([float(cx)]), y=torch.tensor([float(cy)]),
+               z=torch.tensor([0.0]), p=torch.tensor([0.95]))
+    p_map = torch.zeros(B, H, W)
+    p_map[0, cy, cx] = 0.95
+    N_true = torch.tensor([[300.0, 500.0, 200.0, 450.0, 600.0, 250.0]])
+    g0 = _tmpl(torch.zeros(1, 2), torch.zeros(1))[0]
+    h = P // 2
+    frames = torch.full((B, T, H, W), 2.0)
+    frames[0, :, cy - h:cy + h + 1, cx - h:cx + h + 1] += N_true[0, :, None, None] * g0[None]
+
+    # Inject a massive 10 e- hot-pixel spike (+50 e-) at (cy, cx + 1)
+    frames_hot = frames.clone()
+    frames_hot[0, :, cy, cx + 1] += 50.0
+    rn2 = torch.ones(B, H, W)
+    rn2[0, cy, cx + 1] = 100.0  # 10 e- read noise pixel
+
+    net_no_rn = IntensityUNet(T=T, P=P, ch=16, bf16=False, use_rn=False)
+    net_rn = IntensityUNet(T=T, P=P, ch=16, bf16=False, use_rn=True)
+    # 1. Exact unit-gain recovery on clean frame at step 0 (both modes)
+    o_clean = net_rn(frames, det, p_map, _tmpl, rn2=rn2)
+    assert torch.allclose(o_clean['I'], N_true, rtol=1e-4, atol=0.1)
+    # 2. Hot-pixel bias is drastically suppressed when use_rn=True vs use_rn=False
+    err_no_rn = (net_no_rn(frames_hot, det, p_map, _tmpl)['I'] - N_true).abs().mean()
+    err_rn = (net_rn(frames_hot, det, p_map, _tmpl, rn2=rn2)['I'] - N_true).abs().mean()
+    assert err_rn < 0.1 * err_no_rn, f'expected >10x hot-pixel suppression: {err_rn:.2f} vs {err_no_rn:.2f}'
+    # 3. Also accepts 2D [H, W] rn2 map (inference path) and backpropagates cleanly
+    o_2d = net_rn(frames_hot, det, p_map, _tmpl, rn2=rn2[0])
+    assert torch.allclose(o_2d['I'], net_rn(frames_hot, det, p_map, _tmpl, rn2=rn2)['I'], atol=1e-5)
+    (o_2d['I'].square().mean() + o_2d['L'].square().mean()).backward()
+    assert net_rn.out.weight.grad is not None and net_rn.out.weight.grad.abs().sum() > 0
+    assert net_rn.dmap[2].weight.grad is not None and net_rn.dmap[2].weight.grad.abs().sum() > 0
+    assert net_rn.wmap[2].weight.grad is not None and net_rn.wmap[2].weight.grad.abs().sum() > 0

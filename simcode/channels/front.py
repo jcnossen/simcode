@@ -53,10 +53,11 @@ def nn_dist(w, cx, cy, far=99.0):
 
 class ChannelFront:
     def __init__(self, regmap, offset, gain, C, H, W, P=15, xlim=None, weights=None, dev='cuda'):
-        self.dev, self.pm, self.gain, self.C, self.H, self.W, self.P = dev, regmap, gain, C, H, W, P
+        self.dev, self.pm, self.C, self.H, self.W, self.P = dev, regmap, C, H, W, P
         self.xlim = tuple(xlim) if xlim is not None else (0, W)
         self.weights = list(weights) if weights is not None else [1.0] * C
         self.off = torch.tensor(offset, device=dev, dtype=torch.float32) if np.ndim(offset) else float(offset)
+        self.gain = torch.tensor(gain, device=dev, dtype=torch.float32) if np.ndim(gain) else float(gain)
         yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
         self.grid = [None]
         for c in range(1, C):

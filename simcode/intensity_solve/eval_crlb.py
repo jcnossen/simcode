@@ -73,7 +73,7 @@ def eval_one(spec, scenes, crlbs, isos, calib, dev='cuda'):
             g, _, _ = WF.JI.stamps(jf.tmpl, v['det']['x'], v['det']['y'], v['det']['z'], None, v['frames'].shape[-2:])
             o = net(v['frames'], v['det'], o0, g)
         else:
-            o = net(v['frames'], v['det'], v['p_map'], tmpl, cand=v['cand'])
+            o = net(v['frames'], v['det'], v['p_map'], tmpl, cand=v['cand'], rn2=v.get('rn2'))
         I, L, Ig = o['I'][ie], o['L'][ie], v['Ni']
         ests.append(I.cpu().numpy())
         tgts.append(Ig.cpu().numpy())
