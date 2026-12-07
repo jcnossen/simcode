@@ -63,6 +63,11 @@ def context(c, device=None):
     T = int(f['window'])
     if A.window not in (T, 4 * T):
         raise ValueError(f"{c['name']}: DetectorNet window {A.window} incompatible with fourpi.window={T}")
+    vread_map = None
+    if c['camera'].get('readnoise_map'):
+        rf = np.load(c['camera']['readnoise_map'])
+        rn_arr = (rf['readnoise_e'] if 'readnoise_e' in rf else rf['rn']).astype(np.float32)
+        vread_map = torch.as_tensor(rn_arr ** 2 + 0.2 ** 2, device=d, dtype=torch.float32)
     J = FourPiJointIntensitySolve(
         T=T, P=int(f['patch']),
         solve=f.get('solve', 'field'),
@@ -71,6 +76,7 @@ def context(c, device=None):
         huber_tau=float(f.get('huber_tau', 3.5)),
         vread=float(c['camera']['readnoise_e']) ** 2 + 0.2 ** 2,
     ).to(d).eval()
+    J.vread_map = vread_map
     J.lut = lut_of(f['psf'], dev=d)
     if hasattr(J.lut, 'spline') and hasattr(J.lut.spline, 'backend'):
         J.lut.spline.backend = 'sep'
@@ -213,7 +219,8 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
                 if not len(kp_idx):
                     continue
                 det_t = {kk: vv[kp_idx] for kk, vv in det.items()}
-                o = int_net(Eb, det_t, out[:, 0, 0], luts_use, cand=det, coh=1.0, ang=sv.ang, vread=J.vread)
+                vread_arg = J.vread_map if getattr(J, 'vread_map', None) is not None else J.vread
+                o = int_net(Eb, det_t, out[:, 0, 0], luts_use, cand=det, coh=1.0, ang=sv.ang, vread=vread_arg)
                 valid = o['valid'].reshape(len(kp_idx), -1).all(1)
                 kp2 = valid & (o['Y'][..., 0].sum((1, 2)) >= a.min_photons)
                 k = torch.nonzero(kp2)[:, 0]

@@ -128,11 +128,19 @@ class FourPiSetup(Setup):
 
     # ---- calibration inputs
     def camera(self, c):
-        """offset (ADU: map [C, H, W] of the channel crops or a scalar), gain (e / ADU), read noise (e)"""
+        """offset (ADU: map [C, H, W] of the channel crops or a scalar), gain (e / ADU), read noise (e: scalar or map [C, H, W])"""
         cam = c['camera']
-        off = np.load(cam['offset_map'])['off'] if cam.get('offset_map') else cam['offset_adu']
+        if cam.get('offset_map'):
+            zf = np.load(cam['offset_map'])
+            off = zf['off'] if 'off' in zf else zf['offset_adu']
+        else:
+            off = cam['offset_adu']
         if off is None: raise ValueError(f'{c["name"]}: camera.offset_map or camera.offset_adu is required')
-        return dict(offset=off, gain=cam['gain_e_per_adu'], readnoise_e=cam['readnoise_e'])
+        rn = cam['readnoise_e']
+        if cam.get('readnoise_map'):
+            rf = np.load(cam['readnoise_map'])
+            rn = (rf['readnoise_e'] if 'readnoise_e' in rf else rf['rn']).astype(np.float32)
+        return dict(offset=off, gain=cam['gain_e_per_adu'], readnoise_e=rn)
 
     def regmap_file(self, c, fi):
         """the registration map of file fi: the per-file in-situ map of the registration stage, or registration.map"""

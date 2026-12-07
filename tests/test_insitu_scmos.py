@@ -47,9 +47,9 @@ def test_insitu_scmos_synthetic_recovery():
     t_a = torch.as_tensor(true_a, device=dev)
     t_rn_adu = torch.as_tensor(true_rn_e * true_a, device=dev)
 
-    # 1. Stream 2000 emitter-free background frames across 2 halves
+    # 1. Stream 4000 emitter-free background frames across 2 halves
     for half in (0, 1):
-        for _ in range(5):
+        for _ in range(10):
             n_fr = 200
             phot = torch.poisson(t_bg[None].expand(n_fr, C, H, W))
             raw = t_off[None] + t_a[None] * phot + torch.randn(n_fr, C, H, W, device=dev) * t_rn_adu[None]
