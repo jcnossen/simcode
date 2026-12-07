@@ -359,16 +359,24 @@ class FourPiIntensityUNet(IntensityUNetBase):
         dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
         dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
 
-        lin = (pt - b0[..., None, None]) / 100.0
-        inp = torch.cat([
-            norm_photons(pt).reshape(n, T * C, P, P),
-            norm_photons(pt.mean(1)).reshape(n, C, P, P),
-            lin.reshape(n, T * C, P, P),
-            lin.mean(1).reshape(n, C, P, P),
-            dx_m[:, None], dy_m[:, None],
-            nbrp,
-            g_feat,
-        ], 1)
+        if getattr(self, 'simple_in', False):
+            inp = torch.cat([
+                norm_photons(pt - b0[..., None, None]).reshape(n, T * C, P, P),
+                dx_m[:, None], dy_m[:, None],
+                nbrp,
+                g_feat,
+            ], 1)
+        else:
+            lin = (pt - b0[..., None, None]) / 100.0
+            inp = torch.cat([
+                norm_photons(pt).reshape(n, T * C, P, P),
+                norm_photons(pt.mean(1)).reshape(n, C, P, P),
+                lin.reshape(n, T * C, P, P),
+                lin.mean(1).reshape(n, C, P, P),
+                dx_m[:, None], dy_m[:, None],
+                nbrp,
+                g_feat,
+            ], 1)
         sc = torch.cat([
             norm_photons(b0).reshape(n, T * C),
             dxy, z[:, None], doff.reshape(n, 2 * C),
@@ -474,15 +482,16 @@ class FourPi24IntensityUNet(IntensityUNetBase):
     arch = 'fourpi_24_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, linear_only=False):
+    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, linear_only=False, simple_in=False):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), 1, int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau = float(tau)
         self.linear_only = bool(linear_only)
+        self.simple_in = bool(simple_in)
 
         M = self.T * self.C                                                    # 24 scalar channel intensities
-        in_ch = 2 * M + 5 * self.C + 6
+        in_ch = (M + 3 * self.C + 6) if self.simple_in else (2 * M + 5 * self.C + 6)
         n_off = M * (M - 1) // 2                                               # 276 lower-tri entries of 24x24 L
         nsc = M + 3 + 2 * self.C + M                                           # norm(b0), dxy, z, doff, norm(I0)
         out_dim = (M + n_off) if self.linear_only else (2 * M + n_off)
@@ -574,16 +583,24 @@ class FourPi24IntensityUNet(IntensityUNetBase):
         dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
         dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
 
-        lin = (pt - b0[..., None, None]) / 100.0
-        inp = torch.cat([
-            norm_photons(pt).reshape(n, M, P, P),
-            norm_photons(pt.mean(1)).reshape(n, C, P, P),
-            lin.reshape(n, M, P, P),
-            lin.mean(1).reshape(n, C, P, P),
-            dx_m[:, None], dy_m[:, None],
-            nbrp,
-            g_feat,
-        ], 1)
+        if getattr(self, 'simple_in', False):
+            inp = torch.cat([
+                norm_photons(pt - b0[..., None, None]).reshape(n, M, P, P),
+                dx_m[:, None], dy_m[:, None],
+                nbrp,
+                g_feat,
+            ], 1)
+        else:
+            lin = (pt - b0[..., None, None]) / 100.0
+            inp = torch.cat([
+                norm_photons(pt).reshape(n, M, P, P),
+                norm_photons(pt.mean(1)).reshape(n, C, P, P),
+                lin.reshape(n, M, P, P),
+                lin.mean(1).reshape(n, C, P, P),
+                dx_m[:, None], dy_m[:, None],
+                nbrp,
+                g_feat,
+            ], 1)
         sc = torch.cat([
             norm_photons(b0).reshape(n, M),
             dxy, z[:, None], doff.reshape(n, 2 * C),
@@ -692,14 +709,15 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
     arch = 'fourpi_3_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6, linear_only=False):
+    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6, linear_only=False, simple_in=False):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), 3, int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau, self.ridge = float(tau), float(ridge)
         self.linear_only = bool(linear_only)
+        self.simple_in = bool(simple_in)
 
-        in_ch = 2 * self.T * self.C + 5 * self.C + 6
+        in_ch = (self.T * self.C + 3 * self.C + 6) if self.simple_in else (2 * self.T * self.C + 5 * self.C + 6)
         nt_off = self.K * (self.K - 1) // 2                                    # 3
         n_y = self.T * self.C * self.K                                         # 72
         n_off = self.T * self.C * nt_off                                       # 72
@@ -798,16 +816,24 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
         dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
         dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
 
-        lin = (pt - b0[..., None, None]) / 100.0
-        inp = torch.cat([
-            norm_photons(pt).reshape(n, T * C, P, P),
-            norm_photons(pt.mean(1)).reshape(n, C, P, P),
-            lin.reshape(n, T * C, P, P),
-            lin.mean(1).reshape(n, C, P, P),
-            dx_m[:, None], dy_m[:, None],
-            nbrp,
-            g_feat,
-        ], 1)
+        if getattr(self, 'simple_in', False):
+            inp = torch.cat([
+                norm_photons(pt - b0[..., None, None]).reshape(n, T * C, P, P),
+                dx_m[:, None], dy_m[:, None],
+                nbrp,
+                g_feat,
+            ], 1)
+        else:
+            lin = (pt - b0[..., None, None]) / 100.0
+            inp = torch.cat([
+                norm_photons(pt).reshape(n, T * C, P, P),
+                norm_photons(pt.mean(1)).reshape(n, C, P, P),
+                lin.reshape(n, T * C, P, P),
+                lin.mean(1).reshape(n, C, P, P),
+                dx_m[:, None], dy_m[:, None],
+                nbrp,
+                g_feat,
+            ], 1)
         sc = torch.cat([
             norm_photons(b0).reshape(n, T * C),
             dxy, z[:, None], doff.reshape(n, 2 * C),

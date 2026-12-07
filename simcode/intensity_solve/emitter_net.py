@@ -319,16 +319,27 @@ class IntensityUNet(IntensityUNetBase):
 
     arch = 'intensity_unet'
 
-    def __init__(self, T=6, P=21, ch=48, bf16=True, use_rn=False):
+    def __init__(self, T=6, P=21, ch=48, bf16=True, use_rn=False, linear_only=False):
         super().__init__()
         self.T = int(T)
         self.P = int(P)
         self.use_rn = bool(use_rn)
-        in_ch = 2 * self.T + (8 if self.use_rn else 7)  # norm(pt), norm(mean), lin, lin_mean, cx, cy, nbr(2), g_norm[, log1p(rn2)]
-        nsc = self.T + 3        # norm(b0) [T], off [2], z [1]
-        nt = self.T * (self.T + 1) // 2
-        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=self.T, nsc=nsc, out_dim=self.T + nt + self.T,
-                        dmap_hid=32, bf16=bf16, with_wmap=True)
+        self.linear_only = bool(linear_only)
+        if self.linear_only:
+            # Stripped-down unified linear estimator:
+            #   norm(pt - b0) [T], cx, cy [2], nbr [2], g_norm [1][, log1p(rn2)]
+            #   NO duplicate mean/lin inputs, NO wmap, NO dbg, NO dI_add, strict a_diag >= 0 CRLB floor.
+            in_ch = self.T + (6 if self.use_rn else 5)
+            nsc = self.T + 3 + self.T   # norm(b0) [T], off [2], z [1], norm(I0) [T]
+            nt = self.T * (self.T + 1) // 2
+            self._init_unet(in_ch=in_ch, ch=ch, dmap_out=self.T, nsc=nsc, out_dim=nt,
+                            dmap_hid=32, bf16=bf16, with_wmap=False)
+        else:
+            in_ch = 2 * self.T + (8 if self.use_rn else 7)  # norm(pt), norm(mean), lin, lin_mean, cx, cy, nbr(2), g_norm[, log1p(rn2)]
+            nsc = self.T + 3        # norm(b0) [T], off [2], z [1]
+            nt = self.T * (self.T + 1) // 2
+            self._init_unet(in_ch=in_ch, ch=ch, dmap_out=self.T, nsc=nsc, out_dim=self.T + nt + self.T,
+                            dmap_hid=32, bf16=bf16, with_wmap=True)
         self.tril = torch.tril_indices(self.T, self.T, -1)
 
     def _diag_idx(self, dev):
@@ -389,6 +400,54 @@ class IntensityUNet(IntensityUNetBase):
         dy = o[None, :, None] - off[:, 1, None, None]
         cx_m = dx.expand(n, P, P) / max(P // 2, 1)
         cy_m = dy.expand(n, P, P) / max(P // 2, 1)
+
+        if getattr(self, 'linear_only', False):
+            # Exact 2x2 background-invariant inverse-variance matched filter on [g, 1]:
+            #   w0 . g == 1 AND w0 . 1 == 0 identically -> exact unit gain & exact constant-bg invariance!
+            Q = P * P
+            g_flat = g_2d.reshape(n, Q)
+            one_flat = torch.ones_like(g_flat)
+            B2 = torch.stack([g_flat, one_flat], 1)                                  # [n, 2, Q]
+            rn2_flat = rn2_pt[:, 0].reshape(n, Q).clamp(min=0.0) if self.use_rn else torch.zeros(n, Q, device=dev)
+            iv = 1.0 / (b0.clamp(min=0.0).mean(1)[:, None] + rn2_flat + 1.0)         # [n, Q]
+            BV = B2 * iv[:, None, :]                                                 # [n, 2, Q]
+            G2 = BV @ B2.transpose(-1, -2)                                           # [n, 2, 2]
+            det2 = (G2[:, 0, 0] * G2[:, 1, 1] - G2[:, 0, 1] * G2[:, 1, 0]).clamp(min=1e-18)
+            W2 = torch.stack([
+                (G2[:, 1, 1:2] * BV[:, 0] - G2[:, 0, 1:2] * BV[:, 1]) / det2[:, None],
+                (-G2[:, 1, 0:1] * BV[:, 0] + G2[:, 0, 0:1] * BV[:, 1]) / det2[:, None],
+            ], 1)                                                                    # [n, 2, Q]
+            w0 = W2[:, 0]                                                            # [n, Q]
+            I0 = (w0[:, None, :] * flat).sum(-1)                                     # [n, T]
+            with torch.no_grad():
+                mu0 = (b0[..., None] + I0.clamp(min=0.0)[..., None] * g_flat[:, None, :]).clamp(min=0.0)
+                V0 = mu0 + rn2_flat[:, None, :]
+                sig0 = (w0[:, None, :].square() * V0).sum(-1).clamp(min=1.0).sqrt()  # [n, T]
+
+            parts = [norm_photons(pt - b0[..., None, None]), cx_m[:, None], cy_m[:, None], nbrp, g_norm]
+            if self.use_rn:
+                parts.append(torch.log1p(rn2_pt.clamp(min=0.0)) / 3.0)
+            inp = torch.cat(parts, 1)
+            sc = torch.cat([norm_photons(b0), off, z[:, None], norm_photons(I0)], 1)
+
+            _, df1, hm = self._run_unet(inp, sc, P)
+            d = self.dmap[2](df1.float()).reshape(n, T, Q)
+            q = self.out(hm.float())
+
+            D = d * w0.abs().amax(-1, keepdim=True)[:, None].clamp(min=1e-6)
+            # Exact projection orthogonal to span(g, 1): since W2 @ B2^T == I_2, D_orth @ B2^T == 0 identically!
+            D_orth = D - (D @ B2.transpose(-1, -2)) @ W2
+            Ilin = I0 + (D_orth * flat).sum(-1)
+
+            a_diag = q[:, :T].clamp(min=0.0, max=3.0)
+            a_off = q[:, T:].clamp(-3.0, 3.0)
+            L = torch.zeros(n, T, T, device=dev, dtype=torch.float32)
+            ar, t0, t1 = self._diag_idx(dev)
+            L[:, ar, ar] = sig0 * torch.exp(a_diag)
+            L[:, t0, t1] = sig0[:, t0] * a_off
+            sig = (L * L).sum(-1).sqrt()
+            return dict(I=Ilin, L=L, sig=sig, bg_t=b0, Ilin=Ilin)
+
         lin = (pt - lvl) / 100.0
         parts = [
             norm_photons(pt), norm_photons(pt.mean(1, keepdim=True)),
