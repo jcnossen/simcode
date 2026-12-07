@@ -75,7 +75,9 @@ def prepare_scene(S, A, sc, p_joint, calibration=None, arch='resid_wls'):
     lab = S.labels(sc)
     frames = S.window_frames(sc)
     with torch.no_grad():
-        out = A(frames)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=frames.is_cuda):
+            out = A(frames)
+        out = out.float()
         bgA = out[:, 0, 4]
         p_map = out[:, 0, 0]
         if bgA.shape[-2:] != frames.shape[-2:]:

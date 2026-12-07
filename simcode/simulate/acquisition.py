@@ -508,7 +508,7 @@ class AcquisitionSim:
 
     def background(self, nb, steps, bg=None, bg_sd=None, fluct=None, mode='struct', bg_hp=None):
         """mode 'flat' | 'struct' | 'fluct', or a per-FOV tensor [nb] of codes 0 / 1 / 2 (the same three modes; 'wide' preset)"""
-        p = self.p; H, W, T = self.H, self.W, self.T
+        p = self.p; H, W, T = self.H, self.W, steps.shape[1]
         codes = mode if torch.is_tensor(mode) else None
         if codes is not None: mode = 'mixed'
         b0 = torch.as_tensor(p['bg'] if bg is None else bg, device=dev, dtype=torch.float32).expand(nb).reshape(nb, 1, 1)
@@ -550,9 +550,27 @@ class AcquisitionSim:
         return bt.clamp(min=0.3), stat
 
     # ----------------------------------------------------------------------------------------------- render
+    def _get_packed_bank(self):
+        """Lazily pack self.psfs into a single IndexedSplines bank for zero-loop, zero-sync GPU rendering."""
+        bank = getattr(self, '_packed_bank', False)
+        if bank is not False:
+            return bank
+        try:
+            from torch_psf.spline import IndexedSplines, SplinePSF
+            ang = isinstance(self.psfs[0], tuple)
+            flat = [m for p in self.psfs for m in (p if ang else (p,))]
+            if flat and all(isinstance(m, SplinePSF) for m in flat):
+                bank = (IndexedSplines(flat, axis='psf'), ang)
+            else:
+                bank = None
+        except Exception:
+            bank = None
+        self._packed_bank = bank
+        return bank
+
     @staticmethod
-    def _add_stamps(img, cx, cy, fov, phot, steps, psf, psf1=None):
-        """Add overlapping emitter stamps to their camera frames deterministically on GPU (fixed-point int64 index_add_)."""
+    def _add_stamps(img, cx, cy, fov, phot, steps, psf, psf1=None, fast_scatter=False):
+        """Add overlapping emitter stamps to their camera frames on GPU."""
         if len(cx) == 0:
             return
         _, frames, height, width = img.shape
@@ -562,7 +580,7 @@ class AcquisitionSim:
         stamp_origin = (fov * frames * height + cy) * width + cx
         frame_offset = torch.arange(frames, device=img.device) * height * width
         emitters_per_chunk = max(1, (2 ** 23) // (frames * side * side))
-        use_i64 = img.is_cuda and not torch.are_deterministic_algorithms_enabled()
+        use_i64 = (not fast_scatter) and img.is_cuda and not torch.are_deterministic_algorithms_enabled()
         scale = float(1 << 20)
         acc = torch.zeros(img.numel(), device=img.device, dtype=torch.int64) if use_i64 else None
         for start in range(0, len(cx), emitters_per_chunk):
@@ -608,37 +626,71 @@ class AcquisitionSim:
         phot = bright[:, None] * il * onf * mult
         yy, xx = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(W, device=dev, dtype=torch.float32), indexing='ij')
         mk = lambda q: q[..., 4, None, None] * (1 + q[..., 3, None, None] * torch.cos(q[..., 0, None, None] * xx + q[..., 1, None, None] * yy - q[..., 2, None, None]))
+
+        # Optional render_slice (e.g. centre 6-frame window of 18-frame blinking context): only render active emitters & needed frames!
+        fr_sl = getattr(self, 'render_slice', None)
+        steps_r = steps[:, fr_sl] if fr_sl is not None else steps
+        phot_r = phot[:, fr_sl] if fr_sl is not None else phot
+        onf_r = onf[:, fr_sl] if fr_sl is not None else onf
+        T_r = steps_r.shape[1]
+
         sim = self.sim; R = sim.R; hr = R // 2; margin = 6
-        img = torch.zeros(nb, T, H + 2 * (margin + hr) + 2, W + 2 * (margin + hr) + 2, device=dev)
+        img = torch.zeros(nb, T_r, H + 2 * (margin + hr) + 2, W + 2 * (margin + hr) + 2, device=dev)
         xr_, yr_ = x, y
+        psf_sum_out = torch.zeros(N, T_r, device=dev) if self.record_psf_sum else None
         if N > 0:
-            grp = torch.randint(0, len(self.psfs) if psf_var else 1, (N,), device=dev)
-            ang = isinstance(self.psfs[0], tuple)
-            psf = torch.zeros(N, R, R, device=dev)
-            if ang: psf1 = torch.zeros(N, R, R, device=dev)       # angle-1 PSF (psf = angle 0)
-            for gi, pm in enumerate(self.psfs):
-                m_ = grp == gi
-                if m_.any():
-                    psf[m_] = sim.render_psf(xr_[m_], yr_[m_], z[m_], pm[0] if ang else pm)
-                    if ang: psf1[m_] = sim.render_psf(xr_[m_], yr_[m_], z[m_], pm[1])
-            # halo-amplitude jitter: a fraction h ~ U(0, halo) of each emitter's light in a broad Gaussian (sigma 4 px)
-            hmax = p.get('halo', 0.0) if emitter_var else 0.0
-            if hmax > 0:
-                o_ = torch.arange(R, device=dev, dtype=torch.float32) - R // 2
-                fx_, fy_ = xr_ - torch.round(xr_), yr_ - torch.round(yr_)
-                gb = torch.exp(-0.5 * (((o_[None, None, :] - fx_[:, None, None]) ** 2 + (o_[None, :, None] - fy_[:, None, None]) ** 2) / 16.0))
-                gb = gb / gb.sum((1, 2), keepdim=True) * psf.sum((1, 2), keepdim=True)
-                hh = hmax * torch.rand(N, 1, 1, device=dev)
-                psf = (1 - hh) * psf + hh * gb
-                if ang: psf1 = (1 - hh) * psf1 + hh * gb
-            if self.record_psf_sum:
-                psf_sum = psf.sum((1, 2))[:, None].expand(N, T)
-                if ang: psf_sum = torch.where(((steps // 3)[fov] == 0), psf_sum, psf1.sum((1, 2))[:, None])
-            cx = torch.round(xr_).long() + margin + 1; cy = torch.round(yr_).long() + margin + 1
-            self._add_stamps(img, cx, cy, fov, phot, steps, psf, psf1 if ang else None)
+            act_idx = torch.nonzero(onf_r.sum(1) > 0)[:, 0] if fr_sl is not None else None
+            if act_idx is not None:
+                xa, ya, za, fova, phota = xr_[act_idx], yr_[act_idx], z[act_idx], fov[act_idx], phot_r[act_idx]
+            else:
+                xa, ya, za, fova, phota = xr_, yr_, z, fov, phot_r
+            Na = len(xa)
+            if Na > 0:
+                grp = torch.randint(0, len(self.psfs) if psf_var else 1, (Na,), device=dev)
+                ang = isinstance(self.psfs[0], tuple)
+                packed = self._get_packed_bank()
+                if packed is not None:
+                    bank, is_ang = packed
+                    pos = torch.stack([xa - torch.round(xa), ya - torch.round(ya), za.clamp(sim.zmin, sim.zmax)], 1)
+                    with torch.no_grad():
+                        if is_ang:
+                            idx_ab = torch.stack([2 * grp, 2 * grp + 1], 1)
+                            out_p = bank.evaluate(pos[:, None, :], idx_ab)
+                            psf, psf1 = out_p[:, 0], out_p[:, 1]
+                        else:
+                            psf = bank.evaluate(pos, grp)
+                            psf1 = None
+                else:
+                    psf = torch.zeros(Na, R, R, device=dev)
+                    psf1 = torch.zeros(Na, R, R, device=dev) if ang else None
+                    for gi, pm in enumerate(self.psfs):
+                        m_ = grp == gi
+                        if m_.any():
+                            psf[m_] = sim.render_psf(xa[m_], ya[m_], za[m_], pm[0] if ang else pm)
+                            if ang: psf1[m_] = sim.render_psf(xa[m_], ya[m_], za[m_], pm[1])
+                hmax = p.get('halo', 0.0) if emitter_var else 0.0
+                if hmax > 0:
+                    o_ = torch.arange(R, device=dev, dtype=torch.float32) - R // 2
+                    fx_, fy_ = xa - torch.round(xa), ya - torch.round(ya)
+                    gb = torch.exp(-0.5 * (((o_[None, None, :] - fx_[:, None, None]) ** 2 + (o_[None, :, None] - fy_[:, None, None]) ** 2) / 16.0))
+                    gb = gb / gb.sum((1, 2), keepdim=True) * psf.sum((1, 2), keepdim=True)
+                    hh = hmax * torch.rand(Na, 1, 1, device=dev)
+                    psf = (1 - hh) * psf + hh * gb
+                    if ang: psf1 = (1 - hh) * psf1 + hh * gb
+                if self.record_psf_sum:
+                    ps_a = psf.sum((1, 2))[:, None].expand(Na, T_r)
+                    if ang:
+                        ps_a = torch.where(((steps_r // 3)[fova] == 0), ps_a, psf1.sum((1, 2))[:, None])
+                    if act_idx is not None:
+                        psf_sum_out[act_idx] = ps_a
+                    else:
+                        psf_sum_out = ps_a.contiguous()
+                cx = torch.round(xa).long() + margin + 1; cy = torch.round(ya).long() + margin + 1
+                self._add_stamps(img, cx, cy, fova, phota, steps_r, psf, psf1 if ang else None,
+                                 fast_scatter=bool(getattr(self, 'fast_scatter', False)))
         off = margin + hr + 1
         img = img[:, :, off:off + H, off:off + W]
-        bgt, bst = self.background(nb, steps, mode=bgmode, **bgkw)
+        bgt, bst = self.background(nb, steps_r, mode=bgmode, **bgkw)
         mu = img + bgt
         Hm, Wm = self.rn_map.shape
         oy_ = torch.randint(0, Hm - H + 1, (nb,)).tolist(); ox_ = torch.randint(0, Wm - W + 1, (nb,)).tolist()
@@ -654,6 +706,11 @@ class AcquisitionSim:
         frames = (adu - sim.offset) * gain
         gt = dict(fov=fov, x=x, y=y, z=z, bright=bright, t0=t0, t1=t1, onf=onf, phot=phot)
         if self.record_psf_sum:
-            gt['psf_sum'] = psf_sum.contiguous() if N > 0 else torch.zeros(0, T, device=dev)
-        return dict(frames=frames, illum=mk(patt), illum_est=mk(P['patt_est']), patt=patt, patt_est=P['patt_est'],
-                    shift_est=P['shift_est'], rn=rn, bg=bgt, bg_static=bst, steps=steps, gt=gt, nb=nb)
+            gt['psf_sum'] = psf_sum_out.contiguous()
+        out = dict(frames=frames, illum=mk(patt[:, fr_sl] if fr_sl is not None else patt),
+                   illum_est=mk(P['patt_est'][:, fr_sl] if fr_sl is not None else P['patt_est']),
+                   patt=patt, patt_est=P['patt_est'], shift_est=P['shift_est'],
+                   rn=rn, bg=bgt, bg_static=bst, steps=steps, gt=gt, nb=nb)
+        if fr_sl is not None:
+            out['render_slice'] = fr_sl
+        return out

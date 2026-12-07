@@ -34,12 +34,16 @@ class SimWindow:
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
         self.min_on, self.min_phot = self.live.min_on, self.live.label_min if label_min is None else float(label_min)
         self.label_min = self.min_phot
-        if photon_label == 'detected':
-            for rs in self.live.gen.all_rs():
+        for rs in self.live.gen.all_rs():
+            rs.render_slice = slice(self.mid * self.T, (self.mid + 1) * self.T)
+            rs.fast_scatter = True
+            if photon_label == 'detected':
                 rs.record_psf_sum = True
 
     def window_frames(self, scene):
         """Extract the centre T-frame window [B, T, H, W] (float32) from a simulated scene."""
+        if scene.get('render_slice') is not None:
+            return scene['frames'].float()
         return scene['frames'][:, self.mid * self.T:(self.mid + 1) * self.T].float()
 
     def scenes(self, n, seed=None):
@@ -92,28 +96,31 @@ class SimWindow:
         rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device)."""
         g, h, mid, T = scene['gt'], self.halo, self.mid, self.T
         sl = slice(mid * T, (mid + 1) * T)
-        frames = scene['frames'][:, sl]
+        sliced = scene.get('render_slice') is not None
+        frames = scene['frames'] if sliced else scene['frames'][:, sl]
+        bg_win = scene['bg'] if sliced else scene['bg'][:, sl]
         side = frames.shape[-1]
         phot = g['phot'][:, sl]
         n_model = phot.sum(1)
         if self.photon_label == 'detected':
-            phot = phot * g['psf_sum'][:, sl]
+            psf_win = g['psf_sum'] if sliced else g['psf_sum'][:, sl]
+            phot = phot * psf_win
         n = phot.sum(1)
         onf = g['onf'][:, sl].sum(1)
         xr, yr = g['x'].round(), g['y'].round()
         keep = (xr >= h) & (xr < side - h) & (yr >= h) & (yr < side - h) & (n >= self.min_phot) & (onf >= self.min_on)
-        bgmap = scene['bg'][:, sl].sum(1)
+        bgmap = bg_win.sum(1)
         fov = g['fov'][keep].long()
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
         out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
                    bg=bgmap[fov, yi, xi])
         # per-frame background at the emitter's pixel [n, 6] and the read-noise variance there [n] (the per-frame intensity CRLB of tb.py)
-        out['bgi'] = scene['bg'][:, sl][fov, :, yi, xi]
+        out['bgi'] = bg_win[fov, :, yi, xi]
         if scene.get('rn') is not None:
             out['rn2'] = scene['rn'][fov, 0, yi, xi].float()**2
         if self.photon_label == 'detected':
             out['N_model'] = n_model[keep]
-            out['psf_sum'] = g['psf_sum'][:, sl][keep]          # [n, 6] detected / model photons per frame
+            out['psf_sum'] = psf_win[keep]          # [n, 6] detected / model photons per frame
         return out
 
     @staticmethod
