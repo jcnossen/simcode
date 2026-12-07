@@ -474,17 +474,19 @@ class FourPi24IntensityUNet(IntensityUNetBase):
     arch = 'fourpi_24_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003):
+    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, linear_only=False):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), 1, int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau = float(tau)
+        self.linear_only = bool(linear_only)
 
         M = self.T * self.C                                                    # 24 scalar channel intensities
         in_ch = 2 * M + 5 * self.C + 6
         n_off = M * (M - 1) // 2                                               # 276 lower-tri entries of 24x24 L
         nsc = M + 3 + 2 * self.C + M                                           # norm(b0), dxy, z, doff, norm(I0)
-        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=M, nsc=nsc, out_dim=2 * M + n_off,
+        out_dim = (M + n_off) if self.linear_only else (2 * M + n_off)
+        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=M, nsc=nsc, out_dim=out_dim,
                         dmap_hid=max(int(ch), 48), bf16=bf16)
         self.tril = torch.tril_indices(M, M, -1)
 
@@ -599,14 +601,19 @@ class FourPi24IntensityUNet(IntensityUNetBase):
 
         q = self.out(hm.float())
         sig0_f = sig0.reshape(n, M)
-        dI_add = q[:, :M].reshape(n, T, C) * sig0
-        a_diag = q[:, M:2 * M]
-        a_off = q[:, 2 * M:]
-        if getattr(self, 'linear_readout', False):
+        if getattr(self, 'linear_only', False):
             I = I0 + dI_lin
-            a_diag = a_diag.clamp(min=0.0)
+            a_diag = q[:, :M].clamp(min=0.0)
+            a_off = q[:, M:]
         else:
-            I = I0 + dI_lin + dI_add
+            dI_add = q[:, :M].reshape(n, T, C) * sig0
+            a_diag = q[:, M:2 * M]
+            a_off = q[:, 2 * M:]
+            if getattr(self, 'linear_readout', False):
+                I = I0 + dI_lin
+                a_diag = a_diag.clamp(min=0.0)
+            else:
+                I = I0 + dI_lin + dI_add
 
         ti, tj = self._tril(dev)
         L = torch.diag_embed(sig0_f * torch.exp(a_diag.clamp(-3.0, 3.0)))
@@ -685,18 +692,20 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
     arch = 'fourpi_3_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6):
+    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6, linear_only=False):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), 3, int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau, self.ridge = float(tau), float(ridge)
+        self.linear_only = bool(linear_only)
 
         in_ch = 2 * self.T * self.C + 5 * self.C + 6
         nt_off = self.K * (self.K - 1) // 2                                    # 3
         n_y = self.T * self.C * self.K                                         # 72
         n_off = self.T * self.C * nt_off                                       # 72
         nsc = self.T * self.C + 3 + 2 * self.C + n_y
-        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=n_y, nsc=nsc, out_dim=2 * n_y + n_off,
+        out_dim = (n_y + n_off) if self.linear_only else (2 * n_y + n_off)
+        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=n_y, nsc=nsc, out_dim=out_dim,
                         dmap_hid=max(int(ch), 48), bf16=bf16)
         self.tril = torch.tril_indices(self.K, self.K, -1)
 
@@ -816,17 +825,22 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
 
         q = self.out(hm.float())
         n_y = T * C * K
-        sig0 = L0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-3)
-        dY_add = q[:, :n_y].reshape(n, T, C, K) * sig0
-        a_diag = q[:, n_y:2 * n_y].reshape(n, T, C, K)
         nt_off = K * (K - 1) // 2
-        a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
         ti, tj = self._tril(dev)
-        if getattr(self, 'linear_readout', False):
+        if getattr(self, 'linear_only', False):
             Y = Y0 + dY_lin
-            a_diag = a_diag.clamp(min=0.0)
+            a_diag = q[:, :n_y].reshape(n, T, C, K).clamp(min=0.0)
+            a_off = q[:, n_y:].reshape(n, T, C, nt_off)
         else:
-            Y = Y0 + dY_lin + dY_add
+            sig0 = L0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-3)
+            dY_add = q[:, :n_y].reshape(n, T, C, K) * sig0
+            a_diag = q[:, n_y:2 * n_y].reshape(n, T, C, K)
+            a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
+            if getattr(self, 'linear_readout', False):
+                Y = Y0 + dY_lin
+                a_diag = a_diag.clamp(min=0.0)
+            else:
+                Y = Y0 + dY_lin + dY_add
         Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
         return dict(
             Y=Y, Lb=Lb, Y0=Y0, L0=L0,
