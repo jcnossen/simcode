@@ -402,14 +402,17 @@ class IntensityUNet(IntensityUNetBase):
         cy_m = dy.expand(n, P, P) / max(P // 2, 1)
 
         if getattr(self, 'linear_only', False):
-            # Exact 2x2 background-invariant inverse-variance matched filter on [g, 1]:
-            #   w0 . g == 1 AND w0 . 1 == 0 identically -> exact unit gain & exact constant-bg invariance!
+            # Positive inverse-variance matched filter w0 on (y - b0) (exact unit gain on g, zero negative-ring
+            # aberration loss!) + orthogonal signed residual filter D_orth perp to span(g, 1) (exact unit gain
+            # AND exact constant-background invariance for D_orth!).
             Q = P * P
             g_flat = g_2d.reshape(n, Q)
             one_flat = torch.ones_like(g_flat)
             B2 = torch.stack([g_flat, one_flat], 1)                                  # [n, 2, Q]
             rn2_flat = rn2_pt[:, 0].reshape(n, Q).clamp(min=0.0) if self.use_rn else torch.zeros(n, Q, device=dev)
             iv = 1.0 / (b0.clamp(min=0.0).mean(1)[:, None] + rn2_flat + 1.0)         # [n, Q]
+            g_iv = g_flat * iv
+            w0 = g_iv / (g_iv * g_flat).sum(-1, keepdim=True).clamp(min=1e-12)       # [n, Q], w0 . g == 1
             BV = B2 * iv[:, None, :]                                                 # [n, 2, Q]
             G2 = BV @ B2.transpose(-1, -2)                                           # [n, 2, 2]
             det2 = (G2[:, 0, 0] * G2[:, 1, 1] - G2[:, 0, 1] * G2[:, 1, 0]).clamp(min=1e-18)
@@ -417,7 +420,6 @@ class IntensityUNet(IntensityUNetBase):
                 (G2[:, 1, 1:2] * BV[:, 0] - G2[:, 0, 1:2] * BV[:, 1]) / det2[:, None],
                 (-G2[:, 1, 0:1] * BV[:, 0] + G2[:, 0, 0:1] * BV[:, 1]) / det2[:, None],
             ], 1)                                                                    # [n, 2, Q]
-            w0 = W2[:, 0]                                                            # [n, Q]
             flat_sub = flat - b0[..., None]
             I0 = (w0[:, None, :] * flat_sub).sum(-1)                                 # [n, T]
             with torch.no_grad():
