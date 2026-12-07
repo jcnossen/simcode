@@ -419,7 +419,8 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
                            tau_col=0.05, tau_pix=0.02, ptc_weight=1.0):
     """Single-pass streaming sCMOS calibration on 4Pi-SIMFLUX movie files + solved locs_*.npz."""
     from simcode.setups.fourpi import FourPiSetup
-    from simcode.processing.fourpi import Prefetch, settings, lut_of
+    from simcode.processing.fourpi import Prefetch, settings
+    from simcode.intensity_solve.fourpi import lut_of
 
     c = json.load(open(cfg_path))
     S = FourPiSetup()
