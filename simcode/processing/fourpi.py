@@ -314,7 +314,7 @@ def _run_solver(sv, int_net, a, wls_free, oo, *args, **kw):
             polish_iters = int(getattr(a, 'polish_iters', 0))
             return sv.solve_mf(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003), **kw)
         if getattr(int_net, 'arch', '') == 'fourpi_3_unet':
-            polish_iters = int(getattr(a, 'polish_iters', 0))
+            polish_iters = int(getattr(a, 'polish_iters', 3))
             return sv.solve_k3(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003),
                                ridge=getattr(int_net, 'ridge', 1e-6), **kw)
         wcan_tau = getattr(int_net, 'tau', 0.003)

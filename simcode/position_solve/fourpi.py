@@ -215,7 +215,7 @@ class FourPiSolve:
         self.tab_lim = (xr, zr)
         self._mf_meta = dict(coh=coh, tau=float(tau))
 
-    def build_k3_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.01, tau=0.003, ridge=1e-6, chunk=4096):
+    def build_k3_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, tau=0.003, ridge=1e-6, chunk=4096):
         """Tabulate K=3 biorthogonal W3(p) @ [inc, coh*cr, coh*ci] and PSF gradients per angle LUT for FourPi3BasisIntensityUNet.
         Stores self.tabs_angle: list of [4, 63, nz, ny, nx] (~107 MB/angle, builds in ~2.5 s)."""
         from simcode.intensity_solve.fourpi_emitter_net import canonical_basis3_and_W3
