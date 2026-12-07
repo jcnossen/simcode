@@ -23,7 +23,7 @@ from simcode.detector.sigma_scale import load as load_scale
 from simcode.detector.sim4pi import Sim4Pi
 from . import templates as PI
 from . import fourpi as J4
-from .fourpi_emitter_net import FourPiIntensityUNet, save_fourpi_intensity_net
+from .fourpi_emitter_net import FourPiIntensityUNet, FourPi24IntensityUNet, build_fourpi_intensity_net, save_fourpi_intensity_net
 from .train_loop import cosine_lr, ols_slope, run_intensity_training
 
 
@@ -71,7 +71,64 @@ def _target_photons_3(Yc, B_t):
     return (Yc[..., :3] * s).sum(-1)                                       # [m, T, C]
 
 
+def _full24_nll(r, L):
+    """Exact Gaussian NLL for r [m, M] under lower-triangular Cholesky L [m, M, M] -> nll [m], whitened z [m, M]."""
+    z = PI.forward_subst(L, r)
+    ld = torch.log(L.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12)).sum(-1)
+    return 0.5 * z.pow(2).sum(-1) + ld, z
+
+
+def _slope_terms(nh, ns, w_slope):
+    """SIM modulation slope (across frames) and 4Pi channel-ratio slope (across channels) for [m, T, C] photons."""
+    wt = ns.sum((1, 2))
+    we = nh.sum((1, 2))
+    ok = (wt > 150.0) & (we > 0.1 * wt)
+    sim_sl = nh.new_tensor(1.0)
+    ch_sl = nh.new_tensor(1.0)
+    loss_sl = nh.new_zeros(())
+    if ok.sum() > 8:
+        fe_t = nh[ok].sum(2) / we[ok, None].clamp(min=1e-6)
+        ft_t = ns[ok].sum(2) / wt[ok, None].clamp(min=1e-6)
+        sim_sl = ols_slope(fe_t.reshape(-1), ft_t.reshape(-1))
+        den = ns[ok].sum(2, keepdim=True).clamp(min=1e-3)
+        ce = (nh[ok] - nh[ok].mean(2, keepdim=True)) / den
+        ct = (ns[ok] - ns[ok].mean(2, keepdim=True)) / den
+        tok = (ns[ok].sum(2) > 0.05 * wt[ok, None])[..., None].expand_as(ct)
+        if tok.sum() > 16:
+            ch_sl = ols_slope(ce[tok], ct[tok])
+        if w_slope > 0.0:
+            loss_sl = 0.5 * ((sim_sl - 1.0).square() + (ch_sl - 1.0).square())
+    return loss_sl, sim_sl, ch_sl
+
+
+def fourpi_24_loss(ro, v, ang, w_slope=5.0):
+    """Full 24x24 Gaussian NLL + SIM/channel slope anchor for FourPi24IntensityUNet."""
+    I = ro['I']                                                            # [m, T, C]
+    L = ro['L']                                                            # [m, T*C, T*C]
+    m = I.shape[0]
+    if m < 2:
+        return I.sum() * 0.0, dict(nll=0.0, sim_sl=1.0, ch_sl=1.0, zstd=1.0)
+    T, C = I.shape[1:]
+    w0_ang = ro['w0_ang']                                                  # [m, nA, C, Q]
+    ang_idx = [0 if w0_ang.shape[1] == 1 else a for a in ang]
+    w0_t = w0_ang[:, ang_idx]
+    Q = w0_t.shape[-1]
+    Istar = (w0_t * v['mu_star'].reshape(m, T, C, Q)).sum(-1)              # [m, T, C]
+
+    nll, z = _full24_nll((I - Istar).reshape(m, T * C), L)
+    loss_nll = (nll / (T * C)).mean()
+    loss_sl, sim_sl, ch_sl = _slope_terms(I, Istar.detach(), w_slope)
+    return loss_nll + w_slope * loss_sl, dict(
+        nll=float(loss_nll.detach()),
+        sim_sl=float(sim_sl.detach()),
+        ch_sl=float(ch_sl.detach()),
+        zstd=float(z.detach().std()),
+    )
+
+
 def fourpi_direct_loss(ro, v, ang, w_slope=5.0):
+    if 'w0_ang' in ro:
+        return fourpi_24_loss(ro, v, ang, w_slope=w_slope)
     Y = ro['Y']                                                            # [m, T, C, K]
     Lb = ro['Lb']                                                          # [m, T, C, K, K]
     m = Y.shape[0]
@@ -91,24 +148,7 @@ def fourpi_direct_loss(ro, v, ang, w_slope=5.0):
 
     nh = _target_photons_3(Y, B_t)                                         # [m, T, C]
     ns = _target_photons_3(Ystar, B_t).detach()                            # [m, T, C]
-    wt = ns.sum((1, 2))
-    we = nh.sum((1, 2))
-    ok = (wt > 150.0) & (we > 0.1 * wt)
-    sim_sl = Y.new_tensor(1.0)
-    ch_sl = Y.new_tensor(1.0)
-    loss_sl = Y.new_zeros(())
-    if ok.sum() > 8:
-        fe_t = nh[ok].sum(2) / we[ok, None].clamp(min=1e-6)
-        ft_t = ns[ok].sum(2) / wt[ok, None].clamp(min=1e-6)
-        sim_sl = ols_slope(fe_t.reshape(-1), ft_t.reshape(-1))
-        den = ns[ok].sum(2, keepdim=True).clamp(min=1e-3)
-        ce = (nh[ok] - nh[ok].mean(2, keepdim=True)) / den
-        ct = (ns[ok] - ns[ok].mean(2, keepdim=True)) / den
-        tok = (ns[ok].sum(2) > 0.05 * wt[ok, None])[..., None].expand_as(ct)
-        if tok.sum() > 16:
-            ch_sl = ols_slope(ce[tok], ct[tok])
-        if w_slope > 0.0:
-            loss_sl = 0.5 * ((sim_sl - 1.0).square() + (ch_sl - 1.0).square())
+    loss_sl, sim_sl, ch_sl = _slope_terms(nh, ns, w_slope)
     return loss_nll + w_slope * loss_sl, dict(
         nll=float(loss_nll.detach()),
         sim_sl=float(sim_sl.detach()),
@@ -130,17 +170,32 @@ def evaluate(net, luts, val_data, coh=1.0, vread=1.35):
         if len(v['det']['b']) < 2:
             continue
         ro = net(v['img'], v['det'], v['p_map'], luts, cand=v['cand'], coh=coh, ang=ang, vread=vread)
-        Y, Lb = ro['Y'], ro['Lb']
-        m, T, C, K = Y.shape
-        W_ang, B_ang = ro['W_ang'], ro['B_ang']
-        ang_idx = [0 if W_ang.shape[1] == 1 else a for a in ang]
-        W_t, B_t = W_ang[:, ang_idx], B_ang[:, ang_idx]
-        Q = W_t.shape[-1]
-        Ystar = (W_t * v['mu_star'].reshape(m, T, C, 1, Q)).sum(-1)
-        nll_e, z = J4.block_nll(Y - Ystar, Lb)
-        nll_e = (nll_e / (T * C * K)).cpu().numpy()
+        is_24 = ('w0_ang' in ro)
+        if is_24:
+            I, L = ro['I'], ro['L']
+            m, T, C = I.shape
+            w0_ang = ro['w0_ang']
+            ang_idx = [0 if w0_ang.shape[1] == 1 else a for a in ang]
+            w0_t = w0_ang[:, ang_idx]
+            Istar = (w0_t * v['mu_star'].reshape(m, T, C, w0_t.shape[-1])).sum(-1)
+            nll_e, z = _full24_nll((I - Istar).reshape(m, T * C), L)
+            nll_e = (nll_e / (T * C)).cpu().numpy()
+            sq_np = ((I - Istar) ** 2).cpu().numpy()
+            nh_all, ns_all = I, Istar
+        else:
+            Y, Lb = ro['Y'], ro['Lb']
+            m, T, C, K = Y.shape
+            W_ang, B_ang = ro['W_ang'], ro['B_ang']
+            ang_idx = [0 if W_ang.shape[1] == 1 else a for a in ang]
+            W_t, B_t = W_ang[:, ang_idx], B_ang[:, ang_idx]
+            Q = W_t.shape[-1]
+            Ystar = (W_t * v['mu_star'].reshape(m, T, C, 1, Q)).sum(-1)
+            nll_e, z = J4.block_nll(Y - Ystar, Lb)
+            nll_e = (nll_e / (T * C * K)).cpu().numpy()
+            sq_np = ((Y[..., 0] - Ystar[..., 0]) ** 2).cpu().numpy()
+            nh_all = _target_photons_3(Y, B_t)
+            ns_all = _target_photons_3(Ystar, B_t)
         z_np = z.cpu().numpy()
-        sq_np = ((Y[..., 0] - Ystar[..., 0]) ** 2).cpu().numpy()
         nn_np = v['nn'].cpu().numpy()
         is_iso = nn_np > 6.0
         is_crd = ~is_iso
@@ -155,21 +210,9 @@ def evaluate(net, luts, val_data, coh=1.0, vread=1.35):
         sim_all.append(info['sim_sl']); ch_all.append(info['ch_sl'])
 
         if is_iso.sum() > 8:
-            iso_t = torch.as_tensor(is_iso, device=Y.device)
-            nh = _target_photons_3(Y[iso_t], B_t[iso_t])
-            ns = _target_photons_3(Ystar[iso_t], B_t[iso_t])
-            wt = ns.sum((1, 2)); we = nh.sum((1, 2))
-            ok = (wt > 150.0) & (we > 0.1 * wt)
-            if ok.sum() > 8:
-                fe_t = nh[ok].sum(2) / we[ok, None].clamp(min=1e-6)
-                ft_t = ns[ok].sum(2) / wt[ok, None].clamp(min=1e-6)
-                sim_iso.append(float(ols_slope(fe_t.reshape(-1), ft_t.reshape(-1))))
-                den = ns[ok].sum(2, keepdim=True).clamp(min=1e-3)
-                ce = (nh[ok] - nh[ok].mean(2, keepdim=True)) / den
-                ct = (ns[ok] - ns[ok].mean(2, keepdim=True)) / den
-                tok = (ns[ok].sum(2) > 0.05 * wt[ok, None])[..., None].expand_as(ct)
-                if tok.sum() > 16:
-                    ch_iso.append(float(ols_slope(ce[tok], ct[tok])))
+            iso_t = torch.as_tensor(is_iso, device=nh_all.device)
+            _, s_iso, c_iso = _slope_terms(nh_all[iso_t], ns_all[iso_t], 0.0)
+            sim_iso.append(float(s_iso)); ch_iso.append(float(c_iso))
     if was_train:
         net.train()
     return dict(
@@ -218,9 +261,13 @@ class FourPiIntensityTask:
         self.vread = float(cfg.get('vread', 1.14 ** 2 + 0.2 ** 2))
         self.use_tensorboard = bool(cfg.get('tensorboard', False))
 
-        raw_net = FourPiIntensityUNet(**cfg['model']).to(dev)
+        arch = cfg.get('arch', 'fourpi_intensity_unet')
+        model_kw = dict(cfg['model'])
+        if arch == 'fourpi_24_unet':
+            model_kw.pop('K', None)
+        raw_net = build_fourpi_intensity_net(arch, wls_free=True, **model_kw).to(dev)
         meta = dict(
-            arch=raw_net.arch, wls_free=True, model=cfg['model'],
+            arch=raw_net.arch, wls_free=True, model=model_kw,
             base=cfg['base'], psf=psf, psf_angle1=psf1, coh=self.coh,
         )
         return raw_net, meta
