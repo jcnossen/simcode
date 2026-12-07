@@ -84,7 +84,7 @@ DEFAULTS = {
     'name': None, 'movie': None, 'out': None,
     'beads': None,
     'setup': 'widefield',
-    'camera': dict(type='scmos', gain_e_per_adu=None, offset_adu=None, offset_map=None, readnoise_e=None, dark=None, readnoise_from=None,
+    'camera': dict(type='scmos', gain_e_per_adu=None, offset_adu=None, offset_map=None, readnoise_e=None, readnoise_map=None, dark=None, readnoise_from=None,
                    map_frames=20000, gain_frames=12000),
     'channels': None,
     'registration': dict(mode='insitu', map=None, order=2, frames=0, frame0=0, sum=6, chunk=600, calib_frames=1200, calib_n=3000,
