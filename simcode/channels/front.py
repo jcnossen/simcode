@@ -35,7 +35,15 @@ def blur(img, s):
 
 def nn_dist(w, cx, cy, far=99.0):
     """distance (px) of every candidate to the nearest other candidate of the same window (far if alone)"""
-    dd = torch.full((len(w),), far, device=w.device)
+    n = len(w)
+    if n == 0:
+        return torch.empty(0, device=w.device, dtype=torch.float32)
+    if n <= 4096:
+        pts = torch.stack([cx, cy], 1).float()
+        D = torch.cdist(pts, pts)
+        mask = (w[:, None] != w[None, :]) | torch.eye(n, device=w.device, dtype=torch.bool)
+        return D.masked_fill(mask, far).min(1).values
+    dd = torch.full((n,), far, device=w.device)
     for wv in torch.unique(w):
         s = torch.nonzero(w == wv)[:, 0]
         if len(s) > 1:

@@ -27,7 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
-from .emitter_net import SIG_SPLAT, _OFFS, own_stamp
+from .unet_base import IntensityUNetBase, SIG_SPLAT, _OFFS, nbr_splat_map, nbr_splat_patches, own_stamp
 from . import fourpi as J4
 
 
@@ -66,43 +66,13 @@ def _apply_chol_refine(L0, a_diag, a_off, tril_i, tril_j):
 def nbr_map_4pi(p_map, b, iy, ix, x, y, p, z):
     """Detector probability map p_map [B, H, W] and 3D candidates -> [B, 3, H, W]:
     ch 0 = Gaussian splat of p, ch 1 = Gaussian splat of p * z, ch 2 = p_map."""
-    B, H, W = p_map.shape
-    dev = p_map.device
-    o = _OFFS.to(dev)
-    sp = torch.zeros(B * H * W, device=dev, dtype=torch.float32)
-    spz = torch.zeros(B * H * W, device=dev, dtype=torch.float32)
-    if len(b):
-        pf = p.float()
-        zf = z.float()
-        py = iy[:, None, None] + o[None, :, None]
-        px = ix[:, None, None] + o[None, None, :]
-        v = pf[:, None, None] * torch.exp(
-            -((px - x.float()[:, None, None]) ** 2 + (py - y.float()[:, None, None]) ** 2) / (2.0 * SIG_SPLAT ** 2)
-        )
-        ok = (py >= 0) & (py < H) & (px >= 0) & (px < W)
-        bb = b.long()[:, None, None].expand_as(py)
-        flat_idx = (((bb * H + py) * W + px)[ok],)
-        sp.index_put_(flat_idx, v[ok], accumulate=True)
-        spz.index_put_(flat_idx, (v * zf[:, None, None])[ok], accumulate=True)
-    return torch.stack([sp.reshape(B, H, W), spz.reshape(B, H, W), p_map.float()], 1)
+    return nbr_splat_map(p_map, b, iy, ix, x, y, p, z=z)
 
 
 def nbr_patches_4pi(nmap, b, iy, ix, x, y, p, z, P=15):
     """Crop 4Pi neighbor map [B, 3, H, W] at (b, iy, ix), subtract self, and return [n, 4, P, P]:
     (nbr_p_splat, nbr_z, nbr_dz, p_map_patch)."""
-    if len(b) == 0:
-        return nmap.new_zeros(0, 4, P, P)
-    _, _, H, W = nmap.shape
-    pt = extract_patches(nmap, b.long(), iy.long(), ix.long(), P)          # [n, 3, P, P]
-    off = torch.stack([x.float() - ix.float(), y.float() - iy.float()], 1)
-    own = own_stamp(off, p, iy.long(), ix.long(), H, W, P)                 # [n, P, P]
-    zf = z.float()[:, None, None]
-    sp_nbr = (pt[:, 0] - own).clamp(min=0.0)
-    spz_nbr = pt[:, 1] - own * zf
-    denom = sp_nbr + 0.05
-    z_nbr = (spz_nbr / denom).clamp(-2.0, 2.0)
-    dz_nbr = ((spz_nbr - sp_nbr * zf) / denom).clamp(-2.0, 2.0)
-    return torch.stack([sp_nbr, z_nbr, dz_nbr, pt[:, 2]], 1)
+    return nbr_splat_patches(nmap, b, iy, ix, x, y, p, P=P, z=z)
 
 
 class FourPiResidWLSNet(nn.Module):
@@ -173,7 +143,7 @@ class FourPiResidWLSNet(nn.Module):
         return out
 
 
-class FourPiIntensityUNet_WLS(nn.Module):
+class FourPiIntensityUNet_WLS(IntensityUNetBase):
     """2-level residual patch U-Net on top of FourPiJointIntensitySolve (WLS-based, ~900k params).
 
     Pads 15 x 15 -> 16 x 16, runs a 2-scale U-Net with skip connections, applies an orthogonal signed
@@ -187,32 +157,12 @@ class FourPiIntensityUNet_WLS(nn.Module):
     def __init__(self, T=6, C=4, K=7, P=15, ch=48, bf16=True):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), int(K), int(P)
-        self.ch, self.bf16 = int(ch), bool(bf16)
         in_ch = 3 * self.T * self.C
-        c1, c2, c3 = ch, ch * 2, ch * 3
-        self.enc1 = nn.Sequential(nn.Conv2d(in_ch, c1, 3, padding=1), ResBlock(c1, 1))
-        self.down1 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
-        self.enc2 = ResBlock(c2, 1)
-        self.down2 = nn.Conv2d(c2, c3, 3, stride=2, padding=1)
-        self.mid = ResBlock(c3, 1)
-        self.up2 = nn.Conv2d(c3 + c2, c2, 3, padding=1)
-        self.dec2 = ResBlock(c2, 1)
-        self.up1 = nn.Conv2d(c2 + c1, c1, 3, padding=1)
-        self.dec1 = ResBlock(c1, 1)
-
-        # Per-pixel residual filter weights for (T, C, K) over (y - mu1)
-        self.dmap = nn.Sequential(nn.Conv2d(c1, 48, 3, padding=1), nn.GELU(), nn.Conv2d(48, self.T * self.C * self.K, 1))
-        nn.init.zeros_(self.dmap[-1].weight)
-        nn.init.zeros_(self.dmap[-1].bias)
-
-        self.pool = nn.AdaptiveAvgPool2d(3)
         nt_off = self.K * (self.K - 1) // 2
         n_y = self.T * self.C * self.K
         n_off = self.T * self.C * nt_off
-        self.mlp = nn.Sequential(nn.Linear(c3 * 9 + 3 + n_y, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU())
-        self.out = nn.Linear(256, 2 * n_y + n_off)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
+        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=n_y, nsc=3 + n_y, out_dim=2 * n_y + n_off,
+                        dmap_hid=48, bf16=bf16)
         self.tril = torch.tril_indices(self.K, self.K, -1)
 
     def _tril(self, dev):
@@ -232,23 +182,7 @@ class FourPiIntensityUNet_WLS(nn.Module):
         inp, res, sc = _extract_4pi_features(o, det)                       # res: [n, T, C, P, P]
         y_sc = norm_photons(Y0).reshape(n, -1)
 
-        pad_tot = (4 - P % 4) % 4
-        p_lo = pad_tot // 2
-        p_hi = pad_tot - p_lo
-
-        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and Y0.is_cuda):
-            xin = F.pad(inp, (p_lo, p_hi, p_lo, p_hi), mode='replicate') if pad_tot else inp
-            e1 = self.enc1(xin)
-            e2 = self.enc2(F.gelu(self.down1(e1)))
-            mid = self.mid(F.gelu(self.down2(e2)))
-            u2 = F.interpolate(mid, size=e2.shape[-2:], mode='bilinear', align_corners=False)
-            d2 = self.dec2(F.gelu(self.up2(torch.cat([u2, e2], 1))))
-            u1 = F.interpolate(d2, size=e1.shape[-2:], mode='bilinear', align_corners=False)
-            d1_full = self.dec1(F.gelu(self.up1(torch.cat([u1, e1], 1))))
-            hmap = d1_full[:, :, p_lo:p_lo + P, p_lo:p_lo + P] if pad_tot else d1_full
-            df1 = F.gelu(self.dmap[0](hmap))
-            h = self.pool(mid).flatten(1)
-            hm = self.mlp(torch.cat([h, sc, y_sc], 1))
+        _, df1, hm = self._run_unet(inp, torch.cat([sc, y_sc], 1), P)
 
         d_raw = self.dmap[2](df1.float()).reshape(n, T, C, K, P * P)
         # Scale by W_eff peak and project out the emitter's own incoherent basis g0 (exact unit gain on isolated spots!)
@@ -283,7 +217,7 @@ class FourPiIntensityUNet_WLS(nn.Module):
         return out
 
 
-class FourPiIntensityUNet(nn.Module):
+class FourPiIntensityUNet(IntensityUNetBase):
     """100% WLS-free 2-level residual patch U-Net for 4Pi intensity & basis read-outs (~1.9M params at ch=64).
 
     Matches widefield IntensityUNet (DetectorNet -> FourPiIntensityUNet -> FourPiSolve) with zero WLS pass:
@@ -302,7 +236,6 @@ class FourPiIntensityUNet(nn.Module):
     def __init__(self, T=6, C=4, K=7, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), int(K), int(P)
-        self.ch, self.bf16 = int(ch), bool(bf16)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau, self.ridge = float(tau), float(ridge)
 
@@ -312,31 +245,12 @@ class FourPiIntensityUNet(nn.Module):
         #   cx_m, cy_m [2], nbrp (sp, z_nbr, dz_nbr, p_map) [4],
         #   own 4-ch x 3-comp (inc, cr, ci) normalized PSF templates [3*C]
         in_ch = 2 * self.T * self.C + 5 * self.C + 6
-        c1, c2, c3 = ch, ch * 2, ch * 3
-        self.enc1 = nn.Sequential(nn.Conv2d(in_ch, c1, 3, padding=1), ResBlock(c1, 1))
-        self.down1 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
-        self.enc2 = ResBlock(c2, 1)
-        self.down2 = nn.Conv2d(c2, c3, 3, stride=2, padding=1)
-        self.mid = ResBlock(c3, 1)
-        self.up2 = nn.Conv2d(c3 + c2, c2, 3, padding=1)
-        self.dec2 = ResBlock(c2, 1)
-        self.up1 = nn.Conv2d(c2 + c1, c1, 3, padding=1)
-        self.dec1 = ResBlock(c1, 1)
-
-        d_hid = max(ch, 48)
-        self.dmap = nn.Sequential(nn.Conv2d(c1, d_hid, 3, padding=1), nn.GELU(), nn.Conv2d(d_hid, self.T * self.C * self.K, 1))
-        nn.init.zeros_(self.dmap[-1].weight)
-        nn.init.zeros_(self.dmap[-1].bias)
-
-        self.pool = nn.AdaptiveAvgPool2d(3)
         nt_off = self.K * (self.K - 1) // 2
         n_y = self.T * self.C * self.K
         n_off = self.T * self.C * nt_off
         nsc = self.T * self.C + 3 + 2 * self.C + n_y   # norm(b0), dxy, z, doff, norm(Y0)
-        self.mlp = nn.Sequential(nn.Linear(c3 * 9 + nsc, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU())
-        self.out = nn.Linear(256, 2 * n_y + n_off)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
+        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=n_y, nsc=nsc, out_dim=2 * n_y + n_off,
+                        dmap_hid=max(int(ch), 48), bf16=bf16)
         self.tril = torch.tril_indices(self.K, self.K, -1)
 
     def _tril(self, dev):
@@ -415,7 +329,7 @@ class FourPiIntensityUNet(nn.Module):
             S0 = (W_t * V0[:, :, :, None, :]) @ W_t.transpose(-1, -2)
             S0 = 0.5 * (S0 + S0.transpose(-1, -2))
             S0 = S0 + 1e-6 * torch.diag_embed(S0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12))
-            L0 = J4.chol_robust(S0)
+            L0 = J4.chol_robust(S0, sync=False)
 
         # Own normalized 4Pi PSF basis templates (inc, cr, ci) per channel -> [n, 3*C, P, P]
         B_mean = B_ang.mean(1)[:, :, :3].reshape(n, C, 3, P, P)
@@ -443,23 +357,7 @@ class FourPiIntensityUNet(nn.Module):
             norm_photons(Y0).reshape(n, -1),
         ], 1)
 
-        pad_tot = (4 - P % 4) % 4
-        p_lo = pad_tot // 2
-        p_hi = pad_tot - p_lo
-
-        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
-            xin = F.pad(inp, (p_lo, p_hi, p_lo, p_hi), mode='replicate') if pad_tot else inp
-            e1 = self.enc1(xin)
-            e2 = self.enc2(F.gelu(self.down1(e1)))
-            mid = self.mid(F.gelu(self.down2(e2)))
-            u2 = F.interpolate(mid, size=e2.shape[-2:], mode='bilinear', align_corners=False)
-            d2 = self.dec2(F.gelu(self.up2(torch.cat([u2, e2], 1))))
-            u1 = F.interpolate(d2, size=e1.shape[-2:], mode='bilinear', align_corners=False)
-            d1_full = self.dec1(F.gelu(self.up1(torch.cat([u1, e1], 1))))
-            hmap = d1_full[:, :, p_lo:p_lo + P, p_lo:p_lo + P] if pad_tot else d1_full
-            df1 = F.gelu(self.dmap[0](hmap))
-            h = self.pool(mid).flatten(1)
-            hm = self.mlp(torch.cat([h, sc], 1))
+        _, df1, hm = self._run_unet(inp, sc, P)
 
         d_raw = self.dmap[2](df1.float()).reshape(n, T, C, K, Q)
         w_peak = W_t.abs().amax(-1, keepdim=True).clamp(min=1e-6)

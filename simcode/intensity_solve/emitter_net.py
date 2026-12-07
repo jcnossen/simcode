@@ -23,72 +23,28 @@ import torch.nn.functional as F
 
 from simcode.layers.blocks import ResBlock, extract_patches, norm_photons
 from . import templates as PI
+from .unet_base import (
+    IntensityUNetBase,
+    SIG_SPLAT,
+    _OFFS,
+    _crop_center,
+    nbr_splat_map,
+    nbr_splat_patches,
+    own_stamp,
+)
 
 NBR_PMIN = 0.2
-SIG_SPLAT = 0.5
-_OFFS = torch.arange(-3, 4)
-
-
-def _crop_center(g, P):
-    """Center-crop [..., S, S] PSF stamp to [..., P, P] (or zero-pad if S < P)."""
-    S = g.shape[-1]
-    if S == P:
-        return g
-    if S > P:
-        o = (S - P) // 2
-        return g[..., o:o + P, o:o + P].contiguous()
-    pad = (P - S) // 2
-    return F.pad(g, (pad, P - S - pad, pad, P - S - pad))
 
 
 def nbr_map(p_map, b, iy, ix, x, y, p):
     """Detector probability map p_map [B, H, W] and candidates (b, iy, ix, x, y, p) -> [B, 2, H, W]:
     channel 0 = Gaussian splat (sigma 0.5 px) of all candidates weighted by p, channel 1 = p_map."""
-    B, H, W = p_map.shape
-    dev = p_map.device
-    o = _OFFS.to(dev)
-    sp = torch.zeros(B * H * W, device=dev, dtype=torch.float32)
-    if len(b):
-        pf = p.float()
-        py = iy[:, None, None] + o[None, :, None]
-        px = ix[:, None, None] + o[None, None, :]
-        v = pf[:, None, None] * torch.exp(
-            -((px - x.float()[:, None, None]) ** 2 + (py - y.float()[:, None, None]) ** 2) / (2.0 * SIG_SPLAT ** 2)
-        )
-        ok = (py >= 0) & (py < H) & (px >= 0) & (px < W)
-        bb = b.long()[:, None, None].expand_as(py)
-        sp.index_put_((((bb * H + py) * W + px)[ok],), v[ok], accumulate=True)
-    return torch.stack([sp.reshape(B, H, W), p_map.float()], 1)
-
-
-def own_stamp(off, p, iy, ix, H, W, P=21):
-    """Candidate's own splat stamp in patch coordinates [n, P, P] (matching nbr_map)."""
-    n = len(p)
-    h = P // 2
-    dev = off.device
-    o = _OFFS.to(dev)
-    v = p.float()[:, None, None] * torch.exp(
-        -((o[None, None, :] - off[:, 0, None, None]) ** 2 + (o[None, :, None] - off[:, 1, None, None]) ** 2)
-        / (2.0 * SIG_SPLAT ** 2)
-    )
-    ok = (
-        ((iy[:, None, None] + o[None, :, None]) >= 0) & ((iy[:, None, None] + o[None, :, None]) < H)
-        & ((ix[:, None, None] + o[None, None, :]) >= 0) & ((ix[:, None, None] + o[None, None, :]) < W)
-    )
-    st = torch.zeros(n, P, P, device=dev, dtype=torch.float32)
-    st[:, h - 3:h + 4, h - 3:h + 4] = v * ok
-    return st
+    return nbr_splat_map(p_map, b, iy, ix, x, y, p, z=None)
 
 
 def nbr_patches(nbr, b, iy, ix, x, y, p, P=21):
     """Crop neighbor maps [B, 2, H, W] at (b, iy, ix) and subtract each candidate's own splat."""
-    if len(b) == 0:
-        return nbr.new_zeros(0, 2, P, P)
-    _, _, H, W = nbr.shape
-    pt = extract_patches(nbr, b.long(), iy.long(), ix.long(), P)
-    off = torch.stack([x.float() - ix.float(), y.float() - iy.float()], 1)
-    pt[:, 0] = (pt[:, 0] - own_stamp(off, p, iy.long(), ix.long(), H, W, P)).clamp(min=0.0)
-    return pt
+    return nbr_splat_patches(nbr, b, iy, ix, x, y, p, P=P, z=None)
 
 
 class ResidWLSNet(nn.Module):
@@ -352,7 +308,7 @@ class FullEmitterIntNet(nn.Module):
         return dict(I=I, L=L, sig=sig, bg_t=bg, Ilin=Ilin)
 
 
-class IntensityUNet(nn.Module):
+class IntensityUNet(IntensityUNetBase):
     """Per-emitter 2-level residual U-Net intensity estimator (~900k params, no WLS pass).
 
     Pads the P x P patch (default 21 x 21) to a multiple of 4 (24 x 24) for a clean 2-level U-Net
@@ -367,34 +323,11 @@ class IntensityUNet(nn.Module):
         super().__init__()
         self.T = int(T)
         self.P = int(P)
-        self.ch = int(ch)
-        self.bf16 = bool(bf16)
         in_ch = 2 * self.T + 7  # norm(pt), norm(mean), lin, lin_mean, cx, cy, nbr(2), g_norm
-        c1, c2, c3 = ch, ch * 2, ch * 3
-        self.enc1 = nn.Sequential(nn.Conv2d(in_ch, c1, 3, padding=1), ResBlock(c1, 1))
-        self.down1 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
-        self.enc2 = ResBlock(c2, 1)
-        self.down2 = nn.Conv2d(c2, c3, 3, stride=2, padding=1)
-        self.mid = ResBlock(c3, 1)
-        self.up2 = nn.Conv2d(c3 + c2, c2, 3, padding=1)
-        self.dec2 = ResBlock(c2, 1)
-        self.up1 = nn.Conv2d(c2 + c1, c1, 3, padding=1)
-        self.dec1 = ResBlock(c1, 1)
-
-        self.wmap = nn.Sequential(nn.Conv2d(c1, 32, 3, padding=1), nn.GELU(), nn.Conv2d(32, 1, 1))
-        nn.init.zeros_(self.wmap[-1].weight)
-        nn.init.zeros_(self.wmap[-1].bias)
-        self.dmap = nn.Sequential(nn.Conv2d(c1, 32, 3, padding=1), nn.GELU(), nn.Conv2d(32, self.T, 1))
-        nn.init.zeros_(self.dmap[-1].weight)
-        nn.init.zeros_(self.dmap[-1].bias)
-
-        self.pool = nn.AdaptiveAvgPool2d(3)
-        nsc = self.T + 3  # norm(b0) [T], off [2], z [1]
-        self.mlp = nn.Sequential(nn.Linear(c3 * 9 + nsc, 256), nn.GELU(), nn.Linear(256, 256), nn.GELU())
+        nsc = self.T + 3        # norm(b0) [T], off [2], z [1]
         nt = self.T * (self.T + 1) // 2
-        self.out = nn.Linear(256, self.T + nt + self.T)
-        nn.init.zeros_(self.out.weight)
-        nn.init.zeros_(self.out.bias)
+        self._init_unet(in_ch=in_ch, ch=ch, dmap_out=self.T, nsc=nsc, out_dim=self.T + nt + self.T,
+                        dmap_hid=32, bf16=bf16, with_wmap=True)
         self.tril = torch.tril_indices(self.T, self.T, -1)
 
     def _diag_idx(self, dev):
@@ -451,24 +384,9 @@ class IntensityUNet(nn.Module):
         ], 1)
         sc = torch.cat([norm_photons(b0), off, z[:, None]], 1)
 
-        pad_tot = (4 - P % 4) % 4
-        p_lo = pad_tot // 2
-        p_hi = pad_tot - p_lo
-
+        hmap, df1, hm = self._run_unet(inp, sc, P)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
-            xin = F.pad(inp, (p_lo, p_hi, p_lo, p_hi), mode='replicate') if pad_tot else inp
-            e1 = self.enc1(xin)
-            e2 = self.enc2(F.gelu(self.down1(e1)))
-            mid = self.mid(F.gelu(self.down2(e2)))
-            u2 = F.interpolate(mid, size=e2.shape[-2:], mode='bilinear', align_corners=False)
-            d2 = self.dec2(F.gelu(self.up2(torch.cat([u2, e2], 1))))
-            u1 = F.interpolate(d2, size=e1.shape[-2:], mode='bilinear', align_corners=False)
-            d1_full = self.dec1(F.gelu(self.up1(torch.cat([u1, e1], 1))))
-            hmap = d1_full[:, :, p_lo:p_lo + P, p_lo:p_lo + P] if pad_tot else d1_full
             m1 = F.gelu(self.wmap[0](hmap))
-            df1 = F.gelu(self.dmap[0](hmap))
-            h = self.pool(mid).flatten(1)
-            hm = self.mlp(torch.cat([h, sc], 1))
 
         m = self.wmap[2](m1.float())[:, 0]
         d = self.dmap[2](df1.float())

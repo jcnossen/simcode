@@ -87,63 +87,116 @@ def _gate(G, R, r0, k, rz):
     return offs, torch.stack(d2)
 
 
+def _unfold_nb(t, R, fill=0.0):
+    """[B, H, W] float32 -> [B, (2R+1)^2, H, W] unfolded neighbourhood with constant `fill` padding."""
+    B, H, W = t.shape
+    K = 2 * R + 1
+    tp = F.pad(t.unsqueeze(1), (R, R, R, R), mode='constant', value=fill)
+    return F.unfold(tp, kernel_size=K).view(B, K * K, H, W)
+
+
 def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
     p = G['p']
     B, H, W = p.shape
+    K = 2 * R + 1
+    K2 = K * K
+    c0 = K2 // 2
+    offs = [(dy, dx) for dy in range(-R, R + 1) for dx in range(-R, R + 1) if (dy, dx) != (0, 0)]
+    nb_idx = [i for i in range(K2) if i != c0]
+    nb_t = torch.tensor(nb_idx, device=p.device, dtype=torch.long)
+
     cand = p > cand_th
-    offs, d2 = _gate(G, R, r0, k, rz)
-    link = [cand & _shift(cand, dy, dx, False) & (d2[i] <= 1.) for i, (dy, dx) in enumerate(offs)]
-    ids = torch.arange(B*H*W, device=p.device).view(B, H, W)
-    key = torch.where(cand, p.double() + 1e-9*(1. - ids.double()/(B*H*W)), torch.full_like(p, -1., dtype=torch.double))   # deterministic tie-break
-    # greedy seeds: a candidate is a seed when no not-yet-taken linked candidate has a higher key; a seed takes all its linked candidates
-    U, owner, seeds = cand.clone(), torch.full_like(ids, -1), torch.zeros_like(cand)
-    for _ in range(iters):
-        if not bool(U.any()): break
-        higher = torch.zeros_like(cand)
-        for i, (dy, dx) in enumerate(offs):
-            higher |= link[i] & _shift(U, dy, dx, False) & (_shift(key, dy, dx, -1.) > key)
+    s2 = 0.5 * (G['sx'] ** 2 + G['sy'] ** 2)
+    sz2 = G['sz'] ** 2
+
+    # Unfold x, y, z, s2, sz2, cand, p in ONE batched float32 unfold call: [B, 7, K2-1, H, W]
+    geom = torch.stack([G['x'], G['y'], G['z'], s2, sz2, cand.float(), torch.where(cand, p, torch.full_like(p, -1.0))], 1)
+    gp = F.pad(geom, (R, R, R, R), mode='constant', value=0.0)
+    gnb = F.unfold(gp, kernel_size=K).view(B, 7, K2, H, W)[:, :, nb_t]
+    dx2 = (G['x'][:, None] - gnb[:, 0]) ** 2 + (G['y'][:, None] - gnb[:, 1]) ** 2
+    dz2 = (G['z'][:, None] - gnb[:, 2]) ** 2
+    d2 = dx2 / (r0 ** 2 + k ** 2 * (s2[:, None] + gnb[:, 3])) + dz2 / (rz ** 2 + k ** 2 * (sz2[:, None] + gnb[:, 4]))
+    cand_nb = gnb[:, 5] > 0.5
+    p_nb = torch.where(cand_nb, gnb[:, 6], torch.full_like(gnb[:, 6], -1.0))
+    link = cand[:, None] & cand_nb & (d2 <= 1.0)
+
+    # Exact deterministic tie-break in pure int64/float32 (higher p wins; on tie, smaller linear pixel id wins)
+    ids = torch.arange(B * H * W, device=p.device, dtype=torch.long).view(B, H, W)
+    delta_id = torch.tensor([dy * W + dx for dy, dx in offs], device=p.device, dtype=torch.long)[None, :, None, None]
+    ids_nb = ids[:, None] + delta_id
+    p_self = torch.where(cand, p, torch.full_like(p, -1.0))
+    key_gt = (p_nb > p_self[:, None]) | ((p_nb == p_self[:, None]) & (ids_nb < ids[:, None]))
+
+    # Greedy seeds: a candidate is a seed when no not-yet-taken linked candidate has a higher key; a seed takes all its linked candidates
+    U = cand.clone()
+    owner = torch.full_like(ids, -1)
+    seeds = torch.zeros_like(cand)
+    neg1_f = torch.tensor(-1.0, device=p.device, dtype=p.dtype)
+    for it in range(iters):
+        if it > 0 and (it % 4 == 0) and not bool(U.any()):
+            break
+        U_nb = _unfold_nb(U.float(), R, 0.0)[:, nb_t] > 0.5
+        higher = (link & U_nb & key_gt).any(1)
         S = U & ~higher
-        bk = torch.where(S, key, torch.full_like(key, -1.)); bid = torch.where(S, ids, torch.full_like(ids, -1))
-        for i, (dy, dx) in enumerate(offs):
-            sj, kj = _shift(S, dy, dx, False), _shift(key, dy, dx, -1.)
-            m = link[i] & sj & (kj > bk)
-            bk = torch.where(m, kj, bk); bid = torch.where(m, _shift(ids, dy, dx, -1), bid)
+        S_nb = _unfold_nb(S.float(), R, 0.0)[:, nb_t] > 0.5
+        cand_p = torch.where(link & S_nb, p_nb, neg1_f)
+        # Row-major nb_idx means smaller j has smaller linear id; torch.max returns first maximum -> exact tie-break
+        best_nb_p, best_nb_j = cand_p.max(1)
+        best_nb_id = ids_nb.gather(1, best_nb_j.unsqueeze(1)).squeeze(1)
+        self_p = torch.where(S, p_self, neg1_f)
+        use_nb = (best_nb_p > self_p) | ((best_nb_p == self_p) & (best_nb_p >= 0.0) & (best_nb_id < ids))
+        bid = torch.where(use_nb, best_nb_id, torch.where(S, ids, torch.full_like(ids, -1)))
         new = U & (bid >= 0)
-        owner = torch.where(new, bid, owner); U = U & ~new; seeds |= S
-    seeds |= U                                     # leftovers (iteration cap): own clusters
+        owner = torch.where(new, bid, owner)
+        U = U & ~new
+        seeds = seeds | S
+
+    seeds = seeds | U                                     # leftovers (iteration cap): own clusters
     owner = torch.where(U, ids, owner)
-    pw = p*cand.float()
+    pw = p * cand.float()
     prec = weight == 'prec'
-    sig = dict(x='sx', y='sy', z='sz', N='sN')
-    psum = torch.zeros_like(p)
-    xw = {nm: [pw*0, pw*0, pw*0] for nm in ['x', 'y', 'z', 'N', 'bg']}           # sum w, sum w v, sum w^2 s^2 (bg: p-weighted, no sigma)
 
-    def acc(wij, shifted):
-        """seed perspective: wij [B, H, W] membership weight of the neighbour (or self) times its p; shifted(t) = the neighbour's value."""
-        nonlocal psum
-        psum = psum + wij
-        for nm in xw:
-            sg = shifted(G[sig[nm]]) if nm in sig else torch.zeros_like(wij)
-            w = wij/sg.clamp(min=1e-4)**2 if (prec and nm in sig) else wij
-            v = shifted(G[nm])
-            xw[nm][0] = xw[nm][0] + w; xw[nm][1] = xw[nm][1] + w*v; xw[nm][2] = xw[nm][2] + w*sg
+    # Local per-batch pixel ids fit exactly in float32 for H*W <= 16M
+    base_b = (torch.arange(B, device=p.device, dtype=torch.long) * (H * W))[:, None, None]
+    owner_loc = torch.where(owner >= 0, owner - base_b, torch.full_like(owner, -1)).float()
+    ids_loc = (ids - base_b).float()
+    owner_nb = _unfold_nb(owner_loc, R, -1.0)[:, nb_t]
+    pw_nb = _unfold_nb(pw, R, 0.0)[:, nb_t]
 
-    ident = lambda t: t
-    acc(pw*seeds.float(), ident)
-    for i, (dy, dx) in enumerate(offs):
-        sh = lambda t, dy=dy, dx=dx: _shift(t, dy, dx)
-        pj = _shift(pw, dy, dx)
-        wij = (link[i] & (_shift(owner, dy, dx, -1) == ids)).float()*pj
-        acc(wij*seeds.float(), sh)
-    pc = psum.clamp(0., 1.)
-    mask = seeds & (pc >= (0. if p_min is None else p_min)) & (psum > 0)
+    w_all = torch.zeros(B, K2, H, W, device=p.device, dtype=p.dtype)
+    w_all[:, c0] = pw * seeds.float()
+    w_all[:, nb_t] = (link & (owner_nb == ids_loc[:, None])).float() * pw_nb * seeds[:, None].float()
+    psum = w_all.sum(1)
+
+    fields = ['x', 'y', 'z', 'N', 'bg', 'sx', 'sy', 'sz', 'sN']
+    stk = torch.stack([G[nm] for nm in fields], 1)
+    sp = F.pad(stk, (R, R, R, R), mode='constant', value=0.0)
+    snb = F.unfold(sp, kernel_size=K).view(B, 9, K2, H, W)
+
     vals = {}
-    for nm in xw:
-        w0, w1, w2 = xw[nm]; w0 = w0.clamp(min=1e-12)
-        vals[nm] = w1/w0
-        if nm in sig: vals[sig[nm]] = w2/w0
+    if not prec:
+        w0 = psum.clamp(min=1e-12)
+        avg = (snb * w_all[:, None]).sum(2) / w0[:, None]
+        for i, nm in enumerate(fields):
+            vals[nm] = avg[:, i]
+    else:
+        sig_map = dict(x=5, y=6, z=7, N=8)
+        for i, nm in enumerate(['x', 'y', 'z', 'N', 'bg']):
+            v_nb = snb[:, i]
+            if nm in sig_map:
+                sg_nb = snb[:, sig_map[nm]]
+                w = w_all / sg_nb.clamp(min=1e-4) ** 2
+                w0 = w.sum(1).clamp(min=1e-12)
+                vals[nm] = (w * v_nb).sum(1) / w0
+                vals['s' + nm] = (w * sg_nb).sum(1) / w0
+            else:
+                w0 = psum.clamp(min=1e-12)
+                vals[nm] = (w_all * v_nb).sum(1) / w0
     for nm in _NAMES:
         vals.setdefault(nm, G[nm])
+
+    pc = psum.clamp(0.0, 1.0)
+    mask = seeds & (pc >= (0.0 if p_min is None else p_min)) & (psum > 0)
     return _rows(G, pc, mask, vals)
 
 

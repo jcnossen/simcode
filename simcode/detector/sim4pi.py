@@ -22,6 +22,7 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -45,7 +46,7 @@ def is_fourpi(args):
 
 
 class Sim4Pi:
-    def __init__(self, args_json, seed, batch=16, size=64, halo=0, device='cuda', label_min=150., photon_label='detected', **_):
+    def __init__(self, args_json, seed, batch=16, size=64, halo=0, device='cuda', label_min=150., photon_label='detected', need_bg=True, **_):
         from simcode.simulate.multichannel import MultiChannelAcquisitionSim
         from simcode.psf import fourpi_state
         if photon_label not in ('model', 'detected'):
@@ -56,6 +57,7 @@ class Sim4Pi:
         if self.input not in ('sum', 'stacked'):
             raise ValueError(f"input {self.input!r}: 'sum' or 'stacked'")
         self.halo, self.size, self.batch, self.seed, self.device = int(halo), int(size), int(batch), int(seed), device
+        self.need_bg = bool(need_bg)
         self.min_phot = float(150. if label_min is None else label_min); self.label_min = self.min_phot
         self.min_on = float(a.get('min_on', 1.0))
         self.mid = 0
@@ -76,18 +78,29 @@ class Sim4Pi:
 
     # ------------------------------------------------------------------ scenes
     def _reseed(self, s):
-        self.sim.g.manual_seed(int(s) % (1 << 63)); self.sim.g_reg.manual_seed((int(s) + 7919) % (1 << 63))
+        s_i = int(s) % (1 << 63)
+        self.sim.g.manual_seed(s_i)
+        self.sim.g_reg.manual_seed((int(s) + 7919) % (1 << 63))
+        self.sim._cpu_rng = np.random.default_rng(s_i)
 
     def batch_scene(self, B=None):
         with torch.no_grad():
             S = self.sim.sample(B=B or self.batch, det=False, **self.smp)
             st = self.register_stack(S['img'], S)
-            bst = self.register_stack(S['bgmap'].expand_as(S['img']), S)
-            if self.input == 'sum':
-                S['frames'], S['bg'] = st.sum(2), bst.sum(2)
+            if self.need_bg:
+                bst = self.register_stack(S['bgmap'].expand_as(S['img']), S)
+                if self.input == 'sum':
+                    S['frames'], S['bg'] = st.sum(2), bst.sum(2)
+                else:
+                    b, t, c, h, w = st.shape
+                    S['frames'], S['bg'] = st.reshape(b, t*c, h, w), bst.reshape(b, t*c, h, w)
             else:
-                b, t, c, h, w = st.shape
-                S['frames'], S['bg'] = st.reshape(b, t*c, h, w), bst.reshape(b, t*c, h, w)
+                if self.input == 'sum':
+                    S['frames'] = st.sum(2)
+                else:
+                    b, t, c, h, w = st.shape
+                    S['frames'] = st.reshape(b, t*c, h, w)
+                S['bg'] = None
             S['det_in'] = st.sum(2)
             S['nb'] = S['img'].shape[0]
         return S
@@ -107,19 +120,39 @@ class Sim4Pi:
             yield self.batch_scene()
 
     def register_stack(self, X, S):
-        """[B, T, C, H, W] channel crops -> [B, T, C, H, W] in ch0 coordinates (channel 0 unchanged, the others bilinear through the
-        nominal map of the scene's cell, as ChannelFront.registered_sum before the sum)"""
+        """[B, T, C, H, W] channel crops -> [B, T, C, H, W] in ch0 coordinates (single batched grid_sample across all B & C)."""
         B, T_, C_, H, Wd = X.shape
         dev = X.device
+        if 'ci' in S and self.sim._reg_ci is not None and C_ > 1:
+            xx = self.sim._grid_xx if (H == self.sim.H and Wd == self.sim.W) else torch.arange(Wd, device=dev, dtype=torch.float32)[None].expand(H, Wd)
+            yy = self.sim._grid_yy if (H == self.sim.H and Wd == self.sim.W) else torch.arange(H, device=dev, dtype=torch.float32)[:, None].expand(H, Wd)
+            xxb = xx[None] + S['ox'][:, None, None]                                                # [B, H, W]
+            yyb = yy[None] + S['oy'][:, None, None]                                                # [B, H, W]
+            xc, yc = self.sim._map_all_channels(S['ci'], xxb, yyb)                                 # [B, H, W, C]
+            # Channels 1..C-1 -> one single batched grid_sample of size B*(C-1)*T_!
+            gx = (xc[..., 1:] - S['origin'][:, None, None, 1:, 0]) / (Wd - 1) * 2 - 1              # [B, H, W, C-1]
+            gy = (yc[..., 1:] - S['origin'][:, None, None, 1:, 1]) / (H - 1) * 2 - 1
+            grid = torch.stack([gx, gy], -1).permute(0, 3, 1, 2, 4)                                # [B, C-1, H, W, 2]
+            grid = grid[:, None].expand(B, T_, C_ - 1, H, Wd, 2).reshape(B * T_ * (C_ - 1), H, Wd, 2)
+            inp = X[:, :, 1:].float().reshape(B * T_ * (C_ - 1), 1, H, Wd)
+            warped = F.grid_sample(inp, grid, mode='bilinear', padding_mode='border', align_corners=True).reshape(B, T_, C_ - 1, H, Wd)
+            return torch.cat([X[:, :, :1].float(), warped], dim=2)
         yy, xx = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(Wd, device=dev, dtype=torch.float32), indexing='ij')
         out = X.clone()
-        for b in range(B):
-            reg = self.sim.reg[S['cell'][b]]
+        for cname in set(S['cell']):
+            bi = [b for b, cn in enumerate(S['cell']) if cn == cname]
+            bt = torch.tensor(bi, device=dev, dtype=torch.long)
+            Bc = len(bi)
+            reg = self.sim.reg[cname]
+            xxb = xx[None] + S['ox'][bt, None, None]
+            yyb = yy[None] + S['oy'][bt, None, None]
             for c in range(1, C_):
-                xc, yc = reg(c, xx + S['ox'][b], yy + S['oy'][b])
-                gx = (xc - S['origin'][b, c, 0])/(Wd - 1)*2 - 1; gy = (yc - S['origin'][b, c, 1])/(H - 1)*2 - 1
-                grid = torch.stack([gx, gy], -1)[None].expand(T_, -1, -1, -1)
-                out[b, :, c] = F.grid_sample(X[b, :, c:c + 1].float(), grid, mode='bilinear', padding_mode='border', align_corners=True)[:, 0]
+                xc, yc = reg(c, xxb, yyb)
+                gx = (xc - S['origin'][bt, c, 0, None, None]) / (Wd - 1) * 2 - 1
+                gy = (yc - S['origin'][bt, c, 1, None, None]) / (H - 1) * 2 - 1
+                grid = torch.stack([gx, gy], -1)[:, None].expand(Bc, T_, H, Wd, 2).reshape(Bc * T_, H, Wd, 2)
+                inp = X[bt, :, c:c + 1].float().reshape(Bc * T_, 1, H, Wd)
+                out[bt, :, c] = F.grid_sample(inp, grid, mode='bilinear', padding_mode='border', align_corners=True).reshape(Bc, T_, H, Wd)
         return out
 
     # ------------------------------------------------------------------ labels / targets (Sim6 interface)
@@ -133,9 +166,12 @@ class Sim4Pi:
         keep = (xr >= h) & (xr < side - h) & (yr >= h) & (yr < side - h) & (n >= self.min_phot) & (onf >= self.min_on)
         fov = g['b'][keep].long()
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
-        bgr = scene['bg'].reshape(scene['bg'].shape[0], self.T, -1, side, side).sum(2)          # registered sum per frame [B, T, H, W]
         out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=Ni[keep], onf=onf[keep],
-                   bg=bgr.sum(1)[fov, yi, xi], bgi=bgr[fov, :, yi, xi], gi=torch.nonzero(keep)[:, 0].float())
+                   gi=torch.nonzero(keep)[:, 0].float())
+        if scene.get('bg') is not None:
+            bgr = scene['bg'].reshape(scene['bg'].shape[0], self.T, -1, side, side).sum(2)      # registered sum per frame [B, T, H, W]
+            out['bg'] = bgr.sum(1)[fov, yi, xi]
+            out['bgi'] = bgr[fov, :, yi, xi]
         out['rn2'] = torch.full_like(out['N'], 4*(self.smp.get('rn', 1.14)**2 + self.smp.get('offerr', 0.2)**2))
         if self.photon_label == 'detected':
             out['N_model'] = g['Nt'][keep].sum(1)
@@ -166,6 +202,16 @@ class Sim4Pi:
         """detections of scene windows b at integer ch0 pixels (cx, cy) -> mxy [n, C, 2] (channel-crop position of the candidate
         pixel through the nominal map), ctr = round(mxy) (long), doff = mxy - ctr (ChannelFront.patches geometry)"""
         C = self.sim.C; n = len(b); dev = cx.device
+        if n == 0:
+            z0 = torch.zeros(0, C, 2, device=dev)
+            return z0, z0.long(), z0
+        if 'ci' in scene and self.sim._reg_ci is not None:
+            X = cx.float() + scene['ox'][b]
+            Y = cy.float() + scene['oy'][b]
+            xc, yc = self.sim._map_all_channels(scene['ci'][b], X, Y)                              # [n, C]
+            mxy = torch.stack([xc - scene['origin'][b, :, 0], yc - scene['origin'][b, :, 1]], -1)  # [n, C, 2]
+            ctr = torch.round(mxy)
+            return mxy, ctr.long(), mxy - ctr
         mxy = torch.zeros(n, C, 2, device=dev)
         for cname in set(scene['cell']):
             me = torch.tensor([scene['cell'][int(i)] == cname for i in range(len(scene['cell']))], device=dev)[b]
@@ -192,12 +238,29 @@ class Sim4Pi:
 
     def own_images(self, scene, gi, ctr, P=15):
         """noiseless own image of GT emitters gi (indices into scene['gt']) in the native P x P patches centred at ctr [n, C, 2]
-        (long, channel-crop px) -> [n, T, C, P, P] (photoelectrons; the scene's LUT variant, true position, 4Pi phase and Nt)"""
+        (long, channel-crop px) -> [n, T, C, P, P] (photoelectrons; uses cached g_own from sample() when available)."""
         from simcode.psf import fourpi_component
         sim, G = self.sim, scene['gt']
         dev = ctr.device; n = len(gi); C = sim.C; T_ = sim.T; h = P//2; Pl = sim.P; hl = Pl//2
         out = torch.zeros(n, T_, C, P, P, device=dev)
         if n == 0: return out
+        if 'g_own' in G:
+            o = torch.arange(P, device=dev) - h
+            rx = torch.round(G['lx'][gi]).long(); ry = torch.round(G['ly'][gi]).long()
+            g_all = G['g_own'][gi]                                                                 # [n, nA, C, Pl, Pl]
+            angs = sorted(set(sim.ang))
+            ni = torch.arange(n, device=dev)[:, None, None]
+            for c in range(C):
+                sx = (ctr[:, c, 0] - rx[:, c])[:, None] + o[None] + hl
+                sy = (ctr[:, c, 1] - ry[:, c])[:, None] + o[None] + hl
+                vx = (sx >= 0) & (sx < Pl); vy = (sy >= 0) & (sy < Pl)
+                msk = (vy[:, :, None] & vx[:, None, :]).float()
+                iy_c = sy.clamp(0, Pl - 1)[:, :, None]; ix_c = sx.clamp(0, Pl - 1)[:, None, :]
+                for ai, a in enumerate(angs):
+                    gimg = g_all[:, ai, c][ni, iy_c, ix_c] * msk
+                    for t in [t for t in range(T_) if sim.ang[t] == a]:
+                        out[:, t, c] = G['Nt'][gi, t, None, None] * gimg
+            return out
         bi = G['b'][gi]; o = torch.arange(P, device=dev) - h
         lx, ly, z = G['lx'][gi], G['ly'][gi], G['z'][gi]
         for li in range(len(sim.luts)):

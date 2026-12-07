@@ -1,34 +1,35 @@
-"""Unified trainer for per-emitter intensity networks on top of a frozen DetectorNet:
-  - arch='resid_wls'   : ResidWLSNet (thin residual-over-WLS CNN, ~65k params; step 0 = exact 0-param WLS)
-  - arch='emitter_net' : FullEmitterIntNet (full per-emitter CNN, ~1.1M params, no WLS pass)
+"""Unified single-GPU / DDP trainer for widefield (TIRF) per-emitter intensity networks on a frozen DetectorNet:
+  - arch='resid_wls'      : ResidWLSNet (thin residual-over-WLS CNN, ~65k params; step 0 = exact 0-param WLS)
+  - arch='emitter_net'    : FullEmitterIntNet (full per-emitter CNN, ~1.1M params, no WLS pass)
+  - arch='intensity_unet' : IntensityUNet (multiscale patch U-Net + neighbor map, ~2.8M params)
 
-Usage:
+Usage (single GPU or multi-GPU DDP via torchrun):
   python -m simcode.intensity_solve.train_emitter --config RUN/run.json [--steps N --out DIR]
+  torchrun --nproc_per_node=2 -m simcode.intensity_solve.train_emitter --config RUN/run.json
 
 Logs live to train.log and tb/:
   - full-covariance Gaussian NLL, RMSE(N_i), z-score std(N_i)
-  - int_crlb/: isolated-spot and all-spot RMSE / CRLB per photon bin (NI_BINS) via tb.gt_ni_crlb
-  - slope/: OLS intensity slope dI_hat / dI_true (overall + per photon bin) and modulation fraction_slope
-  - atomic last.ckpt every ckpt_every steps + periodic emitter_int.pt / emitter_int.json
+  - isolated-spot and all-spot RMSE / CRLB per photon bin (NI_BINS) via tb.gt_ni_crlb
+  - OLS intensity slope dI_hat / dI_true and modulation fraction_slope
+  - atomic last.ckpt every ckpt_every steps + periodic emitter_int.pt / emitter_int_best.pt
 """
 import argparse
 import functools
 import json
-import os
-import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from simcode.detector.sim import SimWindow
-from simcode.detector.train import lr_at, run_tag, torch_backend
-from simcode.detector.tb import TB, NI_BINS, gt_ni_crlb
+from simcode.detector.tb import NI_BINS, gt_ni_crlb
 from simcode.detector.infer import load_base
+from simcode.detector.sigma_scale import load as load_scale
 from simcode.detector import prefetch
 from . import templates as PI
 from . import widefield as WF
 from .emitter_net import build_intensity_net, save_intensity_net, NBR_PMIN
+from .train_loop import ols_slope, run_intensity_training
 
 
 def fraction_slope(e, t):
@@ -108,7 +109,6 @@ def make_sim(cfg, seed, batch):
 
 
 def prefetch_source(cfg, seed, batch, steps):
-    from simcode.detector.sigma_scale import load as load_scale
     A, _ = load_base(cfg['base'], 'cuda')
     cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
     S = make_sim(cfg, seed, batch)
@@ -117,7 +117,7 @@ def prefetch_source(cfg, seed, batch, steps):
 
 
 def forward_batch(net, arch, v, wls=None, jf=None, tmpl=None):
-    """Run ResidWLSNet or FullEmitterIntNet on a prepared batch dict v."""
+    """Run ResidWLSNet, FullEmitterIntNet, or IntensityUNet on a prepared batch dict v."""
     if arch == 'resid_wls':
         with torch.no_grad():
             o_wls = wls(v['frames'], v['bgA'], v['det'], jf, v['rn2'], extra=True)
@@ -140,15 +140,14 @@ def loss_fn(o, v, w_slope=0.0):
         if good.sum() > 16:
             fe = I[good] / I[good].sum(1, keepdim=True).clamp(min=1e-6)
             ft = Ig[good] / Ig[good].sum(1, keepdim=True).clamp(min=1e-6)
-            ft_c = ft - ft.mean()
-            fe_c = fe - fe.mean()
-            sl = (ft_c * fe_c).sum() / ft_c.square().sum().clamp(min=1e-6)
+            sl = ols_slope(fe.reshape(-1), ft.reshape(-1))
             loss_sl = (sl - 1.0).square()
     return loss_nll + w_slope * loss_sl, dict(nll=float(loss_nll.detach()), slope_loss=float(loss_sl.detach()))
 
 
 @torch.no_grad()
 def evaluate(net, arch, val_data, val_crlb, val_iso, wls=None, jf=None, tmpl=None):
+    was_train = net.training
     net.eval()
     nlls, ests, tgts, sigs, crlbs, isos = [], [], [], [], [], []
     for v, cr, iso in zip(val_data, val_crlb, val_iso):
@@ -164,7 +163,8 @@ def evaluate(net, arch, val_data, val_crlb, val_iso, wls=None, jf=None, tmpl=Non
         sigs.append((L * L).sum(-1).sqrt().cpu().numpy())
         crlbs.append(cr)
         isos.append(iso)
-    net.train()
+    if was_train:
+        net.train()
     if not ests:
         return dict(val_nll=float('nan'))
     e = np.concatenate(ests)
@@ -198,10 +198,113 @@ def evaluate(net, arch, val_data, val_crlb, val_iso, wls=None, jf=None, tmpl=Non
     return res
 
 
+class WidefieldIntensityTask:
+    """Task adapter wiring widefield (TIRF) intensity networks into run_intensity_training()."""
+    weight_stem = 'emitter_int'
+    use_tensorboard = True
+
+    def __init__(self):
+        self.arch = None
+        self.A = None
+        self.cal = None
+        self.calib = None
+        self.wls = None
+        self.jf = None
+        self.tmpl = None
+
+    def setup(self, cfg, di):
+        dev = di['dev']
+        self.arch = cfg['arch']
+        self.calib = cfg['calib']
+        self.A, _ = load_base(cfg['base'], dev)
+        self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
+        raw_net = build_intensity_net(self.arch, **cfg['model']).to(dev)
+
+        if self.arch == 'resid_wls':
+            wls_cfg = cfg.get('wls', {})
+            self.wls = WF.JointIntensitySolve(
+                T=cfg['model'].get('T', 6),
+                bg_poly=wls_cfg.get('bg_poly', 1),
+                residual_sigma=wls_cfg.get('residual_sigma', 1.5),
+                lam_max=wls_cfg.get('lam_max', 20.0),
+                huber_tau=wls_cfg.get('huber_tau', 3.5),
+            ).to(dev).eval()
+            self.jf = self.wls.make_fitter(self.calib, S=self.wls.S, bg_poly=self.wls.K, n_irls0=self.wls.n_irls0, device=dev)
+        else:
+            self.tmpl = PI.PSFTemplate(self.calib, P=cfg['model'].get('P', 21), device=dev)
+            if hasattr(self.tmpl.psf, 'backend'):
+                self.tmpl.psf.backend = 'sep'
+
+        meta = dict(
+            arch=self.arch, model=cfg['model'], base=cfg['base'], calib=self.calib,
+            p_joint=cfg['p_joint'], wls=cfg.get('wls', {}),
+        )
+        return raw_net, meta
+
+    def build_val_data(self, cfg, di):
+        dev = di['dev']
+        vb = int(cfg.get('val_batch', cfg['batch']))
+        S_val = make_sim(cfg, cfg['seed'] + 7, vb)
+        val_data, val_crlb, val_iso = [], [], []
+        for sc in S_val.scenes(cfg.get('val_batches', 8), seed=cfg['seed'] + 7):
+            v = prepare_scene(S_val, self.A, sc, cfg['p_joint'], self.cal, self.arch)
+            cr = gt_ni_crlb(v['lab'], self.calib, device=dev)[v['ig']]
+            iso = isolated_mask(v['lab'], v['ig'], min_dist_px=4.0)
+            val_data.append(v)
+            val_crlb.append(cr)
+            val_iso.append(iso)
+        return val_data, val_crlb, val_iso
+
+    def train_stream(self, cfg, di, start_step, steps):
+        rank_seed = int(cfg['seed']) + di['rank'] * 100003
+
+        def _local_stream():
+            S_tr = make_sim(cfg, rank_seed, cfg['batch'])
+            for s_idx, sc in enumerate(S_tr.training_scenes(steps - start_step, start=start_step), start=start_step):
+                yield s_idx, prepare_scene(S_tr, self.A, sc, cfg['p_joint'], self.cal, self.arch)
+
+        if di['is_ddp'] or int(cfg.get('prefetch_workers', 0)) <= 0:
+            return _local_stream()
+        src = functools.partial(prefetch_source, cfg, rank_seed, cfg['batch'])
+        return prefetch.Stream(cfg, src, start_step, steps, _local_stream())
+
+    def step_loss(self, net, raw_net, v, cfg):
+        ie = v['ie']
+        if len(ie) == 0:
+            return sum(p.sum() * 0.0 for p in raw_net.parameters()), dict(nll=0.0, slope_loss=0.0)
+        if self.arch != 'resid_wls':
+            # Evaluate IntensityUNet only on matched emitters while preserving full cand for neighbor splatting
+            det_t = {k: (val[ie] if torch.is_tensor(val) else val) for k, val in v['det'].items()}
+            v_sub = dict(v, det=det_t, ie=torch.arange(len(ie), device=ie.device, dtype=torch.long))
+            o = forward_batch(net, self.arch, v_sub, wls=self.wls, jf=self.jf, tmpl=self.tmpl)
+            return loss_fn(o, v_sub, w_slope=float(cfg.get('w_slope', 0.0)))
+        o = forward_batch(net, self.arch, v, wls=self.wls, jf=self.jf, tmpl=self.tmpl)
+        return loss_fn(o, v, w_slope=float(cfg.get('w_slope', 0.0)))
+
+    def evaluate(self, net, val_payload):
+        val_data, val_crlb, val_iso = val_payload
+        return evaluate(net, self.arch, val_data, val_crlb, val_iso, wls=self.wls, jf=self.jf, tmpl=self.tmpl)
+
+    def save_weights(self, path, net, meta):
+        save_intensity_net(path, net, meta)
+
+    def format_eval(self, step, dt, lr, tr_nll, ev_best, ev_raw, ev_ema):
+        return (
+            f'step {step:6d} ({dt:.3f}s) lr={lr:.1e} tr_nll={tr_nll:.3f} '
+            f'val_nll={ev_best["val_nll"]:.3f} (raw={ev_raw["val_nll"]:.3f} ema={ev_ema["val_nll"]:.3f}) '
+            f'iso_crlb={ev_best.get("crlb_ratio_iso", float("nan")):.3f} '
+            f'all_crlb={ev_best.get("crlb_ratio_all", float("nan")):.3f} '
+            f'fslope={ev_best.get("frac_slope_all", float("nan")):.3f} '
+            f'islope={ev_best.get("int_slope_all", float("nan")):.3f} '
+            f'zstd={ev_best.get("zscore_std_all", float("nan")):.3f}'
+        )
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Train ResidWLSNet or FullEmitterIntNet on frozen DetectorNet')
+    ap = argparse.ArgumentParser(description='Train widefield (TIRF) intensity network on frozen DetectorNet')
     ap.add_argument('--config', required=True)
     ap.add_argument('--steps', type=int)
+    ap.add_argument('--batch', type=int)
     ap.add_argument('--out')
     ap.add_argument('--resume', type=int)
     a = ap.parse_args(argv)
@@ -209,160 +312,16 @@ def main(argv=None):
     cfg = json.loads(Path(a.config).read_text())
     if a.steps is not None:
         cfg['steps'] = a.steps
+    if a.batch is not None:
+        cfg['batch'] = a.batch
     if a.out is not None:
         cfg['out'] = a.out
     if a.resume is not None:
         cfg['resume'] = bool(a.resume)
+    cfg.setdefault('lr_schedule', 'legacy')
+    cfg.setdefault('ema_decay', 0.995)
 
-    arch = cfg['arch']
-    out = Path(cfg['out'])
-    out.mkdir(parents=True, exist_ok=True)
-    (out / 'config.resolved.json').write_text(json.dumps(cfg, indent=1))
-
-    from simcode.util.proctitle import set_title
-    title = cfg.get('title') or f'int {run_tag(cfg["out"])}'
-    role, *rest = title.split(' ', 1)
-    tag = rest[0] if rest else ''
-    set_title(role, tag)
-    os.environ['SIMCODE_PROCTITLE'] = tag
-
-    torch_backend()
-    dev = 'cuda'
-    torch.manual_seed(cfg['seed'])
-
-    from simcode.detector.sigma_scale import load as load_scale
-    A, _ = load_base(cfg['base'], dev)
-    cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
-    calib = cfg['calib']
-
-    net = build_intensity_net(arch, **cfg['model']).to(dev)
-    n_params = sum(p.numel() for p in net.parameters())
-    print(f'[{arch}] params={n_params:,} model={cfg["model"]}', flush=True)
-
-    wls = jf = tmpl = None
-    if arch == 'resid_wls':
-        wls_cfg = cfg.get('wls', {})
-        wls = WF.JointIntensitySolve(
-            T=cfg['model'].get('T', 6),
-            bg_poly=wls_cfg.get('bg_poly', 1),
-            residual_sigma=wls_cfg.get('residual_sigma', 1.5),
-            lam_max=wls_cfg.get('lam_max', 20.0),
-            huber_tau=wls_cfg.get('huber_tau', 3.5),
-        ).to(dev).eval()
-        jf = wls.make_fitter(calib, S=wls.S, bg_poly=wls.K, n_irls0=wls.n_irls0, device=dev)
-    else:
-        tmpl = PI.PSFTemplate(calib, P=cfg['model'].get('P', 21), device=dev)
-
-    # Validation batches (fixed seed + 7) + exact isolated-spot CRLB
-    S_val = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
-    val_data, val_crlb, val_iso = [], [], []
-    for sc in S_val.scenes(cfg.get('val_batches', 8), seed=cfg['seed'] + 7):
-        v = prepare_scene(S_val, A, sc, cfg['p_joint'], cal, arch)
-        cr = gt_ni_crlb(v['lab'], calib, device=dev)[v['ig']]
-        iso = isolated_mask(v['lab'], v['ig'], min_dist_px=4.0)
-        val_data.append(v)
-        val_crlb.append(cr)
-        val_iso.append(iso)
-
-    opt = torch.optim.AdamW(net.parameters(), lr=cfg['lr'], weight_decay=cfg.get('weight_decay', 1e-4))
-    start_step = 0
-    ckpt_path = out / 'last.ckpt'
-    if cfg.get('resume', True) and ckpt_path.exists():
-        ck = torch.load(ckpt_path, map_location=dev, weights_only=False)
-        net.load_state_dict(ck['model'])
-        opt.load_state_dict(ck['opt'])
-        start_step = int(ck['step'])
-        print(f'Resumed from {ckpt_path} at step {start_step}', flush=True)
-
-    meta = dict(
-        arch=arch, model=cfg['model'], base=cfg['base'], calib=calib,
-        p_joint=cfg['p_joint'], wls=cfg.get('wls', {}),
-    )
-    from torch.utils.tensorboard import SummaryWriter
-    tb = SummaryWriter(str(out / 'tb'), purge_step=start_step if start_step else None)
-    log_fp = open(out / 'train.log', 'a')
-
-    # Step-0 baseline validation (for ResidWLSNet this verifies exact 0-param WLS parity!)
-    if start_step == 0:
-        ev0 = evaluate(net, arch, val_data, val_crlb, val_iso, wls=wls, jf=jf, tmpl=tmpl)
-        rec0 = dict(step=0, **ev0)
-        log_fp.write(json.dumps(rec0) + '\n')
-        log_fp.flush()
-        print(f'step 0 (init): {json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in ev0.items()})}', flush=True)
-
-    steps = int(cfg['steps'])
-    log_every = int(cfg.get('log_every', 500))
-    save_every = int(cfg.get('save_every', 2500))
-    ckpt_every = int(cfg.get('ckpt_every', log_every))
-    grad_clip = float(cfg.get('grad_clip', 2.0))
-    w_slope = float(cfg.get('w_slope', 0.0))
-
-    src = functools.partial(prefetch_source, cfg, cfg['seed'], cfg['batch'])
-    def _local_stream():
-        S_tr = make_sim(cfg, cfg['seed'], cfg['batch'])
-        for s_idx, sc in enumerate(S_tr.training_scenes(steps - start_step, start=start_step), start=start_step):
-            yield s_idx, prepare_scene(S_tr, A, sc, cfg['p_joint'], cal, arch)
-    stream = prefetch.Stream(cfg, src, start_step, steps, _local_stream())
-
-    net.train()
-    tr_nlls = []
-    t_log = time.time()
-    best_val = float('inf')
-
-    try:
-        for s_idx, v in stream:
-            idx = s_idx + 1
-            lr = lr_at(s_idx, cfg)
-            for pg in opt.param_groups:
-                pg['lr'] = lr
-            opt.zero_grad(set_to_none=True)
-            o = forward_batch(net, arch, v, wls=wls, jf=jf, tmpl=tmpl)
-            loss, info = loss_fn(o, v, w_slope=w_slope)
-            loss.backward()
-            if grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
-            opt.step()
-            tr_nlls.append(info['nll'])
-
-            if idx % 100 == 0:
-                tb.add_scalar('train/nll', float(np.mean(tr_nlls[-100:])), idx)
-                tb.add_scalar('train/lr', lr, idx)
-
-            if idx % log_every == 0 or idx == steps:
-                dt = (time.time() - t_log) / max(len(tr_nlls), 1)
-                ev = evaluate(net, arch, val_data, val_crlb, val_iso, wls=wls, jf=jf, tmpl=tmpl)
-                rec = dict(step=idx, train_nll=float(np.mean(tr_nlls)), lr=lr, s_per_step=dt, **ev)
-                log_fp.write(json.dumps(rec) + '\n')
-                log_fp.flush()
-                for k, val in ev.items():
-                    if isinstance(val, (int, float)) and np.isfinite(val):
-                        tb.add_scalar(f'val/{k}', val, idx)
-                tb.flush()
-                print(
-                    f'step {idx:6d} ({dt:.3f}s) tr_nll={rec["train_nll"]:.3f} val_nll={ev["val_nll"]:.3f} '
-                    f'iso_crlb={ev.get("crlb_ratio_iso", float("nan")):.3f} all_crlb={ev["crlb_ratio_all"]:.3f} '
-                    f'fslope={ev["frac_slope_all"]:.3f} islope={ev["int_slope_all"]:.3f} zstd={ev["zscore_std_all"]:.3f}',
-                    flush=True,
-                )
-                if ev['val_nll'] < best_val:
-                    best_val = ev['val_nll']
-                    save_intensity_net(out / 'emitter_int_best.pt', net, dict(meta, step=idx, val=ev))
-                tr_nlls.clear()
-                t_log = time.time()
-
-            if idx % ckpt_every == 0 or idx == steps:
-                tmp = out / 'last.ckpt.tmp'
-                torch.save(dict(step=idx, model=net.state_dict(), opt=opt.state_dict(), cfg=cfg), tmp)
-                os.replace(tmp, ckpt_path)
-
-            if idx % save_every == 0 or idx == steps:
-                save_intensity_net(out / 'emitter_int.pt', net, dict(meta, step=idx))
-    finally:
-        if hasattr(stream, 'close'):
-            stream.close()
-        tb.close()
-        log_fp.close()
-    print(f'Training done -> {out / "emitter_int.pt"}', flush=True)
+    run_intensity_training(WidefieldIntensityTask(), cfg)
 
 
 if __name__ == '__main__':

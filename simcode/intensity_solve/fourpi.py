@@ -149,10 +149,15 @@ def shift_cols(Bsrc, s, P):
     return torch.gather(Bsrc, 4, src.expand(-1, Tg, -1, k, -1)) * m
 
 
-def chol_robust(S):
-    """Cholesky of covariance blocks S [..., K, K] with fallback relative diagonal jitter for near-collinear blocks."""
+def chol_robust(S, sync=True):
+    """Cholesky of covariance blocks S [..., K, K] with fallback relative diagonal jitter for near-collinear blocks.
+    When sync=False, uses a single branchless fallback with zero CUDA->CPU synchronization."""
     L, info = torch.linalg.cholesky_ex(S)
     d = S.diagonal(dim1=-2, dim2=-1).abs().clamp(min=1e-12)
+    if not sync:
+        bad = (info > 0) | ~torch.isfinite(L).flatten(-2).all(-1)
+        L2, _ = torch.linalg.cholesky_ex(S + 1e-3 * torch.diag_embed(d))
+        return torch.where(bad[..., None, None], L2, L)
     for eps in (1e-4, 1e-3, 1e-2):
         bad = (info > 0) | ~torch.isfinite(L).flatten(-2).all(-1)
         if not bool(bad.any()):
@@ -933,6 +938,25 @@ class FourPiJointIntensitySolve(nn.Module):
 
 
 # ------------------------------------------------------------------------------------------------ helpers
+_PACKED_CAN_CACHE = {}
+
+
+def _packed_canonical_spline(luts):
+    """Stack [lut_a0, lut_a1, ...] via IndexedSplines (cached by object ids) for single-call multi-angle eval."""
+    from torch_psf.spline import IndexedSplines
+    key = tuple(id(lt) for lt in luts)
+    cached = _PACKED_CAN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    bank = IndexedSplines([lt.spline for lt in luts], axis='angle')
+    # bank.axes == ('angle', 'phase', 'channel') -> select phase=0 (inc) and phase=1:3 (cr, ci), permute -> [nA, 4, k]
+    sidx_inc = bank.select(phase=slice(0, 1), channel=slice(0, 4)).permute(0, 2, 1).contiguous()   # [nA, 4, 1]
+    sidx_c = bank.select(phase=slice(1, 3), channel=slice(0, 4)).permute(0, 2, 1).contiguous()     # [nA, 4, 2]
+    res = (bank, sidx_inc, sidx_c)
+    _PACKED_CAN_CACHE[key] = res
+    return res
+
+
 def canonical_basis_and_W(luts, pos_c, coh=1.0, tau=0.003, ridge=1e-6):
     """Single-emitter K=7 basis B [n, nA, 4, 7, Q] and biorthogonal readout W_can [n, nA, 4, 7, Q]
     at per-channel positions pos_c [n, 4, 3] = (off_x + doff_x, off_y + doff_y, z).
@@ -942,7 +966,7 @@ def canonical_basis_and_W(luts, pos_c, coh=1.0, tau=0.003, ridge=1e-6):
       - [inc, cr, ci, dx, dy, 0.1 * dz] normalized by s = sum_px(inc) per channel so Y[..., 0] is in
         channel photons (and Y[..., 0].sum(2) is total photons across all 4 channels),
       - basis vector 6 is flat 1.0, so W_can @ B^T == I_7 identically (exact constant-bg invariance on k=0..5).
-    Depends ONLY on the single emitter's own position (zero neighbors, zero WLS, tiny 7x7 solve).
+    Zero CUDA->CPU syncs; evaluates derivatives only on the incoherent component and stacks all angles in one call.
     """
     n = pos_c.shape[0]
     dev = pos_c.device
@@ -951,43 +975,57 @@ def canonical_basis_and_W(luts, pos_c, coh=1.0, tau=0.003, ridge=1e-6):
     Q = P * P
     K = 7
     eye = torch.eye(K, device=dev, dtype=torch.float32)
-    B_list, W_list = [], []
     pos_cl = torch.stack([pos_c[..., 0], pos_c[..., 1], pos_c[..., 2].clamp(-0.58, 0.58)], -1).float()
-    pos_q = pos_cl[:, :, None, :]                                             # [n, 4, 1, 3]
-    for lut in luts:
-        Sp = lut.spline
-        idx = Sp.spline_index.T[None]                                         # [1, 4, 3]
-        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-            v, gx, gy, gz = Sp.evaluate_splines(pos_q, idx, True)             # [n, 4, 3, P, P]
-        inc_raw = v[:, :, 0].reshape(n, 4, Q)
-        s = inc_raw.sum(-1, keepdim=True).clamp(min=1e-6)                     # [n, 4, 1]
-        inc = inc_raw / s
-        cr = v[:, :, 1].reshape(n, 4, Q) * (float(coh) / s)
-        ci = v[:, :, 2].reshape(n, 4, Q) * (float(coh) / s)
-        dx = gx[:, :, 0].reshape(n, 4, Q) / s
-        dy = gy[:, :, 0].reshape(n, 4, Q) / s
-        dz = 0.1 * gz[:, :, 0].reshape(n, 4, Q) / s
-        one = torch.ones_like(inc)
-        B = torch.stack([inc, cr, ci, dx, dy, dz, one], 2)                    # [n, 4, 7, Q]
-        V0 = 1.0 / (inc_raw.clamp(min=0.0) + float(tau))                      # [n, 4, Q]
-        BV = B * V0[:, :, None, :]
-        G = BV @ B.transpose(-1, -2)                                          # [n, 4, 7, 7]
-        d = G.diagonal(dim1=-2, dim2=-1).clamp(min=1e-30)
-        sc = d.rsqrt()
-        Gs = sc[..., :, None] * G * sc[..., None, :]
-        L, info = torch.linalg.cholesky_ex(Gs + ridge * eye)
-        for eps in (1e-5, 1e-4, 1e-3, 1e-2):
-            bad = (info > 0) | ~torch.isfinite(L).flatten(-2).all(-1)
-            if not bool(bad.any()):
-                break
-            L2, i2 = torch.linalg.cholesky_ex(Gs + eps * eye)
-            L = torch.where(bad[..., None, None], L2, L)
-            info = torch.where(bad, i2, info)
-        Ginv = sc[..., :, None] * torch.cholesky_inverse(L) * sc[..., None, :]
-        W_can = Ginv @ BV                                                     # [n, 4, 7, Q]
-        B_list.append(B)
-        W_list.append(W_can)
-    return torch.stack(B_list, 1), torch.stack(W_list, 1)                     # [n, nA, 4, 7, Q]
+    if hasattr(luts[0].spline, 'knots'):
+        ps, sidx_inc, sidx_c = _packed_canonical_spline(luts)
+        # pos_inc: [n, 1, 4, 1, 3] (stride-0 along nA); sidx_inc: [1, nA, 4, 1] -> [n, nA, 4, 1, P, P]
+        pos_inc = pos_cl[:, None, :, None, :]
+        v0, gx0, gy0, gz0 = ps.evaluate_splines(pos_inc, sidx_inc[None], True)
+        vc = ps.evaluate_splines(pos_inc, sidx_c[None], False)                # [n, nA, 4, 2, P, P]
+        inc_raw = v0[:, :, :, 0].reshape(n, nA, 4, Q)
+        cr_raw = vc[:, :, :, 0].reshape(n, nA, 4, Q)
+        ci_raw = vc[:, :, :, 1].reshape(n, nA, 4, Q)
+        gx_raw = gx0[:, :, :, 0].reshape(n, nA, 4, Q)
+        gy_raw = gy0[:, :, :, 0].reshape(n, nA, 4, Q)
+        gz_raw = gz0[:, :, :, 0].reshape(n, nA, 4, Q)
+    else:
+        pos_q = pos_cl[:, :, None, :]
+        vs, gxs, gys, gzs = [], [], [], []
+        for lut in luts:
+            Sp = lut.spline
+            v_, gx_, gy_, gz_ = Sp.evaluate_splines(pos_q, Sp.spline_index.T[None], True)
+            vs.append(v_); gxs.append(gx_); gys.append(gy_); gzs.append(gz_)
+        v = torch.stack(vs, 1); gx = torch.stack(gxs, 1); gy = torch.stack(gys, 1); gz = torch.stack(gzs, 1)
+        inc_raw = v[:, :, :, 0].reshape(n, nA, 4, Q)
+        cr_raw = v[:, :, :, 1].reshape(n, nA, 4, Q)
+        ci_raw = v[:, :, :, 2].reshape(n, nA, 4, Q)
+        gx_raw = gx[:, :, :, 0].reshape(n, nA, 4, Q)
+        gy_raw = gy[:, :, :, 0].reshape(n, nA, 4, Q)
+        gz_raw = gz[:, :, :, 0].reshape(n, nA, 4, Q)
+
+    s = inc_raw.sum(-1, keepdim=True).clamp(min=1e-6)                         # [n, nA, 4, 1]
+    inc = inc_raw / s
+    cr = cr_raw * (float(coh) / s)
+    ci = ci_raw * (float(coh) / s)
+    dx = gx_raw / s
+    dy = gy_raw / s
+    dz = 0.1 * gz_raw / s
+    one = torch.ones_like(inc)
+    B = torch.stack([inc, cr, ci, dx, dy, dz, one], 3)                        # [n, nA, 4, 7, Q]
+
+    V0 = 1.0 / (inc_raw.clamp(min=0.0) + float(tau))                          # [n, nA, 4, Q]
+    BV = B * V0[:, :, :, None, :]
+    G = BV @ B.transpose(-1, -2)                                              # [n, nA, 4, 7, 7]
+    d = G.diagonal(dim1=-2, dim2=-1).clamp(min=1e-30)
+    sc = d.rsqrt()
+    Gs = sc[..., :, None] * G * sc[..., None, :]
+    L, info = torch.linalg.cholesky_ex(Gs + ridge * eye)
+    bad = (info > 0) | ~torch.isfinite(L).flatten(-2).all(-1)
+    L2, _ = torch.linalg.cholesky_ex(Gs + 1e-3 * eye)
+    L = torch.where(bad[..., None, None], L2, L)
+    Ginv = sc[..., :, None] * torch.cholesky_inverse(L) * sc[..., None, :]
+    W_can = Ginv @ BV                                                         # [n, nA, 4, 7, Q]
+    return B, W_can
 
 
 def project(W, img):
