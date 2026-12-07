@@ -325,7 +325,12 @@ class FourPiIntensityUNet(IntensityUNetBase):
         Y0 = (W_t * y_sub[:, :, :, None, :]).sum(-1)                       # [n, T, C, K]
         with torch.no_grad():
             mu0 = (b0[..., None] + (Y0[..., :3, None] * B_t[..., :3, :]).sum(3) + Y0[..., 6:7]).clamp(min=0.0)
-            V0 = mu0 + float(vread)
+            if torch.is_tensor(vread) and vread.dim() in (3, 4):
+                vr_in = vread[None, None].expand(B, 1, C, H, W) if vread.dim() == 3 else vread[:, None]
+                vr_pt, _ = J4.gather_patches(vr_in.float(), b, det['ctr'].long(), P)
+                V0 = mu0 + vr_pt.reshape(n, 1, C, Q).clamp(min=0.0)
+            else:
+                V0 = mu0 + float(vread)
             S0 = (W_t * V0[:, :, :, None, :]) @ W_t.transpose(-1, -2)
             S0 = 0.5 * (S0 + S0.transpose(-1, -2))
             S0 = S0 + 1e-6 * torch.diag_embed(S0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12))
