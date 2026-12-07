@@ -108,7 +108,11 @@ def context(c, device=None):
         if getattr(int_net, 'linear_readout', False):
             mode_tag += f'+lin(dxy*{getattr(int_net, "dxy_sigma_scale", 20.0):g})'
         print(f"{c['name']} [{d}]: loaded 4Pi intensity net {int_meta['arch']} ({mode_tag}) from {f['intensity_net']}", flush=True)
-        if getattr(int_net, 'wls_free', False) and f.get('use_wcan_lut', False):
+        if getattr(int_net, 'arch', '') == 'fourpi_24_unet':
+            sv.K = 1
+            sv.wins = (('mf', getattr(int_net, 'tau', 0.003)),)
+            sv.build_mf_tables(tau=getattr(int_net, 'tau', 0.003))
+        elif getattr(int_net, 'wls_free', False) and f.get('use_wcan_lut', False):
             sv.build_wcan_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))
     M = dict(bg_start='auto', psf=f['psf'], psf_use=use, intensity_net=f.get('intensity_net'))
     return dict(A=A, J=J, int_net=int_net, meta=M, calib=load_scale(cal) if cal else None, stacked=(A.window == 4 * T),
@@ -302,6 +306,9 @@ def _build_chunk_out(R, a, ctx, wls_free, field):
 
 def _run_solver(sv, int_net, a, wls_free, oo, *args, **kw):
     if wls_free:
+        if getattr(int_net, 'arch', '') == 'fourpi_24_unet':
+            polish_iters = int(getattr(a, 'polish_iters', 0))
+            return sv.solve_mf(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003), **kw)
         wcan_tau = getattr(int_net, 'tau', 0.003)
         wcan_ridge = getattr(int_net, 'ridge', 1e-6)
         polish_iters = int(getattr(a, 'polish_iters', 5))
