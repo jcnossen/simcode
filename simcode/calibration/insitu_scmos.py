@@ -481,7 +481,7 @@ def calibrate_fourpi_scmos(cfg_path, locs_dir, out_path, max_files=0, chi2_max=1
 
         fr = S.front(c, fi, dev)
         rd = S.reader(c, S.movie_file(c, fi))
-        nfr = (rd.nframes // T) * T
+        nfr = (rd.n // T) * T
         plan = [(a0_f, min(a0_f + st.chunk, nfr)) for a0_f in range(0, nfr, st.chunk)]
         pf = Prefetch(rd, plan)
         try:
