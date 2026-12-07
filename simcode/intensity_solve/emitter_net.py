@@ -418,7 +418,8 @@ class IntensityUNet(IntensityUNetBase):
                 (-G2[:, 1, 0:1] * BV[:, 0] + G2[:, 0, 0:1] * BV[:, 1]) / det2[:, None],
             ], 1)                                                                    # [n, 2, Q]
             w0 = W2[:, 0]                                                            # [n, Q]
-            I0 = (w0[:, None, :] * flat).sum(-1)                                     # [n, T]
+            flat_sub = flat - b0[..., None]
+            I0 = (w0[:, None, :] * flat_sub).sum(-1)                                 # [n, T]
             with torch.no_grad():
                 mu0 = (b0[..., None] + I0.clamp(min=0.0)[..., None] * g_flat[:, None, :]).clamp(min=0.0)
                 V0 = mu0 + rn2_flat[:, None, :]
@@ -437,7 +438,7 @@ class IntensityUNet(IntensityUNetBase):
             D = d * w0.abs().amax(-1, keepdim=True)[:, None].clamp(min=1e-6)
             # Exact projection orthogonal to span(g, 1): since W2 @ B2^T == I_2, D_orth @ B2^T == 0 identically!
             D_orth = D - (D @ B2.transpose(-1, -2)) @ W2
-            Ilin = I0 + (D_orth * flat).sum(-1)
+            Ilin = I0 + (D_orth * flat_sub).sum(-1)
 
             a_diag = q[:, :T].clamp(min=0.0, max=3.0)
             a_off = q[:, T:].clamp(-3.0, 3.0)
