@@ -117,6 +117,23 @@ def wrap(x):
     return (x + np.pi) % (2*np.pi) - np.pi
 
 
+# ------------------------------------------------------------------------------------------------ position solve (--solve, TIRF)
+def solve_rows(ctx, I, L, x0, y0, b, gi):
+    """pattern-aware position solve (direct_solve / diff_simflux_xy, true window patterns) of per-frame intensities I [n, T] with the
+    covariance factor L [n, T, T] at the detector positions -> numpy dict XY, COV, XYT, M_on_all / M_clamped / M_wrong_fringe / M_use"""
+    from . import direct_solve as DS
+    S, sc, sv = ctx['S'], ctx['sc'], ctx['solve']
+    g = sc['gt']
+    v_ = dict(pos_det=torch.stack([x0, y0], 1).float(), pt=DS.window_patterns(S, sc, b), on_all=DS.window_on_all(S, sc, gi),
+              pos_true=torch.stack([g['x'][gi], g['y'][gi]], 1).float())
+    o_ = dict(I=I.float()[:, :, None], L=L.float())
+    with torch.no_grad():
+        xy, cov, _ = DS.run_solve(o_, v_, 'conditional', sv['prior_sig'], sv['iters'], sv['cmult'])
+        mk = DS.solve_masks(v_, xy)
+    c = lambda t: t.detach().float().cpu().numpy()
+    return dict(XY=c(xy), COV=c(cov), XYT=c(v_['pos_true']), **{f'M_{k}': m.cpu().numpy() for k, m in mk.items()})
+
+
 # ------------------------------------------------------------------------------------------------ models
 class DirectModel:
     def __init__(self, path, dev):
@@ -126,7 +143,11 @@ class DirectModel:
     def run(self, ctx):
         v = ctx['v']
         o, r = TD.outputs(self.net, v)
-        return dict(gi=v['gi'].cpu().numpy(), b=v['b'].cpu().numpy(), E=r['E'], SIG=r['SIG'], ZM=r['ZM'], BG=r['BG'], BGT=r['BGT'], SDB=r['SDB'])
+        out = dict(gi=v['gi'].cpu().numpy(), b=v['b'].cpu().numpy(), E=r['E'], SIG=r['SIG'], ZM=r['ZM'], BG=r['BG'], BGT=r['BGT'], SDB=r['SDB'])
+        if ctx.get('solve'):
+            from .direct_solve import solve_cov
+            out.update(solve_rows(ctx, o['I'][:, :, 0], solve_cov(o, ctx['solve']['cov']), v['pos_det'][:, 0], v['pos_det'][:, 1], v['b'], v['gi']))
+        return out
 
 
 class UNetModel:
@@ -157,8 +178,12 @@ class UNetModel:
         Ig = u['Ni'].float()
         z = DI.forward_subst(L, Ig - I)
         c = lambda t: t.detach().float().cpu().numpy()
-        return dict(gi=c(gi).astype(np.int64), b=c(u['det']['b'][ie]).astype(np.int64), E=c(I)[:, :, None],
-                    SIG=c((L*L).sum(-1).sqrt())[:, :, None], ZM=c((z**2).sum(1)))
+        out = dict(gi=c(gi).astype(np.int64), b=c(u['det']['b'][ie]).astype(np.int64), E=c(I)[:, :, None],
+                   SIG=c((L*L).sum(-1).sqrt())[:, :, None], ZM=c((z**2).sum(1)))
+        if ctx.get('solve'):
+            d = u['det']
+            out.update(solve_rows(ctx, I, L, d['x'][ie].float(), d['y'][ie].float(), d['b'][ie].long(), gi))
+        return out
 
 
 class FourPiModel:
@@ -273,6 +298,10 @@ def main(argv=None):
     ap.add_argument('--seed', type=int, default=990001); ap.add_argument('--p', type=float, default=0.5)
     ap.add_argument('--P', type=int, default=None, help='patch size of the reference truth / CRLB (default: the direct model\'s, else 17)')
     ap.add_argument('--bins', type=float, nargs='+', default=BINS)
+    ap.add_argument('--solve', action='store_true', help='TIRF: also the pattern-aware position solve of every model (position metrics)')
+    ap.add_argument('--solve_cov', default='marginal', help="direct_int covariance given to the solve: 'marginal' | 'conditional'")
+    ap.add_argument('--solve_prior_sig', type=float, default=0.45); ap.add_argument('--solve_iters', type=int, default=4)
+    ap.add_argument('--solve_cmult', type=float, default=0.0); ap.add_argument('--px_nm', type=float, default=108.33)
     ap.add_argument('--out', required=True)
     a = ap.parse_args(argv)
     dev = 'cuda'
@@ -305,6 +334,8 @@ def main(argv=None):
             models.append((name, FourPiModel(path, dev, live)))
         else:
             raise SystemExit(f'unknown model kind {kind!r}')
+    solve = bool(a.solve) and not fourpi
+    solve_cfg = dict(cov=a.solve_cov, prior_sig=a.solve_prior_sig, iters=a.solve_iters, cmult=a.solve_cmult) if solve else None
     S = TD.make_sim(cfg, a.seed, a.batch)
     if not fourpi:
         for rs in S.live.gen.all_rs():
@@ -326,9 +357,16 @@ def main(argv=None):
             sid = len(ref.get('key', []))
             rows = dict(key=key + sid*10**12, Tt=v['It'].float().cpu().numpy(), CR=cr.cpu().numpy(),
                         GM=gm.cpu().numpy(), **extra)
+            if solve:              # intensity-route position CRLB at the truth (per-frame intensity CRLBs, independent frames)
+                from .direct_solve import pattern_crlb_xy
+                crt = cr[:, :, 0]
+                okc = torch.isfinite(crt).all(1)
+                cxy = pattern_crlb_xy(v['pt'], v['pos_true'][:, 0], v['pos_true'][:, 1], v['It'][:, :, 0], torch.nan_to_num(crt, nan=1.0))
+                cxy[~okc] = float('nan')
+                rows['CRXY'] = cxy.cpu().numpy()
             for k, x in rows.items():
                 ref.setdefault(k, []).append(x)
-            ctx = dict(S=S, A=A, sc=sc, p=a.p, cal=cal, v=v)
+            ctx = dict(S=S, A=A, sc=sc, p=a.p, cal=cal, v=v, solve=solve_cfg)
             for name, m in models:
                 o = m.run(ctx)
                 if o is None:
@@ -360,9 +398,19 @@ def main(argv=None):
         E = D.pop('E')
         if E.ndim == 2:
             E = E[:, :, None]
+        PS = {k: D.pop(k) for k in [k for k in D if k in ('XY', 'COV', 'XYT') or k.startswith('M_')]}
         out = dict(all=stats(E, Rc['Tt'], D, np.ones(len(E), bool)), bins=[])
         for lo, hi in zip(edges[:-1], edges[1:]):
             out['bins'].append(dict(lo=lo, hi=None if np.isinf(hi) else hi, **stats(E, Rc['Tt'], D, (wsum >= lo) & (wsum < hi))))
+        if PS:
+            from .direct_solve import position_stats
+
+            def pstats(sel):
+                mk = {k[2:]: x[sel] for k, x in PS.items() if k.startswith('M_')}
+                return position_stats(PS['XY'][sel], PS['COV'][sel], PS['XYT'][sel], mk, a.px_nm, Rc['CRXY'][sel])
+            out['position'] = dict(all=pstats(np.ones(len(E), bool)),
+                                   bins=[dict(lo=lo, hi=None if np.isinf(hi) else hi, **pstats((wsum >= lo) & (wsum < hi)))
+                                         for lo, hi in zip(edges[:-1], edges[1:])])
         res['results'][n] = out
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -380,6 +428,15 @@ def main(argv=None):
             lab = 'all' if b['lo'] == 'all' else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"
             lines.append(f'| {lab} | ' + ' | '.join(fmt(b.get(c)) for c in cols) + ' |')
         lines.append('')
+        if 'position' in r:
+            pc = ['n_on_all', 'n_use', 'xy_rmse_nm', 'crlb_rms_nm', 'ratio_to_crlb', 'cov_rms_nm', 'ratio_to_cov', 'mahal2_half',
+                  'clamped_share', 'wrong_fringe_share', 'xy_rmse_nm_on_all']
+            lines += [f'position solve ({n}; loss set = ON all frames, not clamped, right fringe; CRLB = intensity route at the truth)', '',
+                      '| window photons | ' + ' | '.join(pc) + ' |', '|' + '---|'*(len(pc) + 1)]
+            for b in r['position']['bins'] + [dict(lo='all', hi=None, **r['position']['all'])]:
+                lab = 'all' if b['lo'] == 'all' else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"
+                lines.append(f'| {lab} | ' + ' | '.join(fmt(b.get(c)) for c in pc) + ' |')
+            lines.append('')
     out.with_suffix('.md').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
 
