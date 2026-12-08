@@ -72,7 +72,7 @@ def tirf_extras(S, sc, v):
     rn2 = v['rn2'][:, 0, 0] if v['rn2'].dim() == 5 else torch.full_like(bgp[:, 0], float(v['rn2']))
     It = v['It'][:, :, 0]
     cr = torch.full((n, T), float('nan'), device=dev); gm = torch.zeros(n, T, device=dev)
-    crf = torch.full((n, T), float('nan'), device=dev)
+    crf = torch.full((n, T), float('nan'), device=dev); crf_all = torch.full((n, T), float('nan'), device=dev)
     emp = DI.gather_patches(sc['em'].float()[:, :, None], v['b'], v['ctr'], P)[0][:, :, 0] if sc.get('em') is not None else None
     for t in range(T):
         stamp = torch.where((ang[:, t] == 0)[:, None, None], st0, st1)
@@ -83,7 +83,10 @@ def tirf_extras(S, sc, v):
         if emp is not None:       # b_eff = bg + other emitters' light -> mu = em + bg
             cf = crlb_flat(gt_, bgp[:, t] + (emp[:, t] - It[:, t, None, None]*gt_).clamp(min=0), rn2, It[:, t], v['valid'][:, 0])
             crf[:, t] = torch.where(It[:, t] >= 1, cf, torch.full_like(cf, float('nan')))
+            crf_all[:, t] = cf
     tirf_extras.full = crf[:, :, None]
+    tirf_extras.full_all = crf_all[:, :, None]     # also frames with It < 1 (the position bound of partially-on emitters)
+    tirf_extras.onf = g['onf'][gi][:, sl].float()  # on-fraction per window frame [n, T]
     patt = sc['patt'][:, sl][v['b']]                                         # [n, T, 5]: kx, ky, phase, depth, power
     phi = patt[..., 0]*g['x'][gi][:, None] + patt[..., 1]*g['y'][gi][:, None] - patt[..., 2]
     return cr[:, :, None], gm[:, :, None], ang, phi
@@ -638,11 +641,13 @@ def main(argv=None):
                 rows['CRXY'] = cxy.cpu().numpy()
                 # consistent bounds (eval_position.consistent_bound): crlb_full + the simulator's brightness noise; + the detector
                 crf_ = tirf_extras.full[:, :, 0]
-                okf = torch.isfinite(crf_).all(1)
+                crfa = tirf_extras.full_all[:, :, 0]
+                okf = torch.isfinite(crfa).all(1)
                 Kb = EP.bright_K(v['ang'].cpu(), sim_ang_sd(S, sc)[v['b'].cpu()], *sim_step_frame_sd(S))
                 args = (v['pt'].cpu(), v['pos_true'][:, 0].cpu(), v['pos_true'][:, 1].cpu(), v['It'][:, :, 0].cpu(),
-                        torch.nan_to_num(crf_, nan=1.0).cpu(), Kb)
-                cb = EP.consistent_bound(*args); cbd = EP.consistent_bound(*args, sp=v['lsig'].exp().cpu())
+                        torch.nan_to_num(crfa, nan=1.0).cpu(), Kb)
+                kw_ = dict(onf=tirf_extras.onf.cpu())
+                cb = EP.consistent_bound(*args, **kw_); cbd = EP.consistent_bound(*args, sp=v['lsig'].exp().cpu(), **kw_)
                 cb[~okf.cpu()] = float('nan'); cbd[~okf.cpu()] = float('nan')
                 rows['CB'] = cb.numpy(); rows['CBD'] = cbd.numpy(); rows['ONALL_REF'] = v['on_all'].cpu().numpy()
                 rows['XYT_REF'] = v['pos_true'].cpu().numpy(); rows['P_REF'] = v['p'].cpu().numpy()
@@ -759,7 +764,7 @@ def main(argv=None):
         if 'position' in r:
             pc = ['n_on_all', 'n_use', 'xy_rmse_nm', 'crlb_rms_nm', 'ratio_to_crlb', 'cov_rms_nm', 'ratio_to_cov', 'mahal2_half',
                   'clamped_share', 'wrong_fringe_share', 'xy_rmse_nm_on_all']
-            lines += [f'position solve ({n}; loss set = ON all frames, not clamped, right fringe; CRLB = intensity route at the truth)', '',
+            lines += [f'secondary: simplified diff_simflux_xy solve ({n}; loss set = ON all frames, not clamped, right fringe; CRLB = crlb_flat intensity route at the truth: optimistic, no neighbour light, no brightness noise - the production table uses the consistent bound)', '',
                       '| window photons | ' + ' | '.join(pc) + ' |', '|' + '---|'*(len(pc) + 1)]
             for b in r['position']['bins'] + [dict(lo='all', hi=None, **r['position']['all'])]:
                 lab = 'all' if b['lo'] == 'all' else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"

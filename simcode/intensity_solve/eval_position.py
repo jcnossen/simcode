@@ -62,12 +62,16 @@ def bright_K(ang, asd, step_sd, frame_sd):
     return Ea*(1 + eye*step_sd**2)*(1 + eye*frame_sd**2) - 1
 
 
-def consistent_bound(pt, x, y, Ni, var_I, K, sp=None):
+def consistent_bound(pt, x, y, Ni, var_I, K, sp=None, onf=None):
     """2 x 2 position covariance bound [n, 2, 2] (module doc). pt [n, T, 5] window pattern, x, y [n] truth, Ni [n, T] true per-frame
-    photons (B from their sum), var_I [n, T] per-frame intensity CRLB (crlb_full), K [n, T, T] (bright_K), sp [n, 2] or None"""
+    photons (B from their sum), var_I [n, T] per-frame intensity CRLB (crlb_full; at every frame, also those with Ni ~ 0), K [n, T, T]
+    (bright_K), sp [n, 2] or None, onf [n, T] the true on-fraction per frame (None: on throughout): mu_t = B onf_t ill_t(x, y)"""
     from simcode.position_solve.pattern import illum_at
     pt, x, y, Ni, var_I, K = (torch.as_tensor(a).double() for a in (pt, x, y, Ni, var_I, K))
     il, dx, dy = illum_at(pt, x, y)
+    if onf is not None:
+        a_ = torch.as_tensor(onf).double()
+        il, dx, dy = il*a_, dx*a_, dy*a_
     B = Ni.sum(1)/il.sum(1).clamp(min=1e-12)
     mu = B[:, None]*il
     J = torch.stack([B[:, None]*dx, B[:, None]*dy, il], -1)                      # [n, T, 3]
@@ -76,7 +80,11 @@ def consistent_bound(pt, x, y, Ni, var_I, K, sp=None):
     if sp is not None:
         sp = torch.as_tensor(sp).double()
         F[:, 0, 0] += 1/sp[:, 0]**2; F[:, 1, 1] += 1/sp[:, 1]**2
-    return torch.linalg.inv(F)[:, :2, :2].float()
+    ev = torch.linalg.eigvalsh(F)
+    sing = ev[:, 0] <= 1e-10*ev[:, -1].abs().clamp(min=1e-300)            # e.g. on in one frame only: x, y, B not identifiable from the
+    C = torch.linalg.inv(torch.where(sing[:, None, None], torch.eye(3, dtype=F.dtype).expand_as(F), F))[:, :2, :2]   # pattern: no bound
+    C[sing] = float('nan')
+    return C.float()
 
 
 # ------------------------------------------------------------------------------------------------ production solve

@@ -151,18 +151,21 @@ class DirectIntensityTask:
     def build_val_data(self, cfg, di):
         S = make_sim(cfg, int(cfg['seed']) + 7, int(cfg.get('val_batch', cfg['batch'])))
         crxy = self.val_solve and not is_fourpi(cfg)
-        if crxy:                      # intensity-route position CRLB at the truth (as eval_direct --solve); record_psf: no extra draws
-            from .eval_direct import tirf_extras
-            from .direct_solve import pattern_crlb_xy
+        if crxy:     # position bound at the truth: eval_position.consistent_bound (crlb_full + the simulator's brightness noise, pattern
+            from .eval_direct import tirf_extras, sim_ang_sd, sim_step_frame_sd      # only: the validation solve's weak prior is not in it);
+            from . import eval_position as EP                                       # record_psf / record_em: no extra draws
             for rs in S.live.gen.all_rs():
-                rs.record_psf = True
+                rs.record_psf = True; rs.record_em = True
         out = []
         for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7):
             v = prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal)
             if crxy and len(v['p']) > 0:
-                cr = tirf_extras(S, sc, v)[0][:, :, 0]
+                tirf_extras(S, sc, v)
+                cr = tirf_extras.full_all[:, :, 0]
                 okc = torch.isfinite(cr).all(1)
-                c = pattern_crlb_xy(v['pt'], v['pos_true'][:, 0], v['pos_true'][:, 1], v['It'][:, :, 0], torch.nan_to_num(cr, nan=1.0))
+                Kb = EP.bright_K(v['ang'].cpu(), sim_ang_sd(S, sc)[v['b'].cpu()], *sim_step_frame_sd(S))
+                c = EP.consistent_bound(v['pt'].cpu(), v['pos_true'][:, 0].cpu(), v['pos_true'][:, 1].cpu(), v['It'][:, :, 0].cpu(),
+                                        torch.nan_to_num(cr, nan=1.0).cpu(), Kb, onf=tirf_extras.onf.cpu()).to(cr.device)
                 c[~okc] = float('nan')
                 v['crxy'] = c
             out.append(v)
