@@ -517,6 +517,9 @@ def build_intensity_net(arch, **kwargs):
         return FullEmitterIntNet(**kwargs)
     if arch == 'intensity_unet':
         return IntensityUNet(**kwargs)
+    if arch == 'direct_int':
+        from .direct_int import DirectIntNet
+        return DirectIntNet(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

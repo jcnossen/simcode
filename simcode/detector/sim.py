@@ -93,7 +93,7 @@ class SimWindow:
 
     def labels(self, scene):
         """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, T], bg, onf, bgi [n, T] (per-frame bg at the pixel),
-        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device)."""
+        rn2 (read-noise variance at the pixel, e^2), gi (index of the label in scene['gt'], as Sim4Pi) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device)."""
         g, h, mid, T = scene['gt'], self.halo, self.mid, self.T
         sl = slice(mid * T, (mid + 1) * T)
         sliced = scene.get('render_slice') is not None
@@ -113,7 +113,7 @@ class SimWindow:
         fov = g['fov'][keep].long()
         xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
         out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
-                   bg=bgmap[fov, yi, xi])
+                   bg=bgmap[fov, yi, xi], gi=torch.nonzero(keep)[:, 0].float())
         # per-frame background at the emitter's pixel [n, 6] and the read-noise variance there [n] (the per-frame intensity CRLB of tb.py)
         out['bgi'] = bg_win[fov, :, yi, xi]
         if scene.get('rn') is not None:

@@ -1,0 +1,189 @@
+"""Direct intensity estimator (simcode.intensity_solve.direct_int.DirectIntNet, arch 'direct_int') in the unified intensity trainer
+(train_loop.run_intensity_training): a baseline without PSF template or linear solve, for widefield TIRF-SIM (T = 6, C = 1, d = 2) and
+4Pi (T = 6, C = 4 native channel crops, d = 3); the modality follows the live args (scene 'fourpi' -> 4Pi).
+
+Usage (single GPU or DDP via torchrun):
+  python -m simcode.intensity_solve.train_direct --config RUN/run.json [--steps N --batch B --out DIR]
+  torchrun --nproc_per_node=2 -m simcode.intensity_solve.train_direct --config RUN/run.json
+
+Per step: live scenes (SimWindow / Sim4Pi), the frozen DetectorNet (bf16 autocast, as train_emitter) -> detections at p >= p_min_train
+(optional sigma_scale calibration of the position sigmas, which are the prior of the joint loss) -> Hungarian match to the labels;
+the estimator is trained on the matched detections only. Loss: direct_int.dint_loss (joint NLL of position error and the T C
+intensities / K + diagonal bg NLL). Validation (val_batches fixed batches, seed + 7, p >= p_val): val_nll = the loss, relative
+bias / rms of I and of the window sum, Mahalanobis^2 / dof, bg bias / rms / z rms, fraction slope.
+
+Config keys: live, base, sigma_scale, seed, batch, val_batch, val_batches, size, halo, label_min, photon_label, model {DirectIntNet
+kwargs; T, C, d from the modality}, steps, lr, min_lr, lr_schedule ('cosine' default | 'legacy'), warmup, weight_decay, grad_clip,
+ema_decay, w_bg, p_min_train, p_val, log_every, ckpt_every, save_every, out, resume, title.
+Outputs (train_loop): direct_int.pt / direct_int_ema.pt / direct_int_best.pt (+ .json meta, loadable with
+emitter_net.load_intensity_net), last.ckpt, train.log, tb/.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from simcode.detector.infer import load_base
+from simcode.detector.sigma_scale import load as load_scale
+from . import direct_int as DI
+from .emitter_net import save_intensity_net
+from .train_loop import run_intensity_training
+
+DEFAULTS = dict(seed=20261208, batch=32, val_batches=16, size=64, halo=0, label_min=200., photon_label='detected', model={},
+                steps=20000, lr=5e-4, lr_schedule='cosine', warmup=500, weight_decay=1e-4, grad_clip=1.0, ema_decay=0.995, w_bg=1.0,
+                p_min_train=0.3, p_val=0.5, log_every=500, ckpt_every=500, save_every=2000, resume=True, sigma_scale=None,
+                prefetch_workers=0)
+
+
+def is_fourpi(cfg):
+    from simcode.detector.sim4pi import is_fourpi as f
+    return f(cfg['live'])
+
+
+def make_sim(cfg, seed, batch):
+    kw = dict(size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
+    if is_fourpi(cfg):
+        from simcode.detector.sim4pi import Sim4Pi
+        return Sim4Pi(cfg['live'], seed, batch, **kw)
+    from simcode.detector.sim import SimWindow
+    return SimWindow(cfg['live'], seed, batch, **kw)
+
+
+def model_kwargs(cfg):
+    mk = dict(cfg['model'])
+    if is_fourpi(cfg):
+        mk.update(T=6, C=4, d=mk.get('d', 3))
+    else:
+        mk.update(T=6, C=1, d=mk.get('d', 2))
+    return mk
+
+
+def prepare(cfg, S, A, sc, p_min, calibration):
+    P = cfg['model'].get('P', 17)
+    if is_fourpi(cfg):
+        return DI.prepare_fourpi(S, A, sc, p_min, P, calibration)
+    return DI.prepare_tirf(S, A, sc, p_min, P, calibration)
+
+
+def fraction_slope(e, t):
+    """OLS slope of the estimated per-token fractions I_k / sum_k I_k on the true ones (estimates <= 0.1 x the truth left out)"""
+    k = e.sum(1) > 0.1*t.sum(1)
+    e, t = e[k], t[k]
+    if len(e) <= 10:
+        return float('nan')
+    fe = e/np.maximum(e.sum(1, keepdims=True), 1e-9); ft = t/np.maximum(t.sum(1, keepdims=True), 1e-9)
+    return float(np.polyfit(ft.ravel(), fe.ravel(), 1)[0])
+
+
+def summarise(E, Tt, SIG, ZM, BG, BGT, SDB):
+    """statistics of concatenated arrays: E, Tt [n, T, C] estimated / true intensities, SIG marginal sds, ZM [n] Mahalanobis^2
+    (marginal covariance), BG, BGT, SDB [n, T, C] bg estimate / truth / predicted sd"""
+    K = E.shape[1]*E.shape[2]
+    tm = max(float(Tt.mean()), 1e-9)
+    ws, wt = E.sum((1, 2)), Tt.sum((1, 2))
+    bm = max(float(BGT.mean()), 1e-9)
+    zb = (BG - BGT)/SDB
+    return dict(n=int(len(E)), I_rel_bias=float((E - Tt).mean()/tm), I_rel_rmse=float(np.sqrt(((E - Tt)**2).mean())/tm),
+                I_z_sd=float(((E - Tt)/SIG).std()), sum_rel_bias=float((ws - wt).mean()/max(wt.mean(), 1e-9)),
+                sum_rel_rmse=float(np.sqrt(((ws - wt)**2).mean())/max(wt.mean(), 1e-9)), mahal2_dof=float(ZM.mean()/K),
+                bg_rel_bias=float((BG - BGT).mean()/bm), bg_rel_rmse=float(np.sqrt(((BG - BGT)**2).mean())/bm),
+                bg_z_rms=float(np.sqrt((zb**2).mean())), fraction_slope=fraction_slope(E.reshape(len(E), -1), Tt.reshape(len(Tt), -1)))
+
+
+@torch.no_grad()
+def outputs(net, v):
+    """estimator outputs and the numpy arrays of summarise for a prepared batch"""
+    o = net(DI.net_inputs(v))
+    n = len(v['p'])
+    Lm = DI.marginal_chol(o)
+    z = DI.forward_subst(Lm, (v['It'] - o['I']).reshape(n, -1))
+    c = lambda t: t.float().cpu().numpy()
+    return o, dict(E=c(o['I']), Tt=c(v['It']), SIG=c(o['sig']), ZM=c((z**2).sum(1)), BG=c(o['bg']), BGT=c(v['bgt']), SDB=c(o['sd_bg']))
+
+
+class DirectIntensityTask:
+    """task adapter of the direct intensity estimator for train_loop.run_intensity_training"""
+    weight_stem = 'direct_int'
+    use_tensorboard = True
+
+    def setup(self, cfg, di):
+        dev = di['dev']
+        self.A, _ = load_base(cfg['base'], dev)
+        self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
+        self.mk = model_kwargs(cfg)
+        self.w_bg = float(cfg['w_bg'])
+        net = DI.DirectIntNet(**self.mk).to(dev)
+        meta = dict(arch='direct_int', model=net.kwargs(), base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
+                    modality='fourpi' if is_fourpi(cfg) else 'tirf', p_val=cfg['p_val'], photon_label=cfg['photon_label'],
+                    label_min=cfg['label_min'], calib=cfg.get('calib'),
+                    units='I [T, C]: detected photoelectrons per frame (and channel); bg: photoelectrons / px / frame at the emitter')
+        return net, meta
+
+    def build_val_data(self, cfg, di):
+        S = make_sim(cfg, int(cfg['seed']) + 7, int(cfg.get('val_batch', cfg['batch'])))
+        return [prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal) for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7)]
+
+    def train_stream(self, cfg, di, start_step, steps):
+        S = make_sim(cfg, int(cfg['seed']) + di['rank']*100003, cfg['batch'])
+        for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
+            yield s_idx, prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
+
+    def step_loss(self, net, raw_net, v, cfg):
+        if len(v['p']) < 2:
+            return sum(p.sum()*0.0 for p in raw_net.parameters()), dict(nll=float('nan'))
+        o = net(DI.net_inputs(v))
+        loss, parts = DI.dint_loss(o, v['It'], v['bgt'], (v['pos_true'], v['pos_det'], v['lsig']), self.w_bg)
+        if not torch.isfinite(loss):
+            raise ValueError('non-finite loss')
+        return loss, dict(parts, nll=float(loss.detach()))
+
+    def evaluate(self, net, val_data):
+        was = net.training
+        net.eval()
+        acc, parts = {}, []
+        for v in val_data:
+            if len(v['p']) < 1:
+                continue
+            o, r = outputs(net, v)
+            _, pp = DI.dint_loss(o, v['It'], v['bgt'], (v['pos_true'], v['pos_det'], v['lsig']), self.w_bg)
+            parts.append(dict(pp, n=len(v['p'])))
+            for k, x in r.items():
+                acc.setdefault(k, []).append(x)
+        if was:
+            net.train()
+        if not parts:
+            return dict(val_nll=float('nan'))
+        w = np.array([p['n'] for p in parts], float)
+        res = {f'val_{k}': float((np.array([p[k] for p in parts])*w).sum()/w.sum()) for k in ('nll', 'nll_p', 'nll_bg', 'C_rel', 'zp_rms')}
+        res['val_int_nll'] = res.pop('val_nll')
+        res['val_nll'] = res['val_int_nll']/net.K + res['val_nll_p'] + self.w_bg*res['val_nll_bg']        # = the loss
+        res.update(summarise(**{k: np.concatenate(x) for k, x in acc.items()}))
+        return res
+
+    def save_weights(self, path, net, meta):
+        save_intensity_net(path, net, meta)
+
+    def format_eval(self, step, dt, lr, tr_nll, ev_best, ev_raw, ev_ema):
+        g = lambda k: ev_best.get(k, float('nan'))
+        return (f'step {step:6d} ({dt:.3f}s) lr={lr:.1e} tr={tr_nll:.3f} val={ev_best["val_nll"]:.3f} '
+                f'(raw={ev_raw["val_nll"]:.3f} ema={ev_ema["val_nll"]:.3f}) sum_rms={g("sum_rel_rmse"):.3f} I_bias={g("I_rel_bias"):+.3f} '
+                f'mahal={g("mahal2_dof"):.3f} bg_z={g("bg_z_rms"):.3f} fslope={g("fraction_slope"):.3f}')
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--config', required=True)
+    ap.add_argument('--steps', type=int); ap.add_argument('--batch', type=int); ap.add_argument('--out')
+    a = ap.parse_args(argv)
+    cfg = dict(DEFAULTS, **json.loads(Path(a.config).read_text()))
+    for k in ('steps', 'batch', 'out'):
+        if getattr(a, k) is not None:
+            cfg[k] = getattr(a, k)
+    cfg.setdefault('title', f'int direct-{Path(cfg["out"]).name}')
+    run_intensity_training(DirectIntensityTask(), cfg)
+
+
+if __name__ == '__main__':
+    main()
