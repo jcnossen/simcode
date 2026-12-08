@@ -101,7 +101,7 @@ def test_simulator_truth_decomposition():
     em, bg = sc['em'].float(), DI.window_bg(S, sc)
     fr = S.window_frames(sc)
     mu = em + bg
-    z = (fr - mu)/torch.sqrt(mu + sc['rn'][:, 0].float()**2 + 1)
+    z = (fr - mu)/torch.sqrt(mu + sc['rn'].float()**2)
     assert abs(float(z.mean())) < 0.05 and abs(float(z.std()) - 1) < 0.1, (float(z.mean()), float(z.std()))
     # own stamps of ALL emitters with light in the window, painted at their rounded positions, reproduce the all-emitter map
     g = sc['gt']
