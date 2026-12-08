@@ -226,8 +226,8 @@ def pixel_var(v, floor=1.0):
 def map_terms(fd, ho, v, floor=1.0, norm='mean'):
     """per-pixel supervised terms (0.5 residual^2 / expected variance, mean per pixel): full-field bg and em, own and others on the
     in-FOV support pixels (mean per detection, then over detections; others on the matched detections only).
-    norm 'sum': own and others summed over the support pixels per frame (mean over frames and detections) instead of the mean per
-    pixel (the own light sits on ~25 of the K^2 pixels: the mean dilutes its per-frame signal ~K^2/25 x)"""
+    norm 'sum': the own term summed over the support pixels per frame (mean over frames and detections) instead of the mean per
+    pixel (the own light sits on ~25 of the K^2 pixels: the mean dilutes its per-frame signal ~K^2/25 x); others stay per pixel"""
     var = pixel_var(v, floor)
     l_bg = 0.5*((fd['bg'] - v['bg_t'])**2/var).mean()
     l_em = 0.5*((fd['em'] - v['em_t'])**2/var).mean()
@@ -237,8 +237,9 @@ def map_terms(fd, ho, v, floor=1.0, norm='mean'):
     vs = torch.where(vs > 0, vs, torch.full_like(vs, floor + 1.))
     vm = ho['valid'].float()[:, None]
     T = ho['own'].shape[1]
-    npx = (vm.sum((1, 2, 3))*T).clamp(min=1) if norm == 'mean' else torch.full_like(vm[:, 0, 0, 0], float(T))   # pixels x frames | frames
-    l_own = (0.5*(ho['own'] - v['own_t'])**2/vs*vm).sum((1, 2, 3))/npx
+    npx = (vm.sum((1, 2, 3))*T).clamp(min=1)                                     # in-FOV support pixels x frames
+    npo = npx if norm == 'mean' else torch.full_like(npx, float(T))                # own: per pixel | per frame
+    l_own = (0.5*(ho['own'] - v['own_t'])**2/vs*vm).sum((1, 2, 3))/npo
     l_own = l_own.mean() if len(l_own) else ho['own'].sum()*0.
     ie = v['ie']
     if len(ie):

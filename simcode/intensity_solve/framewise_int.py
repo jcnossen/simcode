@@ -44,7 +44,7 @@ class FramewiseIntNet(nn.Module):
     arch = 'framewise_int'
 
     def __init__(self, T=6, K=41, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=32, d=2, own_mode='free', A_floor=50., bf16=True,
-                 cov_hidden=128, chunk=256):
+                 cov_hidden=128, chunk=256, dil=1):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
@@ -52,7 +52,7 @@ class FramewiseIntNet(nn.Module):
         self.T, self.K, self.cs, self.cf, self.hc, self.d, self.own_mode, self.A_floor, self.bf16 = \
             int(T), int(K), int(cs), int(cf), int(hc), int(d), own_mode, float(A_floor), bool(bf16)
         self.kw = dict(T=T, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d, own_mode=own_mode, A_floor=A_floor, bf16=bf16,
-                       cov_hidden=cov_hidden, chunk=chunk)
+                       cov_hidden=cov_hidden, chunk=chunk, dil=dil)
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
@@ -61,7 +61,10 @@ class FramewiseIntNet(nn.Module):
         with torch.no_grad():          # start near 'no emitter light' (softplus(-4) = 0.018 s^2 per pixel)
             self.m2.bias[1].fill_(-4.0)
         hin = cf + cp + 2 + 4                                 # F, P_t, bg_t / s^2, em_t / s^2, dx, dy, splat of the others, in-FOV mask
-        self.h1 = nn.Conv2d(hin, hc, 3, padding=1); self.h2 = nn.Conv2d(hc, hc, 3, padding=1); self.h3 = nn.Conv2d(hc, 1, 3, padding=1)
+        # dil > 1: dilations 1, dil, dil^2 (receptive field 1 + 2 (1 + dil + dil^2) px: 15 px at dil 2 instead of 7)
+        d2, d3 = int(dil), int(dil)**2
+        self.h1 = nn.Conv2d(hin, hc, 3, padding=1); self.h2 = nn.Conv2d(hc, hc, 3, padding=d2, dilation=d2)
+        self.h3 = nn.Conv2d(hc, 1, 3, padding=d3, dilation=d3)
         if own_mode == 'free':         # start near 'no own light' (softplus(-4) s^2 per pixel), not 0.69 s^2 on every support pixel
             with torch.no_grad():
                 self.h3.bias.fill_(-4.0)
