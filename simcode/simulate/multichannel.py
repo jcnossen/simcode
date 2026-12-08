@@ -178,7 +178,7 @@ class MultiChannelAcquisitionSim:
             all_splines += [lt.spline for lt in self.luts_a1]
         self._packed_bank = IndexedSplines(all_splines, axis='psf')
         # bank.spline_index has shape [n_members, 3 (phase), C]; permute -> [n_members, C, 3]
-        idx_mc = self._packed_bank.spline_index[:, :3, :self.C].permute(0, 2, 1)
+        idx_mc = self._packed_bank.spline.spline_index[:, :3, :self.C].permute(0, 2, 1)
         a_idxs = [idx_mc[n_psf_tot:] if (a == 1 and self.luts_a1 is not None) else idx_mc[:n_psf_tot] for a in angs]
         self._packed_sidx = torch.stack(a_idxs, dim=1).contiguous()                                # [n_psf, nA, C, 3]
         self._packed_spl = self._packed_bank.spline
