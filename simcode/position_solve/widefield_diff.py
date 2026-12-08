@@ -41,22 +41,46 @@ def _theta(I, Sig, cmult):
     return Lfix, None, None
 
 
-def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=30):
+def _solve_inputs_typed(o, cal):
+    """Like widefield.solve_inputs, but preserves float64 when o['I'] is float64 (for FD gradient checks)."""
+    dt = o['I'].dtype if o['I'].is_floating_point() else torch.float32
+    I = o['I'].to(dt); L = o['L'].to(dt)
+    ph = I.sum(1)
+    Sig = PS._mm(L, L.transpose(1, 2)) + 1e-3 * torch.eye(I.shape[1], device=I.device, dtype=dt)
+    r0 = torch.stack([o['x'], o['y']], 1).to(dt) - torch.tensor(cal['prior_off'], device=I.device, dtype=dt)[None]
+    sp = o['lsxy'].to(dt).exp()
+    Cj = o['C'].to(dt)
+    a = float(cal.get(PS.CS_KEY, 1.0))
+    if a != 1.0:
+        Sig = (a * a) * Sig; Cj = a * Cj
+    return I, Sig, r0, sp, ph, Cj
+
+
+def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=None):
     """per (row, start) optimum of one model with implicit gradients: (p [n, H, 6] differentiable in theta, cost [n, H] (envelope)).
-    The production LM's point is first polished to a stationary point of its own cost (exact-Hessian projected Newton with
-    backtracking, theta fixed): with cmult > 0 the LM's normal equations leave out the dependence of Sigma(p) on mu(p) and of its
-    log-determinant while its accept test uses the full cost, so it stalls short of the minimum (AUDIT.md); the IFT needs g = 0."""
+    When cmult > 0 the production LM's point is first polished to a stationary point of its own cost (exact-Hessian projected Newton
+    with backtracking, theta fixed): with cmult > 0 the LM's normal equations leave out the dependence of Sigma(p) on mu(p) and of
+    its log-determinant while its accept test uses the full cost, so it stalls short of the minimum (AUDIT.md); the IFT needs g = 0.
+    Handles both independent box bounds and the coupled kinetic boundary t_off - t_on >= 0.25 via an orthonormal basis rotation."""
     n, H, _ = o['p_full'].shape
     Tn = I.shape[1]
-    P = o['p_full'].detach().reshape(n*H, 6)
+    dt = I.dtype
+    if polish is None:
+        polish = 0 if cmult == 0 else 30
+    P = o['p_full'].detach().to(dt).reshape(n*H, 6)
     ok = torch.isfinite(P).all(1)
     ri = torch.arange(n, device=I.device).repeat_interleave(H)
     st = (r0[:, None] + dr).reshape(n*H, 2)
     lo_xy, hi_xy = st - box, st + box
     sel = lambda t: None if t is None else t[ri]
     cols = _free_cols(kin)
+    K = len(cols)
     ci = torch.tensor(cols, device=I.device)
     Pz = torch.where(ok[:, None], P, torch.zeros_like(P))
+    eyeK = torch.eye(K, device=I.device, dtype=dt)
+    eps_tol = 1e-11 if dt == torch.float64 else 1e-5
+    bnd_tol = 1e-9 if dt == torch.float64 else 1e-6
+    inv_sqrt2 = 0.7071067811865476
 
     def full(qv):
         x = Pz.index_copy(1, ci, qv)
@@ -73,64 +97,102 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=30):
             qv = qv if qv.requires_grad else qv.detach().requires_grad_(True)
             c = cost(qv)
             g = torch.autograd.grad(c.sum(), qv, create_graph=True)[0]
-            Hs = torch.stack([torch.autograd.grad(g[:, j].sum(), qv, retain_graph=True)[0] for j in range(len(cols))], 1)
+            Hs = torch.stack([torch.autograd.grad(g[:, j].sum(), qv, retain_graph=True)[0] for j in range(K)], 1)
         return c, (g if create else g.detach()), Hs.detach()
 
-    def bounds(qv):
-        """lower / upper limits of the free coordinates (widefield._clamp) [M, K] each"""
-        lo = [lo_xy[:, 0], lo_xy[:, 1], torch.ones_like(qv[:, 0])]; hi = [hi_xy[:, 0], hi_xy[:, 1], torch.full_like(qv[:, 0], float('inf'))]
+    def basis_and_free(qv, g, Hs):
+        """Return orthonormal basis B [M, K, K] and free-direction mask [M, K] in that basis.
+        For active coupled kinetic constraint t_off - t_on == 0.25 (with g_off - g_on > 0), rotates (t_on, t_off)
+        into sliding direction (e_on + e_off)/sqrt(2) (free unless box/kink/flat) and normal (e_off - e_on)/sqrt(2) (blocked)."""
+        M = len(qv)
+        Bmat = eyeK.expand(M, K, K).clone()
+        act = torch.cat([
+            ((qv[:, :2] <= lo_xy + bnd_tol) & (g[:, :2] > 0)) | ((qv[:, :2] >= hi_xy - bnd_tol) & (g[:, :2] < 0)),
+            (qv[:, 2:3] <= 1.0 + bnd_tol) & (g[:, 2:3] > 0),
+        ], 1)
         if kin:
-            lo += [torch.full_like(qv[:, 0], -1.0), qv[:, 3] + 0.25]; hi += [torch.full_like(qv[:, 0], Tn - 0.25), torch.full_like(qv[:, 0], Tn + 1.0)]
-        return torch.stack(lo, 1), torch.stack(hi, 1)
+            t_on, t_off = qv[:, 3], qv[:, 4]
+            g_on, g_off = g[:, 3], g[:, 4]
+            gap_act = (t_off - t_on <= 0.25 + bnd_tol) & ((g_off - g_on) > 0)
+            kink_on = (t_on - t_on.round()).abs() < 1e-7
+            kink_off = (t_off - t_off.round()).abs() < 1e-7
+            act_on_box = ((t_on <= -1.0 + bnd_tol) & (g_on > 0)) | ((t_on >= Tn - 0.25 - bnd_tol) & (g_on < 0)) | kink_on
+            act_off_box = ((t_off >= Tn + 1.0 - bnd_tol) & (g_off < 0)) | kink_off
+            # Along the coupled face t_off = t_on + 0.25, sliding direction has gradient (g_on + g_off) / sqrt(2)
+            g_slide = g_on + g_off
+            act_slide = (((t_on <= -1.0 + bnd_tol) & (g_slide > 0))
+                         | ((t_off >= Tn + 1.0 - bnd_tol) & (g_slide < 0))
+                         | kink_on | kink_off)
+            if bool(gap_act.any()):
+                Bmat[gap_act, 3, 3] = inv_sqrt2
+                Bmat[gap_act, 4, 3] = inv_sqrt2
+                Bmat[gap_act, 3, 4] = -inv_sqrt2
+                Bmat[gap_act, 4, 4] = inv_sqrt2
+            act_3 = torch.where(gap_act, act_slide, act_on_box)
+            act_4 = torch.where(gap_act, torch.ones_like(gap_act), act_off_box)
+            act = torch.cat([act, act_3[:, None], act_4[:, None]], 1)
+        # Rotate g and Hs into the Bmat basis to test flatness along kinetic directions (e.g. t_on < 0 or t_off > T where onfrac is constant)
+        gt = (Bmat.transpose(1, 2) @ g[..., None])[..., 0]
+        Ht = Bmat.transpose(1, 2) @ Hs @ Bmat
+        dg = Ht.diagonal(dim1=1, dim2=2).abs()
+        zero_tol = 1e-20 if dt == torch.float64 else 1e-12
+        flat = (dg <= zero_tol) & (gt.abs() <= zero_tol)
+        return Bmat, (~act & ~flat & ok[:, None])
 
-    def free_mask(qv, g, Hs):
-        lo, hi = bounds(qv)
-        act = ((qv <= lo + 1e-9) & (g > 0)) | ((qv >= hi - 1e-9) & (g < 0))
-        if kin:          # on / off time at a frame boundary: a kink of the piecewise-linear on-fraction (pattern.onfrac), a non-smooth
-            kink = (qv[:, 3:] - qv[:, 3:].round()).abs() < 1e-7          # minimum there stays there under small changes: held fixed
-            act = act | torch.cat([torch.zeros_like(kink[:, :1]).expand(-1, 3), kink], 1)
-        dg = Hs.diagonal(dim1=1, dim2=2).abs()
-        flat = (dg <= 1e-9*dg.amax(1, keepdim=True).clamp(min=1e-30)) & (g.abs() <= 1e-9*g.abs().amax(1, keepdim=True).clamp(min=1e-30))
-        return ~act & ~flat & ok[:, None]
+    def damped_step(g, Hs, Bmat, free):
+        """Scale-invariant (Jacobi-preconditioned) damped Newton / IFT step in the Bmat basis.
+        Diagonal preconditioning by sqrt(|H_ii|) keeps x, y (px), B (photons), and t_on/t_off (frames)
+        on O(1) scale so damping never swamps H_BB ~ 1/B^2 and exact zero damping is used at PD optima."""
+        gt = (Bmat.transpose(1, 2) @ g[..., None])[..., 0]
+        Ht = Bmat.transpose(1, 2) @ Hs @ Bmat
+        diag = Ht.diagonal(dim1=1, dim2=2).abs()
+        scale = torch.where(free, diag.clamp(min=1e-30).sqrt(), torch.ones_like(diag))
+        inv_s = 1.0 / scale
+        Hn = Ht * (inv_s[:, :, None] * inv_s[:, None, :])
+        Hr = torch.where(free[:, :, None] & free[:, None, :], Hn, eyeK)
+        Hr = 0.5 * (Hr + Hr.transpose(1, 2))
+        ev = torch.linalg.eigvalsh(Hr)
+        eig_floor = 1e-9 if dt == torch.float64 else 1e-6
+        mu_ = (eig_floor - ev[:, 0]).clamp(min=0)
+        Hrd = Hr + mu_[:, None, None] * eyeK
+        gf = torch.where(free, gt * inv_s, torch.zeros_like(gt))
+        stp_n = torch.linalg.solve(Hrd, gf[..., None])[..., 0]
+        stp_t = torch.where(free, stp_n * inv_s, torch.zeros_like(stp_n))
+        return (Bmat @ stp_t[..., None])[..., 0]
 
-    def newton(g, Hs, free):
-        eye = torch.eye(len(cols), device=I.device, dtype=Hs.dtype).expand_as(Hs)
-        Hr = torch.where(free[:, :, None] & free[:, None, :], Hs, eye)
-        return (torch.linalg.pinv(Hr, hermitian=True)@torch.where(free, g, torch.zeros_like(g))[..., None])[..., 0]
-
-    # 1. polish at fixed theta
-    cost0 = make_cost(I.detach(), Cj.detach(), Sig.detach())
+    # 1. polish at fixed theta (needed when cmult > 0 where LM's GN normal equations omit dSigma/dp and d log det / dp)
     q = Pz[:, cols].clone()
-    for _ in range(polish):
-        c, g, Hs = derivs(cost0, q, False)
-        free = free_mask(q, g, Hs)
-        ev = torch.linalg.eigvalsh(torch.where(free[:, :, None] & free[:, None, :], Hs, torch.eye(len(cols), device=I.device, dtype=Hs.dtype)))
-        mu_ = (-ev[:, 0] + 1e-9*ev[:, -1].abs()).clamp(min=0)                  # damping: the free block made positive definite
-        stp = newton(g, Hs + mu_[:, None, None]*torch.eye(len(cols), device=I.device, dtype=Hs.dtype), free)
-        t = torch.ones(len(q), device=I.device, dtype=q.dtype); done = torch.zeros(len(q), dtype=torch.bool, device=I.device)
-        qn = q.clone()
-        for _k in range(30):
-            lo, hi = bounds(q)
-            cand = torch.maximum(torch.minimum(q - t[:, None]*stp, hi), lo)
-            with torch.no_grad():
-                cc = cost0(cand)
-            acc = ~done & (cc <= c)
-            qn = torch.where(acc[:, None], cand, qn); done |= acc
-            t = torch.where(done, t, t*0.5)
-            if bool(done.all()): break
-        if float((qn - q).abs().max()) < 1e-12: q = qn; break
-        q = qn
+    if polish > 0:
+        cost0 = make_cost(I.detach(), Cj.detach(), Sig.detach())
+        for _ in range(polish):
+            c, g, Hs = derivs(cost0, q, False)
+            Bmat, free = basis_and_free(q, g, Hs)
+            stp = damped_step(g, Hs, Bmat, free)
+            t = torch.ones(len(q), device=I.device, dtype=dt); done = torch.zeros(len(q), dtype=torch.bool, device=I.device)
+            qn = q.clone()
+            for _k in range(30):
+                cand = PS._clamp(full(q - t[:, None]*stp), lo_xy, hi_xy, Tn)[:, cols]
+                with torch.no_grad():
+                    cc = cost0(cand)
+                acc = ~done & (cc <= c)
+                qn = torch.where(acc[:, None], cand, qn); done |= acc
+                t = torch.where(done, t, t*0.5)
+                if bool(done.all()): break
+            rel = float(((qn - q).abs() / q.abs().clamp(min=1.0)).max())
+            q = qn
+            if rel < eps_tol: break
     # 2. implicit derivative at the stationary point with theta live
     cost1 = make_cost(I, Cj, Sig)
     c, g, Hs = derivs(cost1, q.detach().requires_grad_(True), True)
-    free = free_mask(q, g.detach(), Hs)
-    qd = q.detach() - newton(g, Hs, free)
+    Bmat, free = basis_and_free(q, g.detach(), Hs)
+    qd = q.detach() - damped_step(g, Hs, Bmat, free)
     p = torch.where(ok[:, None], full(qd), P)
-    return p.view(n, H, 6), torch.where(ok, c, torch.full_like(c, float('inf'))).view(n, H), float(g.detach()[free].abs().max()) if free.any() else 0.0
+    gt_det = (Bmat.transpose(1, 2) @ g.detach()[..., None])[..., 0]
+    return p.view(n, H, 6), torch.where(ok, c, torch.full_like(c, float('inf'))).view(n, H), float(gt_det[free].abs().max()) if free.any() else 0.0
 
 
 def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, Cj, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
-                          compile='off'):
+                          compile='off', polish=None):
     """widefield.fringe_posterior with implicit gradients of r_pm (module doc) -> the model_average dict (r_pm differentiable)"""
     with torch.no_grad():
         dr = PS.start_offsets(pt, r0, bases, nf)
@@ -140,18 +202,18 @@ def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, Cj, nf=1, box=1.5, kin='ave
     def live(o, k_):
         if o is None:
             return None
-        p, c, gmax = _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, k_, dr, box)
+        p, c, gmax = _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, k_, dr, box, polish=polish)
         od = dict(o)
-        od['r'] = torch.where(torch.isfinite(p[..., :2]), p[..., :2], o['r'])
-        od['nll'] = torch.where(torch.isfinite(o['nll']), c, o['nll'])
+        od['r'] = torch.where(torch.isfinite(p[..., :2]), p[..., :2], o['r'].to(p.dtype))
+        od['nll'] = torch.where(torch.isfinite(o['nll']), c, o['nll'].to(c.dtype))
         return od
     return PS.model_average(PS.kin_models(kin, live(o0, False), live(o1, True), T=I.shape[1]), temp=temp, dedup=dedup)
 
 
 def solve_emitters_diff(o, pt_win, b, cal, nf=1, kin='average', **opts):
     """widefield.solve_emitters with implicit gradients of r (= r_pm) in o['I'], o['L'], o['C'] (s / s_cal without gradient)"""
-    I, Sig, r0, sp, ph, Cj = PS.solve_inputs(o, cal, mm=PS._mm)
-    s = fringe_posterior_diff(I, Sig, r0.detach(), sp.detach(), C.scale_rel(pt_win[b], o.get('relg')), [r0.detach()], Cj, nf=nf,
+    I, Sig, r0, sp, ph, Cj = _solve_inputs_typed(o, cal)
+    s = fringe_posterior_diff(I, Sig, r0.detach(), sp.detach(), C.scale_rel(pt_win[b].to(I.dtype), o.get('relg')), [r0.detach()], Cj, nf=nf,
                               box=cal['box'], kin=kin, temp=cal['mix_T'], cmult=PS.brightness_noise(cal), **opts)
     with torch.no_grad():
         f = PS.finish({k: (v.detach() if torch.is_tensor(v) else v) for k, v in s.items()}, I.detach(), Sig.detach(), r0, sp)

@@ -48,11 +48,10 @@ def crlb_flat(g, b, rn2, I, valid):
     return f22/(f11*f22 - f12**2).clamp(min=1e-12)
 
 
-def tirf_extras(S, sc, v):
+def tirf_extras(S, sc, v, return_meta=False):
     """own-image CRLB [n, T, 1], share of the stamp inside the patch [n, T, 1], pattern angle [n, T], phase at the true position [n, T].
-    With sc['em'] (record_em) also the full CRLB [n, T, 1] as attribute tirf_extras.full: same model (own stamp, bg shape known, flat
-    offset free) but the variance includes the other emitters' light (their shot noise; an estimator that knew the neighbours exactly
-    and subtracted them reaches it, the plain crlb_flat ignores it)."""
+    With return_meta=True also returns a dict with 'full' (crlb_full, NaN where It < 1), 'full_all' (crlb_full at every frame,
+    including It < 1), and 'onf' (true on-fraction per window frame [n, T])."""
     g = sc['gt']
     n, T, P = len(v['p']), S.T, v['y'].shape[-1]
     dev = v['p'].device
@@ -84,11 +83,11 @@ def tirf_extras(S, sc, v):
             cf = crlb_flat(gt_, bgp[:, t] + (emp[:, t] - It[:, t, None, None]*gt_).clamp(min=0), rn2, It[:, t], v['valid'][:, 0])
             crf[:, t] = torch.where(It[:, t] >= 1, cf, torch.full_like(cf, float('nan')))
             crf_all[:, t] = cf
-    tirf_extras.full = crf[:, :, None]
-    tirf_extras.full_all = crf_all[:, :, None]     # also frames with It < 1 (the position bound of partially-on emitters)
-    tirf_extras.onf = g['onf'][gi][:, sl].float()  # on-fraction per window frame [n, T]
+    meta = dict(full=crf[:, :, None], full_all=crf_all[:, :, None], onf=g['onf'][gi][:, sl].float())
     patt = sc['patt'][:, sl][v['b']]                                         # [n, T, 5]: kx, ky, phase, depth, power
     phi = patt[..., 0]*g['x'][gi][:, None] + patt[..., 1]*g['y'][gi][:, None] - patt[..., 2]
+    if return_meta:
+        return cr[:, :, None], gm[:, :, None], ang, phi, meta
     return cr[:, :, None], gm[:, :, None], ang, phi
 
 
@@ -512,7 +511,7 @@ def production_eval(per_all, R, on_em, a, edges):
                 rows.append(dict(lo=float(lo), hi=None if np.isinf(hi) else float(hi), set=lab, n=int(m.sum()), rmse_nm=rm*a.px_nm,
                                  bias_x_nm=float(e[m, 0].mean()*a.px_nm), bias_y_nm=float(e[m, 1].mean()*a.px_nm),
                                  # pattern-only bound: ON-all rows only (partially-on rows can be ~unidentifiable from the pattern: one angle)
-                                 bound_nm=float(np.sqrt((tr(R['CB'][ir][m])**2).mean())*a.px_nm) if lab == 'on_all' else float('nan'),
+                                 bound_nm=float(np.sqrt(np.nanmean(tr(R['CB'][ir][m])**2))*a.px_nm) if lab == 'on_all' else float('nan'),
                                  bound_det_nm=float(np.sqrt((tr(R['CBD'][ir][m])**2).mean())*a.px_nm),
                                  eval_crlb_nm=float(np.sqrt(np.nanmean(tr(R['CRXY'][ir][m])**2))*a.px_nm) if 'CRXY' in R else None,
                                  cal_z_rms=float(np.sqrt(((e[m]/s[im][m])**2).mean())), wrong_fringe=float(wf[m].mean()),
@@ -575,7 +574,8 @@ def main(argv=None):
         name, rest = m.split('=', 1)
         kind, path = rest.split(':', 1)
         specs.append((name, kind, path))
-    dmeta = next((json.loads(Path(p).with_suffix('.json').read_text()) for _, k, p in specs if k == 'direct_int'), {})
+    dmeta = next((json.loads(Path(p).with_suffix('.json').read_text()) for _, k, p in specs
+                  if k in ('direct_int', 'hybrid_int', 'framewise_int')), {})
     base = a.base or dmeta.get('base'); live = a.live or dmeta.get('live')
     sscale = a.sigma_scale if a.sigma_scale is not None else dmeta.get('sigma_scale')
     if not (base and live):
@@ -622,9 +622,9 @@ def main(argv=None):
             key = (v['b'].long()*10**7 + v['gi'].long()).cpu().numpy()   # scene-unique label key (scene counter added below)
             if fourpi:
                 cr, gm = fourpi_extras(S, sc, v)
-                extra = {}
+                extra, tmeta = {}, None
             else:
-                cr, gm, ang, phi = tirf_extras(S, sc, v)
+                cr, gm, ang, phi, tmeta = tirf_extras(S, sc, v, return_meta=True)
                 extra = dict(ang=ang.cpu().numpy(), phi=phi.double().cpu().numpy())
             if not fourpi and sc.get('em') is not None:
                 oe, oc = tirf_oracle(S, sc, v)
@@ -632,7 +632,7 @@ def main(argv=None):
                              NN=oc['nn'].cpu().numpy(), D2=oc['d2'].cpu().numpy(), ONALL=oc['on_all'].cpu().numpy().astype(np.float32))
             sid = len(ref.get('key', []))
             rows = dict(key=key + sid*10**12, Tt=v['It'].float().cpu().numpy(), CR=cr.cpu().numpy(),
-                        CRF=(tirf_extras.full if not fourpi else torch.full_like(cr, float('nan'))).cpu().numpy(), GM=gm.cpu().numpy(), **extra)
+                        CRF=(tmeta['full'] if not fourpi else torch.full_like(cr, float('nan'))).cpu().numpy(), GM=gm.cpu().numpy(), **extra)
             if solve:              # intensity-route position CRLB at the truth (per-frame intensity CRLBs, independent frames)
                 from .direct_solve import pattern_crlb_xy
                 crt = cr[:, :, 0]
@@ -641,13 +641,12 @@ def main(argv=None):
                 cxy[~okc] = float('nan')
                 rows['CRXY'] = cxy.cpu().numpy()
                 # consistent bounds (eval_position.consistent_bound): crlb_full + the simulator's brightness noise; + the detector
-                crf_ = tirf_extras.full[:, :, 0]
-                crfa = tirf_extras.full_all[:, :, 0]
+                crfa = tmeta['full_all'][:, :, 0]
                 okf = torch.isfinite(crfa).all(1)
                 Kb = EP.bright_K(v['ang'].cpu(), sim_ang_sd(S, sc)[v['b'].cpu()], *sim_step_frame_sd(S))
                 args = (v['pt'].cpu(), v['pos_true'][:, 0].cpu(), v['pos_true'][:, 1].cpu(), v['It'][:, :, 0].cpu(),
                         torch.nan_to_num(crfa, nan=1.0).cpu(), Kb)
-                kw_ = dict(onf=tirf_extras.onf.cpu())
+                kw_ = dict(onf=tmeta['onf'].cpu())
                 cb = EP.consistent_bound(*args, **kw_); cbd = EP.consistent_bound(*args, sp=v['lsig'].exp().cpu(), **kw_)
                 cb[~okf.cpu()] = float('nan'); cbd[~okf.cpu()] = float('nan')
                 rows['CB'] = cb.numpy(); rows['CBD'] = cbd.numpy(); rows['ONALL_REF'] = v['on_all'].cpu().numpy()
@@ -655,9 +654,9 @@ def main(argv=None):
                 fv, gx, gy = EP.window_on_emitters(S, sc)
                 for k_, x_ in (('fov', fv.cpu() + sid*a.batch), ('x', gx.cpu()), ('y', gy.cpu())):
                     on_em.setdefault(k_, []).append(x_)
-                # oracle production-solve inputs (matched rows only): truth + N(0, crlb_full) and oracle_noneigh_bgmap, L = diag sd
+                # oracle production-solve inputs (matched rows only): truth + N(0, crlb_full_all) and oracle_noneigh_bgmap, L = diag sd
                 if 'O_oracle_noneigh_bgmap' in extra:
-                    sdf = torch.nan_to_num(crf_, nan=1e6).clamp(min=1e-6).sqrt()
+                    sdf = torch.nan_to_num(crfa, nan=1e6).clamp(min=1e-6).sqrt()
                     It_ = v['It'][:, :, 0]
                     Ib = It_ + torch.randn(It_.shape, device=It_.device, generator=gen_or)*sdf
                     gi_ = v['gi'].long()

@@ -258,7 +258,7 @@ def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True, norm='est', 
     >= min_count emitters (counted over all DDP ranks when reduce) of (slope - 1)^2; the OLS sums are global over the ranks
     (differentiable all_reduce). I, It [n, ...] -> term (scalar tensor), slopes [len(bins)] (nan: bin below min_count)"""
     n = I.shape[0]
-    e = I.reshape(n, -1).float(); t = It.reshape(n, -1).float()
+    e = I.flatten(1).float(); t = It.flatten(1).float()
     K = e.shape[1]
     ws, wt = e.sum(1), t.sum(1)
     if norm == 'est':
@@ -298,7 +298,7 @@ class AdaptiveSlope:
         self.tol, self.eta, self.lam_min, self.lam_max = float(tol), float(eta), float(lam_min), float(lam_max)
 
     def loss(self, lam, slope, ok):
-        return (lam.detach().clone()*(slope - 1.)**2*ok).sum()          # clone: update() changes lam in place before backward
+        return (lam.detach().clone()*(slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)          # clone: update() changes lam in place before backward
 
     @torch.no_grad()
     def update(self, lam, slope, ok, ema=None, beta=0.9):
@@ -318,7 +318,7 @@ def binned_sum_ratio(I, It, bins=SLOPE_BINS, min_count=32, reduce=True):
     """window-sum scale per bin of the true window photons (truth-only selection): ratio_b = sum of the estimated window sums / sum of
     the true ones over the emitters of the bin (global over the DDP ranks, differentiable) -> ratio [nbin], ok [nbin]"""
     n = I.shape[0]
-    ws, wt = I.reshape(n, -1).float().sum(1), It.reshape(n, -1).float().sum(1)
+    ws, wt = I.flatten(1).float().sum(1), It.flatten(1).float().sum(1)
     edges = list(bins) + [float('inf')]
     rows = []
     for lo, hi in zip(edges[:-1], edges[1:]):

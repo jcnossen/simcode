@@ -132,10 +132,10 @@ class HybridIntensityTask:
         D = {k: np.concatenate(x) for k, x in acc.items()}
         w = np.array([p['n'] for p in parts], float)
         avg = lambda k: float(np.nansum([p.get(k, np.nan)*wi for p, wi in zip(parts, w)])/max(w.sum(), 1))
-        res = {f'val_{k}': avg(k) for k in ('map_bg', 'map_em', 'map_own', 'map_oth', 'pix_nll', 'joint_nll')}
+        res = {f'val_{k}': avg(k) for k in ('map_bg', 'map_em', 'map_own', 'map_oth', 'map_fp', 'pix_nll', 'joint_nll')}
         W = self.w
         res['val_nll'] = (res['val_joint_nll']*float(W.get('nll', 1.)) + sum(float(W.get(k, 1.))*res[f'val_map_{k}'] for k in ('bg', 'em', 'own', 'oth'))
-                          + float(W.get('pix', 1.))*res['val_pix_nll'])
+                          + float(W.get('fp', 0.))*res.get('val_map_fp', 0.0) + float(W.get('pix', 0.))*res['val_pix_nll'])
         for k, x in mp.items():
             res[f'map_{k}_noise_rms'] = float(np.sqrt(np.mean([a for a, _ in x]))) if x else float('nan')
         E, Tt = D['E'], D['Tt']

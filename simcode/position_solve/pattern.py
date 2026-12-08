@@ -19,8 +19,8 @@ def onfrac(ton, toff, T):
     fr = torch.arange(T, device=ton.device, dtype=ton.dtype)[None]
     a_ = (torch.minimum(toff[:, None], fr + 1) - torch.maximum(ton[:, None], fr)).clamp(0, 1)
     pos = a_ > 0
-    d_on = -((ton[:, None] >= fr) & (ton[:, None] < fr + 1) & pos).float()
-    d_off = ((toff[:, None] > fr) & (toff[:, None] <= fr + 1) & pos).float()
+    d_on = -((ton[:, None] >= fr) & (ton[:, None] < fr + 1) & pos).to(ton.dtype)
+    d_off = ((toff[:, None] > fr) & (toff[:, None] <= fr + 1) & pos).to(ton.dtype)
     return a_, d_on, d_off
 
 
@@ -117,7 +117,7 @@ def angle_k(pt):
     n_ang = max(int(ang.max().item()) + 1 if ang.numel() else 2, 2)
     ks = []
     for a_ in range(n_ang):
-        m_ = (ang == a_).float()
+        m_ = (ang == a_).to(pt.dtype)
         ks.append((pt[..., :2] * m_[..., None]).sum(1) / m_.sum(1).clamp(min=1)[:, None])
     return torch.stack(ks, 1), ang
 

@@ -218,16 +218,25 @@ def prepare(S, A, sc, p_min, K=41, calibration=None, feats=False):
 
 
 # ------------------------------------------------------------------------------------------------ loss
-def pixel_var(v, floor=1.0):
-    """expected pixel variance of the truth (noise units of the map terms) [B, T, H, W]"""
-    return v['bg_t'] + v['em_t'] + v['rn2'][:, None] + floor
+def pixel_var(v, floor=1.0, smooth=True):
+    """Observed-frame pixel variance proxy (noise units of the map terms) [B, T, H, W].
+    Deterministic function of the inputs (frames, rn2) so weighted MSE has E[u_true | y] as its
+    exact unbiased minimizer (a target-dependent denominator bg_t + em_t biases the minimizer
+    strictly downward via negative covariance between u_true and 1 / var)."""
+    y = v['frames'].float().clamp(min=0)
+    if smooth:
+        B, T, H, W = y.shape
+        y = F.avg_pool2d(y.reshape(B*T, 1, H, W), 3, stride=1, padding=1, count_include_pad=False).reshape(B, T, H, W)
+    return y + v['rn2'].float()[:, None] + floor
 
 
 def map_terms(fd, ho, v, floor=1.0, norm='mean'):
-    """per-pixel supervised terms (0.5 residual^2 / expected variance, mean per pixel): full-field bg and em, own and others on the
-    in-FOV support pixels (mean per detection, then over detections; others on the matched detections only).
-    norm 'sum': the own term summed over the support pixels per frame (mean over frames and detections) instead of the mean per
-    pixel (the own light sits on ~25 of the K^2 pixels: the mean dilutes its per-frame signal ~K^2/25 x); others stay per pixel"""
+    """per-pixel supervised terms (0.5 residual^2 / pixel_var, mean per pixel): full-field bg and em,
+    and on matched detections: own and others on the in-FOV support pixels (mean per detection, then over
+    detections). Unmatched detections are reported separately in 'fp' (per-pixel mean, default weight 0) so
+    they do not pull matched own-map intensities downward against joint_nll.
+    norm 'sum': the matched own term summed over the support pixels per frame (mean over frames and detections)
+    instead of the mean per pixel; others and fp stay per pixel."""
     var = pixel_var(v, floor)
     l_bg = 0.5*((fd['bg'] - v['bg_t'])**2/var).mean()
     l_em = 0.5*((fd['em'] - v['em_t'])**2/var).mean()
@@ -239,21 +248,28 @@ def map_terms(fd, ho, v, floor=1.0, norm='mean'):
     T = ho['own'].shape[1]
     npx = (vm.sum((1, 2, 3))*T).clamp(min=1)                                     # in-FOV support pixels x frames
     npo = npx if norm == 'mean' else torch.full_like(npx, float(T))                # own: per pixel | per frame
-    l_own = (0.5*(ho['own'] - v['own_t'])**2/vs*vm).sum((1, 2, 3))/npo
-    l_own = l_own.mean() if len(l_own) else ho['own'].sum()*0.
     ie = v['ie']
     if len(ie):
+        l_own = ((0.5*(ho['own'][ie] - v['own_t'][ie])**2/vs[ie]*vm[ie]).sum((1, 2, 3))/npo[ie]).mean()
         emt = DI.gather_patches(v['em_t'][:, :, None], det['b'][ie], det['ctr'][ie][:, None], K)[0][:, :, 0]
         oth_t = (emt - v['own_t'][ie]).clamp(min=0)
         oth = (ho['em_s'][ie] - ho['own'][ie]).clamp(min=0)
         l_oth = ((0.5*(oth - oth_t)**2/vs[ie]*vm[ie]).sum((1, 2, 3))/npx[ie]).mean()
     else:
+        l_own = ho['own'].sum()*0.
         l_oth = ho['own'].sum()*0.
-    return dict(bg=l_bg, em=l_em, own=l_own, oth=l_oth)
+    unm = ~v['matched'] if 'matched' in v else None
+    if unm is not None and bool(unm.any()):
+        l_fp = ((0.5*(ho['own'][unm])**2/vs[unm]*vm[unm]).sum((1, 2, 3))/npx[unm]).mean()
+    else:
+        l_fp = ho['own'].sum()*0.
+    return dict(bg=l_bg, em=l_em, own=l_own, oth=l_oth, fp=l_fp)
 
 
 def pixel_nll(fd, v):
-    """Gaussian likelihood of the raw frames under mu = bg + em, variance mu + rn2 (mean per pixel)"""
+    """Gaussian likelihood of the raw frames under mu = bg + em, variance mu + rn2 (mean per pixel).
+    Diagnostic only by default (w['pix'] = 0): minimizing this against the noisy input frames causes
+    bg + em to fit pixel noise and biases mu downward through 0.5 log(var)."""
     mu = fd['bg'] + fd['em']
     var = mu.clamp(min=0) + v['rn2'][:, None] + 1e-2
     return (0.5*(v['frames'] - mu)**2/var + 0.5*torch.log(var)).mean()
@@ -265,15 +281,19 @@ def matched_outputs(ho, v):
 
 
 def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None, map_norm='mean'):
-    """total loss and parts. w: dict of weights bg, em, own, oth, pix, nll, slope (fixed-weight slope mode when adaptive is None);
-    map_norm: map_terms norm of the own / others terms"""
+    """total loss and parts. w: dict of weights bg, em, own, oth (default 1), fp (default 0), pix (default 0),
+    nll (default 1), slope / ratio (fixed-weight mode when adaptive is None); map_norm: map_terms norm of the own term."""
     mt = map_terms(fd, ho, v, norm=map_norm)
     lp = pixel_nll(fd, v)
     o = matched_outputs(ho, v)
     T = o['I'].shape[1]
     parts = {f'map_{k}': float(x.detach()) for k, x in mt.items()}
     parts['pix_nll'] = float(lp.detach())
-    loss = sum(float(w.get(k, 1.0))*x for k, x in mt.items()) + float(w.get('pix', 1.0))*lp
+    def_w = dict(bg=1.0, em=1.0, own=1.0, oth=1.0, fp=0.0)
+    loss = sum(float(w.get(k, def_w[k]))*x for k, x in mt.items())
+    wpix = float(w.get('pix', 0.0))
+    if wpix > 0:
+        loss = loss + wpix*lp
     if len(v['ie']) >= 2:
         zp = DI.prior_z(v['pos_true'], v['pos_det'], v['lsig'])
         nll, _ = DI.nll_int(o, v['It'], zp)
@@ -281,24 +301,37 @@ def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None, map_norm=
         lj = nll.mean()/T + nlp.mean()
         loss = loss + float(w.get('nll', 1.0))*lj
         parts['joint_nll'] = float(lj.detach())
-        sc = slope_cfg or {}
-        slope, ok = DI.binned_slope(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)), reduce=sc.get('reduce', True),
-                                    norm=sc.get('norm', 'est'), floor=float(sc.get('floor', 0.1)), return_slopes=True)
-        ratio, okr = DI.binned_sum_ratio(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)), reduce=sc.get('reduce', True))
+    sc = slope_cfg or {}
+    w_slope = float(w.get('slope', 0.0))
+    w_ratio = float(w.get('ratio', 0.0))
+    need_slope = (adaptive is not None) or (w_slope > 0)
+    need_ratio = ((adaptive is not None) and bool(sc.get('ratio', True))) or (w_ratio > 0)
+    # Call DDP-reduced binned stats unconditionally across all ranks whenever enabled (handles len(ie) < 2 cleanly without deadlock)
+    if need_slope:
+        slope, ok = DI.binned_slope(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)),
+                                    reduce=sc.get('reduce', True), norm=sc.get('norm', 'est'),
+                                    floor=float(sc.get('floor', 0.1)), return_slopes=True)
+        if adaptive is not None:
+            ls = adaptive.loss(net.slope_lambda, slope, ok)
+            if sc.get('update', True):
+                adaptive.update(net.slope_lambda, slope, ok, net.slope_ema, float(sc.get('ema_beta', 0.9)))
+        else:
+            ls = w_slope*((slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
+        loss = loss + ls
+        parts['slope_loss'] = float(ls.detach())
+        parts.update({f'slope_b{i}': (float(x) if bool(k) else float('nan')) for i, (x, k) in enumerate(zip(slope.detach().tolist(), ok.tolist()))})
+    if need_ratio:
+        ratio, okr = DI.binned_sum_ratio(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)),
+                                         reduce=sc.get('reduce', True))
         # window-sum scale penalty on log(ratio) (= (ratio - 1)^2 near 1; bounded gradient for far-off ratios early in training)
         lratio = torch.log(ratio.clamp(min=1e-3))
         if adaptive is not None:
-            ls = adaptive.loss(net.slope_lambda, slope, ok)
-            lr_ = adaptive.loss(net.ratio_lambda, lratio + 1., okr) if sc.get('ratio', True) else ratio.sum()*0.
-            if sc.get('update', True):       # the controller starts after ctl_start steps (frozen multipliers before)
-                adaptive.update(net.slope_lambda, slope, ok, net.slope_ema, float(sc.get('ema_beta', 0.9)))
-                if sc.get('ratio', True):
-                    adaptive.update(net.ratio_lambda, ratio, okr, net.ratio_ema, float(sc.get('ema_beta', 0.9)))
+            lr_ = adaptive.loss(net.ratio_lambda, lratio + 1., okr)
+            if sc.get('update', True):
+                adaptive.update(net.ratio_lambda, ratio, okr, net.ratio_ema, float(sc.get('ema_beta', 0.9)))
         else:
-            ls = float(w.get('slope', 0.0))*((slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
-            lr_ = float(w.get('ratio', 0.0))*(lratio**2*okr).sum()/okr.sum().clamp(min=1)
-        loss = loss + ls + lr_
-        parts['slope_loss'] = float(ls.detach()); parts['ratio_loss'] = float(lr_.detach())
-        parts.update({f'slope_b{i}': (float(x) if bool(k) else float('nan')) for i, (x, k) in enumerate(zip(slope.detach().tolist(), ok.tolist()))})
+            lr_ = w_ratio*(lratio**2*okr).sum()/okr.sum().clamp(min=1)
+        loss = loss + lr_
+        parts['ratio_loss'] = float(lr_.detach())
         parts.update({f'ratio_b{i}': (float(x) if bool(k) else float('nan')) for i, (x, k) in enumerate(zip(ratio.detach().tolist(), okr.tolist()))})
     return loss, parts

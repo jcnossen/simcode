@@ -235,8 +235,10 @@ def model_average(models, temp=1.0, dedup=0.15):
     Q, Qr, R, S, MU, CH, KN, DF = (torch.cat(v, 1) for v in (Q, Qr, R, S, MU, CH, KN, DF))
     n = Q.shape[0]; ar = torch.arange(n, device=Q.device)
     q0, bm = Q.min(1)
-    w = torch.exp(-(Q - q0[:, None]) / (2 * temp)); w = torch.where(torch.isfinite(Q), w, torch.zeros_like(w))
-    w = w / w.sum(1, keepdim=True)
+    q0_safe = torch.where(torch.isfinite(q0), q0, torch.zeros_like(q0))
+    Q_safe = torch.where(torch.isfinite(Q), Q, q0_safe[:, None])
+    w = torch.where(torch.isfinite(Q), torch.exp(-(Q_safe - q0_safe[:, None]) / (2 * temp)), torch.zeros_like(Q))
+    w = w / w.sum(1, keepdim=True).clamp(min=1e-30)
     r_map = R[ar, bm]
     far = ((R - r_map[:, None]) ** 2).sum(-1).sqrt() >= dedup
     sec = torch.where(far, Q, torch.full_like(Q, float('inf'))).min(1).values

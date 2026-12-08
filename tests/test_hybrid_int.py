@@ -30,9 +30,10 @@ def _batch(B=2, T=6, H=32, W=32, n=10, K=13, seed=0):
                splat=HI.splat_map(B, H, W, b, ctr, p))
     ie = torch.arange(n - 2)                                      # the last two: false positives (zero own map)
     own_t[n - 2:] = 0
+    matched = torch.zeros(n, dtype=torch.bool); matched[ie] = True
     pos = ctr.float() + det['off']
-    return dict(frames=frames, rn2=rn2, bg_t=bg_t, em_t=em_t, det=det, own_t=own_t, ie=ie, It=own_t[ie].sum((-1, -2))[:, :, None],
-                pos_true=pos[ie] + 0.05, pos_det=pos[ie], lsig=det['lsig'][ie])
+    return dict(frames=frames, rn2=rn2, bg_t=bg_t, em_t=em_t, det=det, own_t=own_t, ie=ie, matched=matched,
+                It=own_t[ie].sum((-1, -2))[:, :, None], pos_true=pos[ie] + 0.05, pos_det=pos[ie], lsig=det['lsig'][ie])
 
 
 def _net(K=13):
@@ -60,7 +61,7 @@ def test_losses_finite_and_gradients():
     fd, ho = net(v['frames'], v['rn2'], v['det'])
     adaptive = DI.AdaptiveSlope()
     loss, parts = HI.hybrid_loss(fd, ho, v, {}, adaptive=adaptive, net=net, slope_cfg=dict(min_count=1, reduce=False))
-    assert torch.isfinite(loss) and all(k in parts for k in ('map_bg', 'map_em', 'map_own', 'map_oth', 'pix_nll', 'joint_nll', 'ratio_loss'))
+    assert torch.isfinite(loss) and all(k in parts for k in ('map_bg', 'map_em', 'map_own', 'map_oth', 'map_fp', 'pix_nll', 'joint_nll', 'ratio_loss'))
     assert torch.isfinite(net.ratio_ema).any() and torch.isfinite(net.slope_ema).any()      # controller measurements updated
     loss.backward()
     for name in ('unet.enc.0.0.weight', 'h1.weight', 'h3.weight', 'cov.0.weight'):
@@ -83,7 +84,16 @@ def test_adaptive_slope_weights():
     assert float(lam[0]) == 0.0                                                                  # relaxes inside tol
     s = torch.tensor([0.9, 1.0, 0.7], requires_grad=True)
     l = ad.loss(torch.tensor([2., 2., 2.]), s, ok)
-    assert abs(float(l) - 2*0.01) < 1e-6
+    assert abs(float(l.detach()) - (2*0.01)/2) < 1e-6                  # mean over the 2 valid bins (ok.sum() = 2)
+
+
+def test_pixel_var_depends_only_on_observed_inputs():
+    """pixel_var must depend only on (frames, rn2) so weighted map MSE is unbiased for E[u_true | y]."""
+    v = _batch()
+    pv1 = HI.pixel_var(v)
+    v2 = dict(v, bg_t=v['bg_t']*10.0, em_t=v['em_t']*10.0)
+    pv2 = HI.pixel_var(v2)
+    assert torch.equal(pv1, pv2) and (pv1 >= 1.0).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='TIRF simulator is CUDA-only')

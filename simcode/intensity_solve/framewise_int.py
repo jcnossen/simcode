@@ -60,7 +60,7 @@ class FramewiseIntNet(nn.Module):
         self.m1 = nn.Conv2d(cp + cf, 32, 3, padding=1); self.m2 = nn.Conv2d(32, 2, 1)
         with torch.no_grad():          # start near 'no emitter light' (softplus(-4) = 0.018 s^2 per pixel)
             self.m2.bias[1].fill_(-4.0)
-        hin = cf + cp + 2 + 4                                 # F, P_t, bg_t / s^2, em_t / s^2, dx, dy, splat of the others, in-FOV mask
+        hin = cf + cp + 2 + 4                                 # F, dx, dy, splat of the others, in-FOV mask, P_t, bg_t / s^2, em_t / s^2
         # dil > 1: dilations 1, dil, dil^2 (receptive field 1 + 2 (1 + dil + dil^2) px: 15 px at dil 2 instead of 7)
         d2, d3 = int(dil), int(dil)**2
         self.h1 = nn.Conv2d(hin, hc, 3, padding=1); self.h2 = nn.Conv2d(hc, hc, 3, padding=d2, dilation=d2)
@@ -76,9 +76,9 @@ class FramewiseIntNet(nn.Module):
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
         nb = len(DI.SLOPE_BINS)
         # slow slope controller state (persistent; train_framewise): per true-photon bin the multiplier and the EMA of the slope;
-        # ctl_frozen = 1 once the safety rule froze the multipliers
+        # ctl_frozen = 1 once the safety rule froze the multipliers; pre_rms = pre-slope sum_rel_rmse baseline (persists across resume)
         self.register_buffer('slope_lambda', torch.zeros(nb)); self.register_buffer('slope_ema', torch.full((nb,), float('nan')))
-        self.register_buffer('ctl_frozen', torch.zeros(()))
+        self.register_buffer('ctl_frozen', torch.zeros(())); self.register_buffer('pre_rms', torch.full((), float('nan')))
 
     def kwargs(self):
         return dict(self.kw)

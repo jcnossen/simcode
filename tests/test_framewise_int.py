@@ -1,0 +1,98 @@
+"""CPU unit tests of the framewise 3-map intensity estimator (simcode.intensity_solve.framewise_int & train_framewise):
+gather_cl matches direct_int.gather_patches (values, valid mask, and backward), forward + checkpointed chunked backward
+with gradients to all stages, zero-detection handling, and persistent pre_rms / ctl_frozen buffer state across reload."""
+import math
+import torch
+
+from simcode.intensity_solve import direct_int as DI
+from simcode.intensity_solve import framewise_int as FI
+from simcode.intensity_solve import hybrid_int as HI
+from simcode.intensity_solve import train_framewise as TF
+
+
+def _batch(B=2, T=6, H=32, W=32, n=8, K=13, cin_det=8, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    bg_t = 3 + torch.rand(B, T, H, W, generator=g)
+    em_t = torch.zeros(B, T, H, W)
+    b = torch.randint(0, B, (n,), generator=g)
+    ctr = torch.randint(4, H - 4, (n, 2), generator=g)
+    own_t = torch.zeros(n, T, K, K)
+    o_ = torch.arange(K) - K//2
+    psf = torch.exp(-(o_[None, :]**2 + o_[:, None]**2)/(2*1.3**2)); psf = psf/psf.sum()
+    phot = 200 + 800*torch.rand(n, T, generator=g)
+    for i in range(n):
+        own_t[i] = phot[i][:, None, None]*psf
+        y0, x0 = int(ctr[i, 1]) - K//2, int(ctr[i, 0]) - K//2
+        ys, ye = max(0, y0), min(H, y0 + K)
+        xs, xe = max(0, x0), min(W, x0 + K)
+        em_t[b[i], :, ys:ye, xs:xe] += own_t[i, :, ys - y0:ye - y0, xs - x0:xe - x0]
+    rn2 = torch.ones(B, H, W)
+    frames = torch.poisson(bg_t + em_t) + torch.randn(B, T, H, W, generator=g)
+    p = torch.rand(n, generator=g)*0.5 + 0.5
+    det = dict(b=b, ctr=ctr, off=torch.rand(n, 2, generator=g) - 0.5, lsig=torch.full((n, 2), math.log(0.1)), p=p,
+               splat=HI.splat_map(B, H, W, b, ctr, p))
+    ie = torch.arange(max(n - 2, 0))
+    if n >= 2:
+        own_t[n - 2:] = 0
+    matched = torch.zeros(n, dtype=torch.bool); matched[ie] = True
+    pos = ctr.float() + det['off']
+    Sf = torch.randn(B, T, cin_det, H, W, generator=g)
+    return dict(frames=frames, rn2=rn2, bg_t=bg_t, em_t=em_t, det=det, own_t=own_t, ie=ie, matched=matched,
+                It=own_t[ie].sum((-1, -2))[:, :, None], pos_true=pos[ie] + 0.05, pos_det=pos[ie], lsig=det['lsig'][ie], S=Sf)
+
+
+def test_gather_cl_matches_gather_patches_forward_and_backward():
+    torch.manual_seed(0)
+    B, C, H, W, K, n = 2, 7, 16, 18, 9, 10
+    field = torch.randn(B, C, H, W, requires_grad=True)
+    field_ref = field.detach().clone().requires_grad_(True)
+    b = torch.randint(0, B, (n,))
+    # include border detections so out-of-FOV zeroing and valid mask are exercised
+    ctr = torch.stack([torch.randint(0, W, (n,)), torch.randint(0, H, (n,))], 1)
+    p_cl, v_cl = FI.gather_cl(field, b, ctr, K)
+    p_ref, v_ref = DI.gather_patches(field_ref[:, :, None], b, ctr[:, None], K)
+    p_ref, v_ref = p_ref[:, :, 0], v_ref[:, 0]
+    assert torch.equal(v_cl, v_ref) and torch.allclose(p_cl, p_ref, atol=1e-6)
+    w = torch.randn_like(p_cl)
+    (p_cl*w).sum().backward(); (p_ref*w).sum().backward()
+    assert torch.allclose(field.grad, field_ref.grad, atol=1e-5)
+
+
+def test_framewise_forward_checkpointed_backward_and_empty_batch():
+    torch.manual_seed(1)
+    v = _batch(cin_det=8)
+    net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
+                             cov_hidden=16, chunk=3, dil=2)
+    torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
+    net.train()
+    fd, ho = net(v['frames'], v['rn2'], v['det'], v['S'])
+    assert torch.allclose(ho['I'][:, :, 0], ho['own'].sum((-1, -2)))
+    loss, parts = HI.hybrid_loss(fd, ho, v, {}, None, None, dict(reduce=False), map_norm='sum')
+    assert torch.isfinite(loss) and 'map_fp' in parts and 'slope_loss' not in parts
+    loss.backward()
+    for name in ('red.weight', 'comb.enc.0.0.weight', 'm1.weight', 'h1.weight', 'h3.weight', 'cov.0.weight'):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and p.grad.abs().sum() > 0, name
+    # empty detections batch must succeed without error
+    v0 = _batch(n=0, cin_det=8)
+    net.eval()
+    fd0, ho0 = net(v0['frames'], v0['rn2'], v0['det'], v0['S'])
+    assert ho0['I'].shape == (0, 6, 1) and ho0['own'].shape == (0, 6, 13, 13)
+
+
+def test_framewise_pre_rms_buffer_persists_across_state_dict_reload():
+    net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    assert math.isnan(float(net.pre_rms)) and float(net.ctl_frozen) == 0.0
+    net.pre_rms.fill_(0.42)
+    net.ctl_frozen.fill_(1.0)
+    net2 = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    net2.load_state_dict(net.state_dict())
+    assert abs(float(net2.pre_rms) - 0.42) < 1e-6 and float(net2.ctl_frozen) == 1.0
+    # step_loss handles len(ie) == 0 cleanly (no DDP deadlock path)
+    task = TF.FramewiseIntensityTask()
+    cfg = dict(TF.DEFAULTS, w_slope=0.8, slope_start=0, slope_ramp=10, slope_min_count=1)
+    task.cfg = cfg; task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
+    task.w = dict(slope=0.0, ratio=0.0)
+    v0 = _batch(n=0, cin_det=8); v0['step'] = 5
+    loss, _ = task.step_loss(net, net, v0, cfg)
+    assert torch.isfinite(loss)

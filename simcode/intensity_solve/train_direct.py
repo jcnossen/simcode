@@ -160,12 +160,12 @@ class DirectIntensityTask:
         for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7):
             v = prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal)
             if crxy and len(v['p']) > 0:
-                tirf_extras(S, sc, v)
-                cr = tirf_extras.full_all[:, :, 0]
+                _, _, _, _, tmeta = tirf_extras(S, sc, v, return_meta=True)
+                cr = tmeta['full_all'][:, :, 0]
                 okc = torch.isfinite(cr).all(1)
                 Kb = EP.bright_K(v['ang'].cpu(), sim_ang_sd(S, sc)[v['b'].cpu()], *sim_step_frame_sd(S))
                 c = EP.consistent_bound(v['pt'].cpu(), v['pos_true'][:, 0].cpu(), v['pos_true'][:, 1].cpu(), v['It'][:, :, 0].cpu(),
-                                        torch.nan_to_num(cr, nan=1.0).cpu(), Kb, onf=tirf_extras.onf.cpu()).to(cr.device)
+                                        torch.nan_to_num(cr, nan=1.0).cpu(), Kb, onf=tmeta['onf'].cpu()).to(cr.device)
                 c[~okc] = float('nan')
                 v['crxy'] = c
             out.append(v)
@@ -181,11 +181,15 @@ class DirectIntensityTask:
             yield s_idx, v
 
     def step_loss(self, net, raw_net, v, cfg):
+        ws = float(cfg.get('w_slope', 0.0))
         if len(v['p']) < 2:
+            if ws > 0:       # keep DDP ranks aligned on binned_slope's all_reduce
+                empty = v['It'][:0]
+                DI.binned_slope(empty, empty, cfg.get('slope_bins', DI.SLOPE_BINS), int(cfg.get('slope_min_count', 32)),
+                                norm=cfg.get('slope_norm', 'est'), floor=float(cfg.get('slope_floor', 0.1)))
             return sum(p.sum()*0.0 for p in raw_net.parameters()), dict(nll=float('nan'))
         o = net(DI.net_inputs(v))
         loss, parts = DI.dint_loss(o, v['It'], v['bgt'], (v['pos_true'], v['pos_det'], v['lsig']), self.w_bg)
-        ws = float(cfg.get('w_slope', 0.0))
         if ws > 0:
             st, sl = DI.binned_slope(o['I'], v['It'], cfg.get('slope_bins', DI.SLOPE_BINS), int(cfg.get('slope_min_count', 32)),
                                      norm=cfg.get('slope_norm', 'est'), floor=float(cfg.get('slope_floor', 0.1)))

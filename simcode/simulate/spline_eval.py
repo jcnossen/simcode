@@ -39,16 +39,16 @@ def evaluate_values(spl, pos, indices, knots=None):
             base = base.narrow(dim, 0, 1)
     src = base.reshape(-1, 3).to(spl.dtype)
     rows = torch.arange(len(src), device=src.device).reshape(base.shape[:-1]).expand(batch).reshape(-1)
-    w_src = spl._weights(spl._knot_coords(src)[0], False)
-    pos = pos.expand(*batch, 3).reshape(-1, 3)
+    t_src, i0_src = spl._knot_coords(src)
+    w_src = spl._weights(t_src, False)
     ids = indices.expand(batch).reshape(-1)
     chunk = max(1, spl.chunk_elems // (4 * spl.Lw ** 2))
     Wv = knot_windows(spl, K)
     parts = []
-    for p, i, r in zip(pos.split(chunk), ids.split(chunk), rows.split(chunk)):
-        if len(p) == 0:
+    for i, r in zip(ids.split(chunk), rows.split(chunk)):
+        if len(i) == 0:
             continue
-        _, i0 = spl._knot_coords(p)
+        i0 = i0_src[r]
         sub = Wv[i, i0[:, 0], i0[:, 1], i0[:, 2]]                           # [n, 4, Lw, Lw] = the index_select block
         wz, wy, wx = (x[r] for x in w_src)
         parts.append(spl._render_sep(sub, wz, wy, wx, None, False))
