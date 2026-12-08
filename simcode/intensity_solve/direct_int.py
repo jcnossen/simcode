@@ -301,10 +301,35 @@ class AdaptiveSlope:
         return (lam.detach().clone()*(slope - 1.)**2*ok).sum()          # clone: update() changes lam in place before backward
 
     @torch.no_grad()
-    def update(self, lam, slope, ok):
-        step = self.eta*((slope.detach() - 1.).abs() - self.tol)
+    def update(self, lam, slope, ok, ema=None, beta=0.9):
+        """ema (optional tensor, nan = no measurement yet): running EMA over steps of the measured value; the multiplier then follows
+        the EMA (less step noise) instead of the single-step value"""
+        val = slope.detach()
+        if ema is not None:
+            new = torch.where(torch.isnan(ema), val, beta*ema + (1 - beta)*val)
+            ema.copy_(torch.where(ok, new, ema))
+            val = ema
+        step = self.eta*((val - 1.).abs() - self.tol)
         lam.copy_(torch.where(ok, (lam + step).clamp(self.lam_min, self.lam_max), lam))
         return lam
+
+
+def binned_sum_ratio(I, It, bins=SLOPE_BINS, min_count=32, reduce=True):
+    """window-sum scale per bin of the true window photons (truth-only selection): ratio_b = sum of the estimated window sums / sum of
+    the true ones over the emitters of the bin (global over the DDP ranks, differentiable) -> ratio [nbin], ok [nbin]"""
+    n = I.shape[0]
+    ws, wt = I.reshape(n, -1).float().sum(1), It.reshape(n, -1).float().sum(1)
+    edges = list(bins) + [float('inf')]
+    rows = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = ((wt >= lo) & (wt < hi)).float()
+        rows.append(torch.stack([(m*ws).sum(), (m*wt).sum(), m.sum()]))
+    Sx = torch.stack(rows)
+    if reduce:
+        Sx = _global_sum(Sx)
+    se, st, ne = Sx.unbind(1)
+    ok = (ne.detach() >= min_count) & (st.detach() > 0)
+    return se/st.clamp(min=1e-6), ok
 
 
 # ------------------------------------------------------------------------------------------------ data (TIRF-SIM / 4Pi scenes)

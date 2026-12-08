@@ -59,8 +59,9 @@ def test_losses_finite_and_gradients():
         torch.nn.init.normal_(m.weight, std=1e-3)
     fd, ho = net(v['frames'], v['rn2'], v['det'])
     adaptive = DI.AdaptiveSlope()
-    loss, parts = HI.hybrid_loss(fd, ho, v, {}, adaptive=adaptive, lam=net.slope_lambda, slope_cfg=dict(min_count=1, reduce=False))
-    assert torch.isfinite(loss) and all(k in parts for k in ('map_bg', 'map_em', 'map_own', 'map_oth', 'pix_nll', 'joint_nll'))
+    loss, parts = HI.hybrid_loss(fd, ho, v, {}, adaptive=adaptive, net=net, slope_cfg=dict(min_count=1, reduce=False))
+    assert torch.isfinite(loss) and all(k in parts for k in ('map_bg', 'map_em', 'map_own', 'map_oth', 'pix_nll', 'joint_nll', 'ratio_loss'))
+    assert torch.isfinite(net.ratio_ema).any() and torch.isfinite(net.slope_ema).any()      # controller measurements updated
     loss.backward()
     for name in ('unet.enc.0.0.weight', 'h1.weight', 'h3.weight', 'cov.0.weight'):
         p = dict(net.named_parameters())[name]
@@ -123,3 +124,18 @@ def test_simulator_truth_decomposition():
             rec[:, t, 0].index_put_(idx, own[sl, t][ok], accumulate=True)
     err = (rec[:, :, 0] - em).abs().max()/em.abs().max()
     assert err < 1e-4, float(err)
+
+
+def test_binned_sum_ratio_and_ema_controller():
+    It = torch.tensor([[100.]*6, [300.]*6, [100.]*6])[:, :, None]          # window sums 600, 1800, 600
+    I = It*torch.tensor([0.5, 1.0, 1.5])[:, None, None]
+    r, ok = DI.binned_sum_ratio(I, It, bins=(150., 1000.), min_count=1, reduce=False)
+    assert torch.allclose(r, torch.tensor([1.0, 1.0])) and ok.all()          # bin 1: (300 + 900) / 1200
+    r, ok = DI.binned_sum_ratio(I[:2], It[:2], bins=(150., 1000.), min_count=1, reduce=False)
+    assert abs(float(r[0]) - 0.5) < 1e-6
+    ad = DI.AdaptiveSlope(tol=0.02, eta=1.0)
+    lam, ema = torch.zeros(2), torch.full((2,), float('nan'))
+    ad.update(lam, torch.tensor([0.5, 1.0]), torch.tensor([True, True]), ema, beta=0.9)
+    assert torch.allclose(ema, torch.tensor([0.5, 1.0])) and abs(float(lam[0]) - 0.48) < 1e-6 and float(lam[1]) == 0
+    ad.update(lam, torch.tensor([1.0, 1.0]), torch.tensor([True, True]), ema, beta=0.9)
+    assert abs(float(ema[0]) - 0.55) < 1e-6 and abs(float(lam[0]) - (0.48 + 0.43)) < 1e-6      # follows the EMA, not the step value

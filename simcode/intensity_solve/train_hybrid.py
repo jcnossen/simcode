@@ -16,7 +16,7 @@ Config keys: live, base, sigma_scale, calib, seed, batch, val_batch, val_batches
 {HybridIntNet kwargs}, steps, lr, min_lr, lr_schedule, warmup, weight_decay, grad_clip, ema_decay, p_min_train, p_val, log_every,
 ckpt_every, save_every, out, resume, title, weights {bg, em, own, oth, pix, nll: 1}, slope_mode ('adaptive' | 'fixed'), w_slope (fixed
 mode, 0.8), slope_tol (0.02), slope_eta (1.0), slope_lam0 (0.8), slope_lam_max (100), slope_bins, slope_min_count, slope_norm,
-slope_floor, keep_checkpoints.
+slope_floor, ratio_control (true: also the window-sum ratio per bin), ratio_lam0, w_ratio (fixed mode), bias_ema_beta (0.9), keep_checkpoints.
 """
 import argparse
 import json
@@ -38,7 +38,7 @@ DEFAULTS = dict(seed=20261208, batch=11, val_batch=16, val_batches=12, size=64, 
                 ema_decay=0.995, p_min_train=0.3, p_val=0.5, log_every=250, ckpt_every=500, save_every=2000, resume=True,
                 sigma_scale=None, prefetch_workers=0, weights={}, slope_mode='adaptive', w_slope=0.8, slope_tol=0.02, slope_eta=1.0,
                 slope_lam0=0.8, slope_lam_max=100.0, slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
-                slope_floor=0.1, keep_checkpoints=True)
+                slope_floor=0.1, keep_checkpoints=True, ratio_control=True, ratio_lam0=0.8, w_ratio=0.8, bias_ema_beta=0.9)
 
 
 def make_sim(cfg, seed, batch):
@@ -66,12 +66,14 @@ class HybridIntensityTask:
         self.A, _ = load_base(cfg['base'], dev)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
         net = HI.HybridIntNet(**cfg['model']).to(dev)
-        net.slope_lambda.fill_(float(cfg['slope_lam0']))
+        net.slope_lambda.fill_(float(cfg['slope_lam0'])); net.ratio_lambda.fill_(float(cfg['ratio_lam0']))
         self.adaptive = (DI.AdaptiveSlope(cfg['slope_tol'], cfg['slope_eta'], 0.0, cfg['slope_lam_max'])
                          if cfg['slope_mode'] == 'adaptive' else None)
-        self.slope_cfg = dict(bins=cfg['slope_bins'], min_count=cfg['slope_min_count'], norm=cfg['slope_norm'], floor=cfg['slope_floor'])
-        self.w = dict(cfg.get('weights') or {}, slope=cfg['w_slope'])
+        self.slope_cfg = dict(bins=cfg['slope_bins'], min_count=cfg['slope_min_count'], norm=cfg['slope_norm'], floor=cfg['slope_floor'],
+                              ratio=bool(cfg['ratio_control']), ema_beta=float(cfg['bias_ema_beta']))
+        self.w = dict(cfg.get('weights') or {}, slope=cfg['w_slope'], ratio=cfg['w_ratio'])
         self.keep = bool(cfg.get('keep_checkpoints', True))
+        self.ctl_net = net               # validation logs the controller state of the training net (the EMA copy's buffers are stale)
         meta = dict(arch='hybrid_int', model=net.kwargs(), base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
                     modality='tirf', p_val=cfg['p_val'], photon_label=cfg['photon_label'], label_min=cfg['label_min'], calib=cfg.get('calib'),
                     units='I [T]: photoelectrons of the emitter inside the K x K support (and the FOV) per frame')
@@ -88,10 +90,11 @@ class HybridIntensityTask:
 
     def step_loss(self, net, raw_net, v, cfg):
         fd, ho = net(v['frames'], v['rn2'], v['det'])
-        loss, parts = HI.hybrid_loss(fd, ho, v, self.w, self.adaptive, raw_net.slope_lambda, self.slope_cfg)
+        loss, parts = HI.hybrid_loss(fd, ho, v, self.w, self.adaptive, raw_net, self.slope_cfg)
         if not torch.isfinite(loss):
             raise ValueError('non-finite loss')
         parts.update({f'lam_b{i}': float(x) for i, x in enumerate(raw_net.slope_lambda.tolist())})
+        parts.update({f'rlam_b{i}': float(x) for i, x in enumerate(raw_net.ratio_lambda.tolist())})
         return loss, dict(parts, nll=float(loss.detach()))
 
     @torch.no_grad()
@@ -144,9 +147,13 @@ class HybridIntensityTask:
         _, sl = DI.binned_slope(torch.as_tensor(E), torch.as_tensor(Tt), self.slope_cfg['bins'], int(self.slope_cfg['min_count']), reduce=False,
                                 norm=self.slope_cfg['norm'], floor=float(self.slope_cfg['floor']))
         res.update({f'slope_b{i}': float(x) for i, x in enumerate(sl.tolist())})
-        lam = getattr(net, 'slope_lambda', None)
-        if lam is not None:
-            res.update({f'lam_b{i}': float(x) for i, x in enumerate(lam.tolist())})
+        rt, _ = DI.binned_sum_ratio(torch.as_tensor(E), torch.as_tensor(Tt), self.slope_cfg['bins'], 1, reduce=False)
+        res.update({f'ratio_b{i}': float(x) for i, x in enumerate(rt.tolist())})
+        ctl = self.ctl_net if getattr(self, 'ctl_net', None) is not None else net        # the training net's controller state
+        for nm, key in (('slope_lambda', 'lam_b'), ('slope_ema', 'slope_ema_b'), ('ratio_lambda', 'rlam_b'), ('ratio_ema', 'ratio_ema_b')):
+            buf = getattr(ctl, nm, None)
+            if buf is not None:
+                res.update({f'{key}{i}': float(x) for i, x in enumerate(buf.tolist())})
         from .eval_direct import sim_depth_phase
         me, _, ne = sim_depth_phase(E[:, :, 0], D['ANG'], D['PHI'])
         mt, _, nt = sim_depth_phase(Tt[:, :, 0], D['ANG'], D['PHI'])
@@ -162,11 +169,11 @@ class HybridIntensityTask:
 
     def format_eval(self, step, dt, lr, tr_nll, ev_best, ev_raw, ev_ema):
         g = lambda k: ev_best.get(k, float('nan'))
-        sb = ','.join(f'{g(k):.2f}' for k in sorted(k for k in ev_best if k.startswith('slope_b')))
-        lb = ','.join(f'{g(k):.1f}' for k in sorted(k for k in ev_best if k.startswith('lam_b')))
+        j = lambda pre, f: ','.join(f'{g(k):{f}}' for k in sorted(k for k in ev_best if k.startswith(pre)))
+        sb, lb, rb, rl = j('slope_b', '.2f'), j('lam_b', '.1f'), j('ratio_b', '.2f'), j('rlam_b', '.1f')
         return (f'step {step:6d} ({dt:.3f}s) lr={lr:.1e} tr={tr_nll:.3f} val={ev_best["val_nll"]:.3f} (raw={ev_raw["val_nll"]:.3f} '
                 f'ema={ev_ema["val_nll"]:.3f}) jnll={g("val_joint_nll"):.3f} sum_rms={g("sum_rel_rmse"):.3f} I_bias={g("I_rel_bias"):+.3f} '
-                f'mahal={g("mahal2_dof"):.3f} slope_bins=[{sb}] lam=[{lb}] ratio_med={g("sum_ratio_median"):.3f} lt02={g("sum_ratio_lt02"):.3f} '
+                f'mahal={g("mahal2_dof"):.3f} slope_bins=[{sb}] lam=[{lb}] sum_ratio_bins=[{rb}] rlam=[{rl}] ratio_med={g("sum_ratio_median"):.3f} lt02={g("sum_ratio_lt02"):.3f} '
                 f'maps(bg/em/own noise rms)={g("map_bg_noise_rms"):.3f}/{g("map_em_noise_rms"):.3f}/{g("map_own_noise_rms"):.3f} '
                 f'outside={g("own_outside_support_share"):.4f} depth_bias={g("depth_bias"):+.3f}')
 

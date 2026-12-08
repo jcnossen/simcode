@@ -78,7 +78,11 @@ class HybridIntNet(nn.Module):
                                  nn.Linear(cov_hidden, T + nT + T*d))
         nn.init.zeros_(self.cov[-1].weight); nn.init.zeros_(self.cov[-1].bias)
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
-        self.register_buffer('slope_lambda', torch.zeros(len(DI.SLOPE_BINS)))     # adaptive slope weights (persistent: resume)
+        nb = len(DI.SLOPE_BINS)
+        # adaptive bias controller state (persistent: saved / resumed with the weights): per true-photon bin the multipliers of the
+        # fraction-slope and window-sum-ratio penalties and the running (EMA over steps) measurements they follow
+        self.register_buffer('slope_lambda', torch.zeros(nb)); self.register_buffer('slope_ema', torch.full((nb,), float('nan')))
+        self.register_buffer('ratio_lambda', torch.zeros(nb)); self.register_buffer('ratio_ema', torch.full((nb,), float('nan')))
 
     def kwargs(self):
         return dict(self.kw)
@@ -248,7 +252,7 @@ def matched_outputs(ho, v):
     return {k: ho[k][ie] for k in ('I', 'L', 'Cpl', 'sig', 'A')}
 
 
-def hybrid_loss(fd, ho, v, w, adaptive=None, lam=None, slope_cfg=None):
+def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None):
     """total loss and parts. w: dict of weights bg, em, own, oth, pix, nll, slope (fixed-weight slope mode when adaptive is None)"""
     mt = map_terms(fd, ho, v)
     lp = pixel_nll(fd, v)
@@ -267,12 +271,18 @@ def hybrid_loss(fd, ho, v, w, adaptive=None, lam=None, slope_cfg=None):
         sc = slope_cfg or {}
         slope, ok = DI.binned_slope(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)), reduce=sc.get('reduce', True),
                                     norm=sc.get('norm', 'est'), floor=float(sc.get('floor', 0.1)), return_slopes=True)
+        ratio, okr = DI.binned_sum_ratio(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)), reduce=sc.get('reduce', True))
         if adaptive is not None:
-            ls = adaptive.loss(lam, slope, ok)
-            adaptive.update(lam, slope, ok)
+            ls = adaptive.loss(net.slope_lambda, slope, ok)
+            lr_ = adaptive.loss(net.ratio_lambda, ratio, okr) if sc.get('ratio', True) else ratio.sum()*0.
+            adaptive.update(net.slope_lambda, slope, ok, net.slope_ema, float(sc.get('ema_beta', 0.9)))
+            if sc.get('ratio', True):
+                adaptive.update(net.ratio_lambda, ratio, okr, net.ratio_ema, float(sc.get('ema_beta', 0.9)))
         else:
             ls = float(w.get('slope', 0.0))*((slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
-        loss = loss + ls
-        parts['slope_loss'] = float(ls.detach())
+            lr_ = float(w.get('ratio', 0.0))*((ratio - 1.)**2*okr).sum()/okr.sum().clamp(min=1)
+        loss = loss + ls + lr_
+        parts['slope_loss'] = float(ls.detach()); parts['ratio_loss'] = float(lr_.detach())
         parts.update({f'slope_b{i}': (float(x) if bool(k) else float('nan')) for i, (x, k) in enumerate(zip(slope.detach().tolist(), ok.tolist()))})
+        parts.update({f'ratio_b{i}': (float(x) if bool(k) else float('nan')) for i, (x, k) in enumerate(zip(ratio.detach().tolist(), okr.tolist()))})
     return loss, parts
