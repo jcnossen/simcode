@@ -150,7 +150,23 @@ class DirectIntensityTask:
 
     def build_val_data(self, cfg, di):
         S = make_sim(cfg, int(cfg['seed']) + 7, int(cfg.get('val_batch', cfg['batch'])))
-        return [prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal) for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7)]
+        crxy = self.val_solve and not is_fourpi(cfg)
+        if crxy:                      # intensity-route position CRLB at the truth (as eval_direct --solve); record_psf: no extra draws
+            from .eval_direct import tirf_extras
+            from .direct_solve import pattern_crlb_xy
+            for rs in S.live.gen.all_rs():
+                rs.record_psf = True
+        out = []
+        for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7):
+            v = prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal)
+            if crxy and len(v['p']) > 0:
+                cr = tirf_extras(S, sc, v)[0][:, :, 0]
+                okc = torch.isfinite(cr).all(1)
+                c = pattern_crlb_xy(v['pt'], v['pos_true'][:, 0], v['pos_true'][:, 1], v['It'][:, :, 0], torch.nan_to_num(cr, nan=1.0))
+                c[~okc] = float('nan')
+                v['crxy'] = c
+            out.append(v)
+        return out
 
     def train_stream(self, cfg, di, start_step, steps):
         S = make_sim(cfg, int(cfg['seed']) + di['rank']*100003, cfg['batch'])
@@ -200,7 +216,8 @@ class DirectIntensityTask:
                     xy, cov, _ = run_solve(o, v, self.cfg.get('solve_cov', 'marginal'), float(self.cfg.get('solve_prior_sig', 0.45)),
                                            int(self.cfg.get('solve_iters', 4)), float(self.cfg.get('solve_cmult', 0.0)))
                     mk = solve_masks(v, xy)
-                for k, x in dict(XY=xy, COV=cov, XYT=v['pos_true'][:, :2], **{f'M_{k}': m for k, m in mk.items()}).items():
+                extra = dict(CRXY=v['crxy']) if 'crxy' in v else {}
+                for k, x in dict(XY=xy, COV=cov, XYT=v['pos_true'][:, :2], **extra, **{f'M_{k}': m for k, m in mk.items()}).items():
                     pos.setdefault(k, []).append(x.detach().float().cpu().numpy() if not k.startswith('M_') else x.cpu().numpy())
             for k, x in r.items():
                 acc.setdefault(k, []).append(x)
@@ -235,7 +252,7 @@ class DirectIntensityTask:
             from .direct_solve import position_stats
             P_ = {k: np.concatenate(x) for k, x in pos.items()}
             masks = {k[2:]: P_[k] for k in P_ if k.startswith('M_')}
-            res.update({f'pos_{k}': x for k, x in position_stats(P_['XY'], P_['COV'], P_['XYT'], masks, float(self.cfg.get('px_nm', 108.33))).items()})
+            res.update({f'pos_{k}': x for k, x in position_stats(P_['XY'], P_['COV'], P_['XYT'], masks, float(self.cfg.get('px_nm', 108.33)), P_.get('CRXY')).items()})
             if self.stage == 'solve':          # stage 2: the selection metric is the position NLL (+ the anchor)
                 u = masks['use']
                 if u.sum() >= 2:
@@ -258,7 +275,7 @@ class DirectIntensityTask:
                 f'(raw={ev_raw["val_nll"]:.3f} ema={ev_ema["val_nll"]:.3f}) sum_rms={g("sum_rel_rmse"):.3f} I_bias={g("I_rel_bias"):+.3f} '
                 f'mahal={g("mahal2_dof"):.3f} bg_z={g("bg_z_rms"):.3f} fslope={g("fraction_slope"):.3f} depth_bias={g("depth_bias"):+.3f} '
                 f'slope_bins=[{",".join(f"{g(k):.2f}" for k in sorted(k for k in ev_best if k.startswith("slope_b")))}] sterm={g("slope_term"):.4f} ratio_med={g("sum_ratio_median"):.3f} lt02={g("sum_ratio_lt02"):.3f}'
-                + (f' | xy_rmse={g("pos_xy_rmse_nm"):.2f}nm m2/2={g("pos_mahal2_half"):.3f} wrong_fringe={g("pos_wrong_fringe_share"):.3f} '
+                + (f' | xy_rmse={g("pos_xy_rmse_nm"):.2f}nm ratio_crlb={g("pos_ratio_to_crlb"):.3f} m2/2={g("pos_mahal2_half"):.3f} wrong_fringe={g("pos_wrong_fringe_share"):.3f} '
                    f'clamped={g("pos_clamped_share"):.3f}' if self.val_solve else ''))
 
 

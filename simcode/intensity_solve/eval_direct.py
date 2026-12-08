@@ -48,7 +48,10 @@ def crlb_flat(g, b, rn2, I, valid):
 
 
 def tirf_extras(S, sc, v):
-    """own-image CRLB [n, T, 1], share of the stamp inside the patch [n, T, 1], pattern angle [n, T], phase at the true position [n, T]"""
+    """own-image CRLB [n, T, 1], share of the stamp inside the patch [n, T, 1], pattern angle [n, T], phase at the true position [n, T].
+    With sc['em'] (record_em) also the full CRLB [n, T, 1] as attribute tirf_extras.full: same model (own stamp, bg shape known, flat
+    offset free) but the variance includes the other emitters' light (their shot noise; an estimator that knew the neighbours exactly
+    and subtracted them reaches it, the plain crlb_flat ignores it)."""
     g = sc['gt']
     n, T, P = len(v['p']), S.T, v['y'].shape[-1]
     dev = v['p'].device
@@ -68,15 +71,77 @@ def tirf_extras(S, sc, v):
     rn2 = v['rn2'][:, 0, 0] if v['rn2'].dim() == 5 else torch.full_like(bgp[:, 0], float(v['rn2']))
     It = v['It'][:, :, 0]
     cr = torch.full((n, T), float('nan'), device=dev); gm = torch.zeros(n, T, device=dev)
+    crf = torch.full((n, T), float('nan'), device=dev)
+    emp = DI.gather_patches(sc['em'].float()[:, :, None], v['b'], v['ctr'], P)[0][:, :, 0] if sc.get('em') is not None else None
     for t in range(T):
         stamp = torch.where((ang[:, t] == 0)[:, None, None], st0, st1)
         gt_ = stamp/psum[:, t].clamp(min=1e-9)[:, None, None]
         c = crlb_flat(gt_, bgp[:, t], rn2, It[:, t], v['valid'][:, 0])
         gm[:, t] = gt_.sum((1, 2))
         cr[:, t] = torch.where(It[:, t] >= 1, c, torch.full_like(c, float('nan')))
+        if emp is not None:       # b_eff = bg + other emitters' light -> mu = em + bg
+            cf = crlb_flat(gt_, bgp[:, t] + (emp[:, t] - It[:, t, None, None]*gt_).clamp(min=0), rn2, It[:, t], v['valid'][:, 0])
+            crf[:, t] = torch.where(It[:, t] >= 1, cf, torch.full_like(cf, float('nan')))
+    tirf_extras.full = crf[:, :, None]
     patt = sc['patt'][:, sl][v['b']]                                         # [n, T, 5]: kx, ky, phase, depth, power
     phi = patt[..., 0]*g['x'][gi][:, None] + patt[..., 1]*g['y'][gi][:, None] - patt[..., 2]
     return cr[:, :, None], gm[:, :, None], ang, phi
+
+
+def _wls_flat(y, g, var, valid):
+    """per (n, t): weighted LS of y = I g + b (flat b free), w = valid / var -> I [n, T]"""
+    w = valid[:, None].float()/var
+    s11 = (w*g*g).sum((-1, -2)); s12 = (w*g).sum((-1, -2)); s22 = w.sum((-1, -2))
+    r1 = (w*g*y).sum((-1, -2)); r2 = (w*y).sum((-1, -2))
+    return (r1*s22 - r2*s12)/(s11*s22 - s12**2).clamp(min=1e-9)
+
+
+ORACLES = ('oracle_raw', 'oracle_noneigh', 'oracle_noneigh_bgmap')
+
+
+def tirf_oracle(S, sc, v):
+    """TIRF oracle intensity estimates [n, T] (true own stamp at the true position, WLS with the true noiseless variance em + bg + rn2,
+    flat bg free) and crowding categories [n]:
+      oracle_raw: the frames as they are; oracle_noneigh: minus the true light of all other emitters; oracle_noneigh_bgmap: also
+      minus the true bg map (reaches crlb_full); nn: distance (px) to the nearest other emitter lit in the window (same FOV);
+      d2: distance of the detection to the nearest other lit label; on_all: ON (onf >= 0.999) in all window frames.
+    Needs record_psf and record_em."""
+    from .hybrid_int import own_targets
+    g = sc['gt']
+    P, T = v['y'].shape[-1], S.T
+    T0 = S.mid*T
+    gi, b = v['gi'], v['b']
+    own = own_targets(sc, gi, v['ctr'][:, 0], P, T0, T)
+    Ni = v['It'][:, :, 0]
+    gs = own/Ni.clamp(min=1e-6)[:, :, None, None]
+    y = v['y'][:, :, 0]; valid = v['valid'][:, 0]
+    emp = DI.gather_patches(sc['em'].float()[:, :, None], b, v['ctr'], P)[0][:, :, 0]
+    bgp = DI.gather_patches(DI.window_bg(S, sc)[:, :, None], b, v['ctr'], P)[0][:, :, 0]
+    rn2 = v['rn2'][:, 0, 0] if v['rn2'].dim() == 5 else torch.full_like(bgp[:, 0], float(v['rn2']))
+    var = (emp + bgp + rn2[:, None]).clamp(min=1e-3)
+    oth = (emp - own).clamp(min=0)
+    est = dict(oracle_raw=_wls_flat(y, gs, var, valid), oracle_noneigh=_wls_flat(y - oth, gs, var, valid),
+               oracle_noneigh_bgmap=_wls_flat(y - oth - bgp, gs, var, valid))
+    xt, yt, fov = g['x'], g['y'], g['fov'].long()
+    lit = g['phot'][:, T0:T0 + T].sum(1) > 0
+    n = len(gi)
+    nn = torch.full((n,), 1e9, device=gi.device); d2 = torch.full((n,), 1e9, device=gi.device)
+    for i0 in range(0, n, 256):
+        sl = slice(i0, i0 + 256); gs_ = gi[sl]; m = len(gs_); ar = torch.arange(m, device=gi.device)
+        ok = (fov[None, :] == fov[gs_][:, None]) & lit[None, :]
+        big = torch.full((m, len(xt)), 1e9, device=gi.device)
+        d = torch.where(ok, torch.hypot(xt[None, :] - xt[gs_][:, None], yt[None, :] - yt[gs_][:, None]), big); d[ar, gs_] = 1e9
+        nn[sl] = d.min(1).values
+        d = torch.where(ok, torch.hypot(xt[None, :] - v['pos_det'][sl, 0][:, None], yt[None, :] - v['pos_det'][sl, 1][:, None]), big)
+        d[ar, gs_] = 1e9
+        d2[sl] = d.min(1).values
+    on_all = (g['onf'][gi][:, T0:T0 + T] >= 0.999).all(1)
+    return est, dict(nn=nn, d2=d2, on_all=on_all)
+
+
+SPLITS = (('isolated_nn>8px', lambda C: C['NN'] > 8), ('nn>4px', lambda C: C['NN'] > 4), ('crowded_nn<=4px', lambda C: C['NN'] <= 4),
+          ('close_pair_d2<1.5px', lambda C: C['D2'] < 1.5), ('no_close_pair', lambda C: C['D2'] >= 1.5),
+          ('on_all_frames', lambda C: C['ONALL'] > 0), ('partially_on', lambda C: C['ONALL'] == 0))
 
 
 def fourpi_extras(S, sc, v):
@@ -303,6 +368,10 @@ def stats(E, Tt, D, sel):
         r['crlb_ratio'] = float(np.sqrt(((E - Tt)**2)[k].mean()/cr[k].mean()))
         r['crlb_ratio_median'] = float(np.median(np.abs((E - Tt)[k])/np.sqrt(cr[k]))/0.6745)
         r['own_mass_in_patch'] = float(np.nanmedian(D['GM'][sel][k]))
+    crf = D['CRF'][sel] if 'CRF' in D else None
+    if crf is not None and np.isfinite(crf).any():
+        kf = np.isfinite(crf)
+        r['crlb_ratio_full'] = float(np.sqrt(((E - Tt)**2)[kf].mean()/crf[kf].mean()))
     if 'ang' in D:
         ang, phi = D['ang'][sel], D['phi'][sel]
         me, te, ne = sim_depth_phase(E[:, :, 0], ang, phi)
@@ -384,9 +453,13 @@ def main(argv=None):
             else:
                 cr, gm, ang, phi = tirf_extras(S, sc, v)
                 extra = dict(ang=ang.cpu().numpy(), phi=phi.double().cpu().numpy())
+            if not fourpi and sc.get('em') is not None:
+                oe, oc = tirf_oracle(S, sc, v)
+                extra.update({f'O_{k}': x.float().cpu().numpy() for k, x in oe.items()},
+                             NN=oc['nn'].cpu().numpy(), D2=oc['d2'].cpu().numpy(), ONALL=oc['on_all'].cpu().numpy().astype(np.float32))
             sid = len(ref.get('key', []))
             rows = dict(key=key + sid*10**12, Tt=v['It'].float().cpu().numpy(), CR=cr.cpu().numpy(),
-                        GM=gm.cpu().numpy(), **extra)
+                        CRF=(tirf_extras.full if not fourpi else torch.full_like(cr, float('nan'))).cpu().numpy(), GM=gm.cpu().numpy(), **extra)
             if solve:              # intensity-route position CRLB at the truth (per-frame intensity CRLBs, independent frames)
                 from .direct_solve import pattern_crlb_xy
                 crt = cr[:, :, 0]
@@ -407,6 +480,10 @@ def main(argv=None):
                     per[name].setdefault(k, []).append(x)
     R = {k: np.concatenate(x) for k, x in ref.items()}
     P_ = {n: {k: np.concatenate(x) for k, x in d.items()} for n, d in per.items()}
+    for k in ORACLES:                  # oracle rows (reference keys; module doc of tirf_oracle)
+        if f'O_{k}' in R:
+            P_[k] = dict(key=R['key'], E=R[f'O_{k}'][:, :, None])
+            specs = list(specs) + [(k, 'oracle', 'truth')]
     common = R['key']
     for n in P_:
         common = np.intersect1d(common, P_[n]['key'])
@@ -422,7 +499,8 @@ def main(argv=None):
         order = np.argsort(d['key'])
         im = order[np.searchsorted(d['key'][order], common)]
         D = {k: x[im] for k, x in d.items() if k != 'key'}
-        D.update(CR=Rc['CR'], GM=Rc['GM'])
+        D.update(CR=Rc['CR'], CRF=Rc['CRF'], GM=Rc['GM'])
+        cats = {k: Rc[k] for k in ('NN', 'D2', 'ONALL') if k in Rc}
         if not fourpi:
             D.update(ang=Rc['ang'], phi=Rc['phi'])
         E = D.pop('E')
@@ -432,6 +510,14 @@ def main(argv=None):
         out = dict(all=stats(E, Rc['Tt'], D, np.ones(len(E), bool)), bins=[])
         for lo, hi in zip(edges[:-1], edges[1:]):
             out['bins'].append(dict(lo=lo, hi=None if np.isinf(hi) else hi, **stats(E, Rc['Tt'], D, (wsum >= lo) & (wsum < hi))))
+        if len(cats) == 3:
+            out['splits'] = {nm: stats(E, Rc['Tt'], D, f(cats)) for nm, f in SPLITS}
+        # calibration given the estimate: sum(true) / sum(est) per ESTIMATED window-sum bin (~1 for an MMSE estimator, whose
+        # truth-binned ratio shows regression to the mean instead)
+        esum = E.sum((1, 2))
+        out['calib_by_est'] = [dict(lo=lo, hi=None if np.isinf(hi) else hi, n=int(m.sum()),
+                                    true_over_est=float(wsum[m].sum()/max(esum[m].sum(), 1e-9)) if m.sum() >= 20 else None)
+                               for lo, hi in zip(edges[:-1], edges[1:]) for m in [(esum >= lo) & (esum < hi)]]
         if PS:
             from .direct_solve import position_stats
 
@@ -445,19 +531,33 @@ def main(argv=None):
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix('.json').write_text(json.dumps(res, indent=1))
-    cols = ['n', 'I_rel_bias', 'I_rel_rmse', 'sum_rel_rmse', 'sum_ratio_median', 'sum_ratio_lt02', 'mahal2_dof', 'I_z_sd', 'fraction_slope', 'crlb_ratio'] + \
+    cols = ['n', 'I_rel_bias', 'I_rel_rmse', 'sum_rel_rmse', 'sum_ratio_median', 'sum_ratio_lt02', 'mahal2_dof', 'I_z_sd', 'fraction_slope', 'crlb_ratio', 'crlb_ratio_full'] + \
         (['fourpi_phase_rmse_rad'] if fourpi else ['depth_bias', 'depth_rmse', 'sim_phase_rmse_rad']) + ['bg_rel_bias', 'bg_rel_rmse', 'bg_z_rms']
     fmt = lambda x: '-' if x is None else (f'{x:d}' if isinstance(x, int) else f'{x:.3f}')
     lines = [f"# intensity eval ({res['modality']}, seed {a.seed}, {a.batches} x {a.batch} FOV, p >= {a.p})", '',
              f"labels {ng}; matched: reference {res['matched_reference']}, " + ', '.join(f'{n} {k}' for n, k in res['matched_per_model'].items()) +
              f"; common {res['common']}", '']
+    sp = [nm for nm, _ in SPLITS]
+    if all('splits' in r for r in res['results'].values()):
+        lines += ['## overview (all photon bins; I_rel_rmse per split)', '',
+                  '| model | I_rel_rmse | crlb_ratio_full | crlb_ratio | sum_ratio_median | fraction_slope | ' + ' | '.join(sp) + ' |',
+                  '|' + '---|'*(6 + len(sp))]
+        for n, r in res['results'].items():
+            lines.append(f'| {n} | ' + ' | '.join(fmt(r['all'].get(c)) for c in ('I_rel_rmse', 'crlb_ratio_full', 'crlb_ratio', 'sum_ratio_median', 'fraction_slope'))
+                         + ' | ' + ' | '.join(fmt(r['splits'][k].get('I_rel_rmse')) for k in sp) + ' |')
+        lines.append('')
     for n, r in res['results'].items():
         lines += [f'## {n} ({res["models"][n][0]}: {res["models"][n][1]})', '', '| window photons | ' + ' | '.join(cols) + ' |',
                   '|' + '---|'*(len(cols) + 1)]
         for b in r['bins'] + [dict(lo='all', hi=None, **r['all'])]:
             lab = 'all' if b['lo'] == 'all' else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"
             lines.append(f'| {lab} | ' + ' | '.join(fmt(b.get(c)) for c in cols) + ' |')
-        lines.append('')
+        if 'splits' in r:
+            sc_ = ['n', 'I_rel_rmse', 'crlb_ratio_full', 'crlb_ratio', 'sum_ratio_median', 'sum_rel_bias', 'fraction_slope']
+            lines += ['', f'splits ({n}, all photon bins)', '', '| split | ' + ' | '.join(sc_) + ' |', '|' + '---|'*(len(sc_) + 1)]
+            lines += [f'| {nm} | ' + ' | '.join(fmt(b.get(c)) for c in sc_) + ' |' for nm, b in r['splits'].items()]
+        lines += ['', 'sum(true) / sum(est) by ESTIMATED window photons: ' +
+                  ', '.join(f"{int(c['lo'])}-: {fmt(c['true_over_est'])} (n {c['n']})" for c in r['calib_by_est']), '']
         if 'position' in r:
             pc = ['n_on_all', 'n_use', 'xy_rmse_nm', 'crlb_rms_nm', 'ratio_to_crlb', 'cov_rms_nm', 'ratio_to_cov', 'mahal2_half',
                   'clamped_share', 'wrong_fringe_share', 'xy_rmse_nm_on_all']
