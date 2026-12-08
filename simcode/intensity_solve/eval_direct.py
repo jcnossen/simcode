@@ -498,7 +498,7 @@ def production_eval(per_all, R, on_em, a, edges):
         hit = rkey[o_r][pos] == key[mt]
         im = np.nonzero(mt)[0][hit]; ir = o_r[pos[hit]]
         e = r[im] - R['XYT_REF'][ir]
-        on = R['ONALL_REF'][ir].astype(bool); ok = np.isfinite(R['CB'][ir]).all((1, 2))
+        on = R['ONALL_REF'][ir].astype(bool); ok = np.isfinite(R['CBD'][ir]).all((1, 2))
         ws = R['Tt'][ir].sum((1, 2))
         ptm = np_(D['A_pt'])[im]
         wf = np.abs(ptm[..., 0]*e[:, None, 0] + ptm[..., 1]*e[:, None, 1]).max(1) > np.pi      # wrong fringe: |k . err| > pi in a frame
@@ -511,9 +511,10 @@ def production_eval(per_all, R, on_em, a, edges):
                 rm = float(np.sqrt((e[m]**2).sum(1).mean()/2))
                 rows.append(dict(lo=float(lo), hi=None if np.isinf(hi) else float(hi), set=lab, n=int(m.sum()), rmse_nm=rm*a.px_nm,
                                  bias_x_nm=float(e[m, 0].mean()*a.px_nm), bias_y_nm=float(e[m, 1].mean()*a.px_nm),
-                                 bound_nm=float(np.sqrt((tr(R['CB'][ir][m])**2).mean())*a.px_nm),
+                                 # pattern-only bound: ON-all rows only (partially-on rows can be ~unidentifiable from the pattern: one angle)
+                                 bound_nm=float(np.sqrt((tr(R['CB'][ir][m])**2).mean())*a.px_nm) if lab == 'on_all' else float('nan'),
                                  bound_det_nm=float(np.sqrt((tr(R['CBD'][ir][m])**2).mean())*a.px_nm),
-                                 eval_crlb_nm=float(np.sqrt((tr(R['CRXY'][ir][m])**2).mean())*a.px_nm) if 'CRXY' in R else None,
+                                 eval_crlb_nm=float(np.sqrt(np.nanmean(tr(R['CRXY'][ir][m])**2))*a.px_nm) if 'CRXY' in R else None,
                                  cal_z_rms=float(np.sqrt(((e[m]/s[im][m])**2).mean())), wrong_fringe=float(wf[m].mean()),
                                  rmse_rf_nm=float(np.sqrt((e[m & ~wf]**2).sum(1).mean()/2)*a.px_nm) if (m & ~wf).any() else float('nan')))
                 rows[-1]['ratio_bound'] = rm*a.px_nm/rows[-1]['bound_nm']; rows[-1]['ratio_bound_det'] = rm*a.px_nm/rows[-1]['bound_det_nm']
