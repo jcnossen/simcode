@@ -24,7 +24,9 @@ editing it. Everything is taken from existing calibration / summary files only (
             pinned at the fit limits) sets z instead: piecewise-linear inverse CDF of its quantiles (height_quantiles),
             clipped to its emitter_z_range_um (the v2 calibrations: 0-0.40 um), render range widened to it, no TIRF factor
             (tirf_factor); the read-noise map is the calibration's camera map]
-            (log-sd 0.18), per-emitter per-step factor (sd 0.05), per-frame multiplicative jitter (sd 0.03);
+            (log-sd ang_sd: 0.14 0.5nM / 0.20 2.5nM / U(0.14, 0.20) wide; normalised over the two angles), per-emitter per-step factor
+            (sd step_sd 0.07), per-frame multiplicative jitter (sd frame_sd 0.10) [the values of iteration 27 below; the original
+            0.18 / 0.05 / 0.03 were superseded; batches.TrainingBatches bnoise replaces them by a measured c, c_a];
             geometry: uniform or microtubule-like smooth filaments (fraction per preset)
 Ground truth gt['phot'] [N,T] = the actual per-frame photons (all factors included).
 Presets: '0.5nM' (0.5 nM / 1809_2-like, low density), '2.5nM' (2.5 nM movie-2-like); 'wide' (2026-11-26, opt-in): per-FOV draws
