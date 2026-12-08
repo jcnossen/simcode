@@ -14,7 +14,7 @@ bias / rms of I and of the window sum, Mahalanobis^2 / dof, bg bias / rms / z rm
 
 Config keys: live, base, sigma_scale, seed, batch, val_batch, val_batches, size, halo, label_min, photon_label, model {DirectIntNet
 kwargs; T, C, d from the modality}, steps, lr, min_lr, lr_schedule ('cosine' default | 'legacy'), warmup, weight_decay, grad_clip,
-ema_decay, w_bg, p_min_train, p_val, log_every, ckpt_every, save_every, out, resume, title.
+ema_decay, w_bg, p_min_train, p_val, max_det (cap on training detections per step, default 3000), log_every, ckpt_every, save_every, out, resume, title.
 Outputs (train_loop): direct_int.pt / direct_int_ema.pt / direct_int_best.pt (+ .json meta, loadable with
 emitter_net.load_intensity_net), last.ckpt, train.log, tb/.
 """
@@ -34,7 +34,7 @@ from .train_loop import run_intensity_training
 DEFAULTS = dict(seed=20261208, batch=32, val_batches=16, size=64, halo=0, label_min=200., photon_label='detected', model={},
                 steps=20000, lr=5e-4, lr_schedule='cosine', warmup=500, weight_decay=1e-4, grad_clip=1.0, ema_decay=0.995, w_bg=1.0,
                 p_min_train=0.3, p_val=0.5, log_every=500, ckpt_every=500, save_every=2000, resume=True, sigma_scale=None,
-                prefetch_workers=0)
+                prefetch_workers=0, max_det=3000)
 
 
 def is_fourpi(cfg):
@@ -128,7 +128,11 @@ class DirectIntensityTask:
     def train_stream(self, cfg, di, start_step, steps):
         S = make_sim(cfg, int(cfg['seed']) + di['rank']*100003, cfg['batch'])
         for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
-            yield s_idx, prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
+            v = prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
+            m = int(cfg.get('max_det') or 0)
+            if m and len(v['p']) > m:          # memory bound of dense batches: a random subset of the matched detections
+                v = DI.subset(v, torch.randperm(len(v['p']), device=v['p'].device)[:m])
+            yield s_idx, v
 
     def step_loss(self, net, raw_net, v, cfg):
         if len(v['p']) < 2:
