@@ -41,7 +41,9 @@ DEFAULTS = dict(seed=20261208, batch=16, val_batch=16, val_batches=12, size=64, 
                 sigma_scale=None, prefetch_workers=0, weights={}, slope_mode='slow', w_slope=0.8, slope_start=2000, slope_ramp=2000,
                 slope_gain=0.01, slope_every=10, slope_ema_beta=0.99, slope_tol=0.03, slope_lam_min=0.2, slope_lam_max=5.0,
                 freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
-                slope_floor=0.1, keep_checkpoints=True)
+                slope_floor=0.1, keep_checkpoints=True,
+                stage='intensity', init_from=None, w_anchor=0.5, solve_cmult=0.15, solve_polish=3, max_solve=512,
+                solve_kin='average', solve_sig_floor=0.02, px_nm=108.33, val_solve=None)
 
 
 def prepare(cfg, S, A, sc, p_min, cal, cats=False):
@@ -71,20 +73,55 @@ class FramewiseIntensityTask(HybridIntensityTask):
         self.A, _ = load_base(cfg['base'], dev)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
         net = FramewiseIntNet(**cfg['model']).to(dev)
+        self.stage = cfg.get('stage', 'intensity')
+        if self.stage not in ('intensity', 'solve'):
+            raise ValueError(f"stage {self.stage!r}: 'intensity' or 'solve'")
+        vs = cfg.get('val_solve')
+        self.val_solve = (self.stage == 'solve') if vs is None else bool(vs)
+        if cfg.get('init_from'):
+            from .emitter_net import load_intensity_net
+            n0, _ = load_intensity_net(cfg['init_from'], dev='cpu')
+            if n0.kwargs() != net.kwargs():
+                raise ValueError(f'init_from model {n0.kwargs()} != {net.kwargs()}')
+            net.load_state_dict(n0.state_dict())
         self.slope_cfg = dict(bins=cfg['slope_bins'], min_count=cfg['slope_min_count'], norm=cfg['slope_norm'], floor=cfg['slope_floor'],
                               ratio=False)
         self.w = dict(cfg.get('weights') or {}, slope=0.0, ratio=0.0)        # the slope term is added here (scheduled per bin)
         self.keep = bool(cfg.get('keep_checkpoints', True))
         self.ctl_net = net
         self.cur_step = 0
-        meta = dict(arch='framewise_int', model=net.kwargs(), base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
+        meta = dict(arch='framewise_int', model=net.kwargs(), stage=self.stage, init_from=cfg.get('init_from'),
+                    base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
                     modality='tirf', p_val=cfg['p_val'], photon_label=cfg['photon_label'], label_min=cfg['label_min'], calib=cfg.get('calib'),
                     units='I [T]: photoelectrons of the emitter inside the K x K support (and the FOV) per frame')
         return net, meta
 
     def build_val_data(self, cfg, di):
         S = make_sim(cfg, int(cfg['seed']) + 7, int(cfg.get('val_batch', cfg['batch'])))
-        return [prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal, cats=True) for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7)]
+        out = []
+        for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7):
+            v = prepare(cfg, S, self.A, sc, cfg['p_val'], self.cal, cats=True)
+            if self.val_solve and len(v['ie']) > 0:
+                from .eval_direct import tirf_extras, sim_ang_sd, sim_step_frame_sd
+                from . import eval_position as EP
+                ie = v['ie']
+                ctr1 = v['det']['ctr'][ie][:, None]
+                _, valid17 = DI.gather_patches(v['frames'][:, :1, None], v['b'], ctr1, 17)
+                rn2_17 = (DI.gather_patches((sc['rn'].float()**2)[:, :, None], v['b'], ctr1, 17)[0]
+                          if sc.get('rn') is not None else torch.tensor(0., device=ie.device))
+                vm = dict(p=v['det']['p'][ie], b=v['b'], gi=v['gi'], ctr=ctr1,
+                          It=v['Ni'][:, :, None], y=valid17[:, None, :, :, :], rn2=rn2_17, valid=valid17)
+                _, _, _, _, tmeta = tirf_extras(S, sc, vm, return_meta=True)
+                cr = tmeta['full_all'][:, :, 0]
+                okc = torch.isfinite(cr).all(1)
+                Kb = EP.bright_K(v['ang'].cpu(), sim_ang_sd(S, sc)[v['b'].cpu()], *sim_step_frame_sd(S))
+                cbd = EP.consistent_bound(v['pt'].cpu(), v['pos_true'][:, 0].cpu(), v['pos_true'][:, 1].cpu(),
+                                          v['Ni'].cpu(), torch.nan_to_num(cr, nan=1.0).cpu(), Kb,
+                                          sp=v['lsig'].exp().cpu(), onf=tmeta['onf'].cpu()).to(cr.device)
+                cbd[~okc] = float('nan')
+                v['cbd'] = cbd
+            out.append(v)
+        return out
 
     def train_stream(self, cfg, di, start_step, steps):
         S = make_sim(cfg, int(cfg['seed']) + di['rank']*100003, cfg['batch'])
@@ -129,10 +166,54 @@ class FramewiseIntensityTask(HybridIntensityTask):
         ls = (lam.detach().clone()*(slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
         loss = loss + ls
         parts['slope_loss'] = float(ls.detach())
+        if self.stage == 'solve':
+            lpos, ppos = self._solve_loss(o, v, cfg)
+            parts.update(ppos, stage1=float(loss.detach()))
+            loss = lpos + float(cfg.get('w_anchor', 0.5))*loss
         if not torch.isfinite(loss):
             raise ValueError('non-finite loss')
         parts.update({f'lam_b{i}': float(x) for i, x in enumerate(raw_net.slope_lambda.tolist())})
         return loss, dict(parts, nll=float(loss.detach()))
+
+    def _solve_loss(self, o, v, cfg):
+        """Stage-2 production-solve loss through widefield_diff.solve_emitters_diff:
+        0.5 * ((r_pm - xy_true) / clamp(s_cal.detach(), min=sig_floor))^2 on right-fringe matched rows."""
+        import math
+        from simcode.position_solve import widefield_diff as WD
+        from .direct_solve import fringe_error
+        from . import eval_position as EP
+        n = len(v['ie'])
+        if n < 2:
+            return o['I'].sum()*0.0, dict(pos_loss=float('nan'), wrong_fringe=0.0)
+        ms = int(cfg.get('max_solve') or 0)
+        if ms and n > ms:
+            sel = torch.randperm(n, device=o['I'].device)[:ms]
+        else:
+            sel = slice(None)
+        I = o['I'][sel, :, 0].float()
+        L = o['L'][sel].float()
+        Cpl = o['Cpl'][sel].float()
+        pos_det = v['pos_det'][sel].float()
+        lsig = v['lsig'][sel].float()
+        pt = v['pt'][sel].float()
+        xyt = v['pos_true'][sel, :2].float()
+        cal = dict(EP.DEFAULT_CAL, cmult=float(cfg.get('solve_cmult', 0.15)))
+        so = WD.solve_emitters_diff(
+            dict(I=I, L=L, C=Cpl, x=pos_det[:, 0], y=pos_det[:, 1], lsxy=lsig),
+            pt, torch.arange(len(I), device=I.device), cal,
+            kin=cfg.get('solve_kin', 'average'), polish=int(cfg.get('solve_polish', 3)),
+        )
+        r = so['r']
+        s_cal = so['s_cal'].detach().clamp(min=float(cfg.get('solve_sig_floor', 0.02)))
+        with torch.no_grad():
+            fin = torch.isfinite(r).all(1) & torch.isfinite(s_cal).all(1)
+            wf = fringe_error(pt, r.detach() - xyt) > math.pi
+            use = fin & ~wf
+        if int(use.sum()) < 2:
+            return r.sum()*0.0, dict(pos_loss=float('nan'), wrong_fringe=float(wf.float().mean()))
+        err = (r[use] - xyt[use]) / s_cal[use]
+        lpos = 0.5 * err.pow(2).sum(1).mean()
+        return lpos, dict(pos_loss=float(lpos.detach()), wrong_fringe=float(wf.float().mean()))
 
     @torch.no_grad()
     def evaluate(self, net, val_data):
@@ -161,6 +242,15 @@ class FramewiseIntensityTask(HybridIntensityTask):
                        PHI=(v['pt'][..., 0]*v['pos_true'][:, None, 0] + v['pt'][..., 1]*v['pos_true'][:, None, 1] - v['pt'][..., 2]).double().cpu().numpy())
             if 'cats' in v:
                 rec.update(NN=c(v['cats']['nn']), D2=c(v['cats']['d2']))
+            if self.val_solve:
+                from . import eval_position as EP
+                cal_p = dict(EP.DEFAULT_CAL, cmult=float(self.cfg.get('solve_cmult', 0.15)))
+                os_ = EP.solve_input(o['I'][:, :, 0], o['L'], o['Cpl'], v['pos_det'], v['lsig'])
+                so = EP.production_solve(os_, v['pt'], cal_p)
+                rec.update(POS_R=c(so['r']), POS_S=c(so['s_cal']), POS_XYT=c(v['pos_true'][:, :2]),
+                           POS_PT=c(v['pt']), POS_ON=c(v['cats']['on_all']) if 'cats' in v else np.ones(n, np.float32))
+                if 'cbd' in v:
+                    rec['POS_CBD'] = c(v['cbd'])
             for k, x in rec.items():
                 acc.setdefault(k, []).append(x)
         if was:
@@ -203,6 +293,31 @@ class FramewiseIntensityTask(HybridIntensityTask):
         mt, _, nt = sim_depth_phase(Tt[:, :, 0], D['ANG'], D['PHI'])
         ok = ne > 0.25*nt
         res['depth_bias'] = float(np.mean((me - mt)[ok]))
+        if 'POS_R' in D:
+            px_nm = float(self.cfg.get('px_nm', 108.33))
+            e = D['POS_R'] - D['POS_XYT']
+            s_c = np.maximum(D['POS_S'], float(self.cfg.get('solve_sig_floor', 0.02)))
+            ptm = D['POS_PT']
+            wf = np.abs(ptm[..., 0]*e[:, None, 0] + ptm[..., 1]*e[:, None, 1]).max(1) > np.pi
+            fin = np.isfinite(e).all(1) & np.isfinite(D['POS_S']).all(1)
+            use = fin & ~wf
+            on = fin & (D['POS_ON'] > 0.5)
+            res['pos_xy_rmse_nm'] = float(np.sqrt((e[fin]**2).sum(1).mean()/2)*px_nm) if fin.any() else float('nan')
+            res['pos_xy_rmse_on_nm'] = float(np.sqrt((e[on]**2).sum(1).mean()/2)*px_nm) if on.any() else float('nan')
+            res['pos_bias_x_nm'] = float(e[fin, 0].mean()*px_nm) if fin.any() else float('nan')
+            res['pos_bias_y_nm'] = float(e[fin, 1].mean()*px_nm) if fin.any() else float('nan')
+            res['pos_cal_z_rms'] = float(np.sqrt(((e[fin]/s_c[fin])**2).mean())) if fin.any() else float('nan')
+            res['pos_wrong_fringe'] = float(wf[fin].mean()) if fin.any() else float('nan')
+            if 'POS_CBD' in D:
+                okb = fin & np.isfinite(D['POS_CBD']).all((1, 2))
+                if okb.any():
+                    bd = np.sqrt(np.trace(D['POS_CBD'][okb], axis1=1, axis2=2).mean()/2)*px_nm
+                    res['pos_bound_det_nm'] = float(bd)
+                    res['pos_ratio_bound_det'] = float(np.sqrt((e[okb]**2).sum(1).mean()/2)*px_nm / bd)
+            if self.stage == 'solve' and use.sum() >= 2:
+                res['val_pos_loss'] = float(0.5*((e[use]/s_c[use])**2).sum(1).mean())
+                res['val_stage1'] = res['val_nll']
+                res['val_nll'] = res['val_pos_loss'] + float(self.cfg.get('w_anchor', 0.5))*res['val_stage1']
         # safety rule (on the training net's validation; pre_rms persisted as a model buffer so resume keeps it)
         cfg = self.cfg
         if net is ctl:
@@ -233,7 +348,10 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 f'I_bias={g("I_rel_bias"):+.3f} mahal={g("mahal2_dof"):.3f} fslope={g("fraction_slope"):.3f} slope_bins=[{j("slope_b", ".2f")}] '
                 f'lam=[{j("lam_b", ".2f", ev_raw)}] frozen={int(r("ctl_frozen"))} ratio_med={g("sum_ratio_median"):.3f} lt02={g("sum_ratio_lt02"):.3f} '
                 f'maps(bg/em/own noise rms)={g("map_bg_noise_rms"):.3f}/{g("map_em_noise_rms"):.3f}/{g("map_own_noise_rms"):.3f} '
-                f'depth_bias={g("depth_bias"):+.3f}')
+                f'depth_bias={g("depth_bias"):+.3f}'
+                + (f' | pos_rmse={g("pos_xy_rmse_nm"):.2f}nm (on={g("pos_xy_rmse_on_nm"):.2f}) bias={g("pos_bias_x_nm"):+.2f}/{g("pos_bias_y_nm"):+.2f}nm '
+                   f'ratio+det={g("pos_ratio_bound_det"):.3f} z_rms={g("pos_cal_z_rms"):.2f} wf={g("pos_wrong_fringe"):.3f}'
+                   if self.val_solve else ''))
 
 
 def main(argv=None):

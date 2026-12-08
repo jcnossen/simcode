@@ -93,6 +93,33 @@ def test_framewise_pre_rms_buffer_persists_across_state_dict_reload():
     cfg = dict(TF.DEFAULTS, w_slope=0.8, slope_start=0, slope_ramp=10, slope_min_count=1)
     task.cfg = cfg; task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
     task.w = dict(slope=0.0, ratio=0.0)
+    task.stage = 'intensity'
     v0 = _batch(n=0, cin_det=8); v0['step'] = 5
     loss, _ = task.step_loss(net, net, v0, cfg)
     assert torch.isfinite(loss)
+
+
+def test_framewise_stage2_widefield_diff_step_and_grad():
+    """Stage-2 production-solve fine-tuning (widefield_diff) produces finite loss and gradients into FramewiseIntNet."""
+    torch.manual_seed(3)
+    v = _batch(n=6, cin_det=8)
+    k = 2*math.pi/2.6
+    ang = torch.tensor([0.3, 0.3 + math.pi/2]).repeat_interleave(3)
+    ph = torch.tensor([0., 2*math.pi/3, 4*math.pi/3]).repeat(2)
+    pt1 = torch.stack([k*torch.cos(ang), k*torch.sin(ang), ph, torch.full((6,), 0.9), torch.full((6,), 1/6)], -1)
+    v['pt'] = pt1[None].expand(len(v['ie']), 6, 5).clone()
+    v['step'] = 0
+    net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
+                             cov_hidden=16, chunk=3, dil=2)
+    torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
+    task = TF.FramewiseIntensityTask()
+    cfg = dict(TF.DEFAULTS, stage='solve', w_slope=0.0, w_anchor=0.5, solve_cmult=0.1, solve_polish=2, max_solve=4)
+    task.cfg = cfg; task.stage = 'solve'
+    task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
+    task.w = dict(slope=0.0, ratio=0.0)
+    loss, parts = task.step_loss(net, net, v, cfg)
+    assert torch.isfinite(loss) and math.isfinite(parts['pos_loss'])
+    loss.backward()
+    for name in ('h3.weight', 'cov.0.weight', 'red.weight'):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
