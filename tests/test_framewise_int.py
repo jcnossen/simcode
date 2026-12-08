@@ -123,3 +123,53 @@ def test_framewise_stage2_widefield_diff_step_and_grad():
     for name in ('h3.weight', 'cov.0.weight', 'red.weight'):
         p = dict(net.named_parameters())[name]
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
+
+
+def test_widefield_front_framewise_int(tmp_path):
+    """WidefieldFront(mode='framewise_int') reuses DetectorNet shared features, propagates C, and handles run_chunk."""
+    import json
+    import numpy as np
+    from simcode.detector.model import DetectorNet
+    from simcode.processing.front import WidefieldFront
+
+    torch.manual_seed(4)
+    det_kw = dict(window=6, unet_shared_features=[8, 16], unet_combiner_features=[8, 16],
+                  unet_combiner_output_features=16, output_head_features=8, enable3D=True)
+    det_net = DetectorNet(**det_kw).eval()
+    torch.save(det_net.state_dict(), tmp_path / 'detector.pt')
+    (tmp_path / 'detector.json').write_text(json.dumps(dict(stage='base', model=det_kw)))
+
+    int_net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
+                                 cov_hidden=16, chunk=8, dil=2).eval()
+    torch.nn.init.normal_(int_net.cov[-1].weight, std=1e-2)
+    torch.save(int_net.state_dict(), tmp_path / 'framewise_int.pt')
+    (tmp_path / 'framewise_int.json').write_text(json.dumps(dict(arch='framewise_int', model=int_net.kwargs())))
+    (tmp_path / 'int.json').write_text(json.dumps(dict(mode='framewise_int', weights='framewise_int.pt', meta='framewise_int.json')))
+
+    front = WidefieldFront(tmp_path / 'detector.pt', int_cfg=tmp_path / 'int.json', dev='cpu')
+    x = torch.rand(2, 6, 24, 24) * 50.0 + 10.0
+    with torch.no_grad():
+        out_f, sf = front._detector_forward(x)
+        assert torch.allclose(out_f, front.net(x), atol=1e-6)
+        assert sf.shape == (2, 6, 8, 24, 24)
+
+    d = dict(b=torch.tensor([0, 1]), x=torch.tensor([10.3, 12.7]), y=torch.tensor([11.2, 13.4]),
+             z=torch.zeros(2), p=torch.tensor([0.9, 0.8]), N=torch.tensor([1000., 800.]),
+             sx=torch.tensor([0.1, 0.12]), sy=torch.tensor([0.11, 0.09]), sz=torch.tensor([0.05, 0.05]),
+             sN=torch.tensor([50., 40.]), bg=torch.tensor([60., 60.]))
+    out_d = front.intensities(x, d, d, dict(rn2=torch.ones(24, 24), _S_feats=sf))
+    assert out_d['Ni'].shape == (2, 6) and out_d['L'].shape == (2, 6, 6) and out_d['C'].shape == (2, 6, 2)
+    assert torch.isfinite(out_d['Ni']).all() and torch.isfinite(out_d['C']).all() and out_d['C'].abs().sum() > 0
+
+    class _DummyMovie:
+        n = 12
+        shape = (32, 32)
+        def read(self, l0, l1, y0, x0, s):
+            return np.full((l1 - l0, s, s), 20.0, dtype=np.float32)
+
+    cal = dict(offset=np.zeros((32, 32), np.float32), gain=1.0, rn2=np.ones((32, 32), np.float32), focus=0.0, px_nm=108.33)
+    R, info = front.run_chunk(_DummyMovie(), cal, 0, 12, crop=(4, 4, 16), margin=4)
+    assert R['I'].shape[1:] == (6,) and R['L'].shape[1:] == (6, 6) and R['C'].shape[1:] == (6, 2)
+    if len(R['x']):
+        sI_ref = np.sqrt((R['L']**2).sum(-1) + (R['C']**2).sum(-1))
+        assert np.allclose(R['sI'], sI_ref, atol=1e-5)
