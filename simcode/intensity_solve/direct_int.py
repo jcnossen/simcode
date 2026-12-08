@@ -387,6 +387,8 @@ def prepare_tirf(S, A, sc, p_min, P=17, calibration=None, keep_all=False):
     ie, ig = match_rows(r, lab)
     dev = frames.device
     ie = torch.as_tensor(ie, device=dev, dtype=torch.long); ig = torch.as_tensor(ig, device=dev, dtype=torch.long)
+    if keep_all:          # every detection; the truth columns stay on the matched ones (matched [n] mask, label index lab_i, -1 = none)
+        return _tirf_all(S, sc, r, ie, ig, lab, frames, P)
     b = r['b'][ie].long(); x, y = r['x'][ie].float(), r['y'][ie].float()
     cx, cy = torch.round(x).long(), torch.round(y).long()
     ctr = torch.stack([cx, cy], 1)[:, None]                                        # [n, 1, 2]
@@ -400,6 +402,24 @@ def prepare_tirf(S, A, sc, p_min, P=17, calibration=None, keep_all=False):
                pos_det=torch.stack([x, y], 1), b=b, gi=lab['gi'][ig].long(), ctr=ctr, z_det=r['z'][ie].float(),
                n_det=len(r['p']), n_gt=len(lab['x']))
     return out
+
+
+def _tirf_all(S, sc, r, ie, ig, lab, frames, P):
+    """prepare_tirf(keep_all=True): network inputs of ALL detections + matched mask / label index (the matched rows' truth: lab_i)"""
+    dev = frames.device
+    n = len(r['p'])
+    b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
+    cx, cy = torch.round(x).long(), torch.round(y).long()
+    ctr = torch.stack([cx, cy], 1)[:, None]
+    off = torch.stack([x - cx.float(), y - cy.float()], 1)[:, None]
+    yp, valid = gather_patches(frames[:, :, None], b, ctr, P)
+    rn2 = gather_patches((sc['rn'].float()**2)[:, :, None], b, ctr, P)[0] if sc.get('rn') is not None else torch.tensor(0., device=dev)
+    matched = torch.zeros(n, dtype=torch.bool, device=dev); matched[ie] = True
+    lab_i = torch.full((n,), -1, dtype=torch.long, device=dev); lab_i[ie] = ig
+    sx, sy = r['sx'].float(), r['sy'].float()
+    return dict(y=yp, rn2=rn2, valid=valid, off=off, lsig=torch.log(torch.stack([sx, sy], 1).clamp(min=1e-4)), p=r['p'].float(),
+                pos_det=torch.stack([x, y], 1), b=b, ctr=ctr, z_det=r['z'].float(), matched=matched, lab_i=lab_i,
+                gi=torch.where(matched, lab['gi'][lab_i.clamp(min=0)].long(), torch.full_like(lab_i, -1)), n_det=n, n_gt=len(lab['x']))
 
 
 def prepare_fourpi(S, A, sc, p_min, P=17, calibration=None):

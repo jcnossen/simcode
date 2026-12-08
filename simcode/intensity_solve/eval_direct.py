@@ -35,6 +35,7 @@ from simcode.detector.infer import load_base
 from simcode.detector.sigma_scale import load as load_scale
 from . import direct_int as DI
 from . import train_direct as TD
+from . import eval_position as EP
 
 BINS = [150, 400, 700, 1000, 1500, 2500, 4000]
 
@@ -207,6 +208,22 @@ def solve_rows(ctx, I, L, x0, y0, b, gi):
     return dict(XY=c(xy), COV=c(cov), XYT=c(v_['pos_true']), **{f'M_{k}': m.cpu().numpy() for k, m in mk.items()})
 
 
+def all_rows(ctx, I, L, C, pos_det, lsig, p, b, gi):
+    """production-solve inputs of ALL detections of a scene (eval_position): torch CPU arrays with prefix A_; b -> global window
+    index (scene counter x batch + FOV), gi = label index in scene['gt'] (-1 unmatched), A_onth = the matched label ON in all frames
+    (the clean-row stand-in), A_pt = the true window pattern"""
+    from . import direct_solve as DS
+    S, sc = ctx['S'], ctx['sc']
+    b = b.long(); gi = gi.long()
+    onth = torch.zeros(len(b), dtype=torch.bool, device=b.device)
+    m = gi >= 0
+    if m.any():
+        onth[m] = DS.window_on_all(S, sc, gi[m])
+    c = lambda t: t.detach().float().cpu()
+    return dict(A_I=c(I), A_L=c(L), A_C=c(C), A_pos=c(pos_det), A_lsig=c(lsig), A_p=c(p), A_b=(b + ctx['sid']*ctx['batch']).cpu(),
+                A_gi=gi.cpu(), A_sid=torch.full((len(b),), ctx['sid'], dtype=torch.long), A_onth=onth.cpu(), A_pt=c(DS.window_patterns(S, sc, b)))
+
+
 # ------------------------------------------------------------------------------------------------ models
 class DirectModel:
     def __init__(self, path, dev):
@@ -220,7 +237,19 @@ class DirectModel:
         if ctx.get('solve'):
             from .direct_solve import solve_cov
             out.update(solve_rows(ctx, o['I'][:, :, 0], solve_cov(o, ctx['solve']['cov']), v['pos_det'][:, 0], v['pos_det'][:, 1], v['b'], v['gi']))
+            va = DI.prepare_tirf(ctx['S'], ctx['A'], ctx['sc'], ctx['p'], v['y'].shape[-1], ctx['cal'], keep_all=True)
+            if len(va['p']):
+                oa = self.net(DI.net_inputs(va))
+                out.update(all_rows(ctx, oa['I'][:, :, 0], oa['L'], oa['Cpl'], va['pos_det'], va['lsig'], va['p'], va['b'], va['gi']))
         return out
+
+
+def _hybrid_all_rows(ctx, ho, u):
+    d = u['det']
+    gi = torch.full((len(d['b']),), -1, dtype=torch.long, device=d['b'].device)
+    gi[u['ie']] = u['gi'].long()
+    pos = d['ctr'].float() + d['off'].float()
+    return all_rows(ctx, ho['I'][:, :, 0], ho['L'], ho['Cpl'], pos, d['lsig'], d['p'], d['b'], gi)
 
 
 class HybridModel:
@@ -244,6 +273,7 @@ class HybridModel:
         out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['b']).astype(np.int64), E=c(o['I']), SIG=c(o['sig']), ZM=c((z**2).sum(1)))
         if ctx.get('solve'):
             out.update(solve_rows(ctx, o['I'][:, :, 0], Lm, u['pos_det'][:, 0], u['pos_det'][:, 1], u['b'], u['gi']))
+            out.update(_hybrid_all_rows(ctx, ho, u))
         return out
 
 
@@ -264,6 +294,7 @@ class FramewiseModel(HybridModel):
         out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['b']).astype(np.int64), E=c(o['I']), SIG=c(o['sig']), ZM=c((z**2).sum(1)))
         if ctx.get('solve'):
             out.update(solve_rows(ctx, o['I'][:, :, 0], Lm, u['pos_det'][:, 0], u['pos_det'][:, 1], u['b'], u['gi']))
+            out.update(_hybrid_all_rows(ctx, ho, u))
         return out
 
 
@@ -300,6 +331,10 @@ class UNetModel:
         if ctx.get('solve'):
             d = u['det']
             out.update(solve_rows(ctx, I, L, d['x'][ie].float(), d['y'][ie].float(), d['b'][ie].long(), gi))
+            gia = torch.full((len(d['b']),), -1, dtype=torch.long, device=ie.device); gia[ie] = gi
+            Ca = o['C'].float() if 'C' in o else torch.zeros(len(d['b']), o['I'].shape[1], 2, device=ie.device)   # front.py: C = 0
+            out.update(all_rows(ctx, o['I'].float(), o['L'].float(), Ca, torch.stack([d['x'], d['y']], 1).float(),
+                                torch.log(torch.stack([d['sx'], d['sy']], 1).float().clamp(min=1e-4)), d['p'].float(), d['b'], gia))
         return out
 
 
@@ -413,6 +448,107 @@ def stats(E, Tt, D, sel):
     return r
 
 
+def sim_ang_sd(S, sc):
+    """per-FOV ang_sd of the scene's brightness noise [nb] (the 'wide' preset draws it per FOV; else the preset value)"""
+    w = sc.get('wide') or {}
+    if torch.is_tensor(w.get('ang_sd')):
+        return w['ang_sd'].float().cpu()
+    rs = next(iter(S.live.gen.all_rs()))
+    return torch.full((sc['frames'].shape[0],), float(rs.p['ang_sd']))
+
+
+def sim_step_frame_sd(S):
+    """(step_sd, frame_sd) of the simulator (identical in every preset / AcquisitionSim of the source)"""
+    v = {(float(rs.p['step_sd']), float(rs.p['frame_sd'])) for rs in S.live.gen.all_rs()}
+    if len(v) != 1:
+        raise ValueError(f'step_sd / frame_sd differ between the presets: {v}')
+    return v.pop()
+
+
+def production_eval(per_all, R, on_em, a, edges):
+    """eval_position on every model's all-detection rows: brightness noise c (GT-free fit), production solve, (a) the matched rows
+    against the consistent bounds, (b) the Dexp-table selection / truth rule"""
+    dev = 'cuda'
+    gfov, gx, gy = (torch.cat(on_em[k]).to(dev) for k in ('fov', 'x', 'y'))
+    rkey = R['key']; o_r = np.argsort(rkey)
+    tr = lambda C: np.sqrt(np.trace(C, axis1=1, axis2=2)/2)
+    out = {}
+    for name, d in per_all.items():
+        D = {k: torch.cat(x).to(dev) for k, x in d.items()}
+        o = EP.solve_input(D['A_I'], D['A_L'], D['A_C'], D['A_pos'], D['A_lsig'])
+        clean = EP.clean_rows(D['A_I'], D['A_pos'], D['A_b'], D['A_onth'])
+        c, hist = EP.estimate_c(o, D['A_pt'], clean)
+        cal = dict(EP.DEFAULT_CAL, cmult=float(c))
+        with torch.no_grad():
+            so = EP.production_solve(o, D['A_pt'], cal)
+        r, s = so['r'], so['s_cal']
+        ex, ey, fp = EP.nearest_truth(D['A_b'], r, s, gfov, gx, gy)
+        np_ = lambda t: t.detach().float().cpu().numpy()
+        r, s, ex, ey, fp, p = np_(r), np_(s), np_(ex), np_(ey), np_(fp).astype(bool), np_(D['A_p'])
+        res = dict(c=float(c), n_rows=int(len(p)), n_clean=int(clean.sum()), c_hist=hist)
+        # (a) matched rows joined to the reference (truth, bounds)
+        gi = np_(D['A_gi']).astype(np.int64); sid = np_(D['A_sid']).astype(np.int64)
+        bl = np_(D['A_b']).astype(np.int64) - sid*a.batch
+        key = bl*10**7 + gi + sid*10**12
+        mt = gi >= 0
+        pos = np.clip(np.searchsorted(rkey[o_r], key[mt]), 0, len(o_r) - 1)
+        hit = rkey[o_r][pos] == key[mt]
+        im = np.nonzero(mt)[0][hit]; ir = o_r[pos[hit]]
+        e = r[im] - R['XYT_REF'][ir]
+        on = R['ONALL_REF'][ir].astype(bool); ok = np.isfinite(R['CB'][ir]).all((1, 2))
+        ws = R['Tt'][ir].sum((1, 2))
+        ptm = np_(D['A_pt'])[im]
+        wf = np.abs(ptm[..., 0]*e[:, None, 0] + ptm[..., 1]*e[:, None, 1]).max(1) > np.pi      # wrong fringe: |k . err| > pi in a frame
+        rows = []
+        for lo, hi in list(zip(edges[:-1], edges[1:])) + [(0, np.inf)]:
+            for lab, m0 in (('on_all', on & ok), ('all_matched', ok)):
+                m = m0 & (ws >= lo) & (ws < hi)
+                if m.sum() < 20:
+                    continue
+                rm = float(np.sqrt((e[m]**2).sum(1).mean()/2))
+                rows.append(dict(lo=float(lo), hi=None if np.isinf(hi) else float(hi), set=lab, n=int(m.sum()), rmse_nm=rm*a.px_nm,
+                                 bias_x_nm=float(e[m, 0].mean()*a.px_nm), bias_y_nm=float(e[m, 1].mean()*a.px_nm),
+                                 bound_nm=float(np.sqrt((tr(R['CB'][ir][m])**2).mean())*a.px_nm),
+                                 bound_det_nm=float(np.sqrt((tr(R['CBD'][ir][m])**2).mean())*a.px_nm),
+                                 eval_crlb_nm=float(np.sqrt((tr(R['CRXY'][ir][m])**2).mean())*a.px_nm) if 'CRXY' in R else None,
+                                 cal_z_rms=float(np.sqrt(((e[m]/s[im][m])**2).mean())), wrong_fringe=float(wf[m].mean()),
+                                 rmse_rf_nm=float(np.sqrt((e[m & ~wf]**2).sum(1).mean()/2)*a.px_nm) if (m & ~wf).any() else float('nan')))
+                rows[-1]['ratio_bound'] = rm*a.px_nm/rows[-1]['bound_nm']; rows[-1]['ratio_bound_det'] = rm*a.px_nm/rows[-1]['bound_det_nm']
+                rows[-1]['ratio_rf_bound_det'] = rows[-1]['rmse_rf_nm']/rows[-1]['bound_det_nm']
+        res['matched'] = rows
+        # (b) the Dexp tables' selection (all detections; oracle rows: matched only)
+        res['selection'] = {nm: EP.selection_stats(p, s, ex, ey, fp, a.px_nm, cut)
+                            for nm, cut in (('sig015px', EP.PX_SIGMA_CUT), ('sig12nm', EP.NM_CUT/a.px_nm), ('none', np.inf))}
+        res['selection_p_only'] = EP.selection_stats(p, np.zeros_like(s), ex, ey, fp, a.px_nm, np.inf)
+        res['matched_only_rows'] = name.startswith('oracle')
+        out[name] = res
+    return out
+
+
+def production_md(P, a):
+    L = ['## position: PRODUCTION solve (position_solve.widefield.solve_emitters; eval_position module doc)', '',
+         'bound = consistent bound (crlb_full + the simulator\'s brightness noise, unknowns x, y, B); bound+det = the same + the detector\'s '
+         'calibrated-sigma information (the solve\'s prior). cal_z_rms = rms of error / reported s_cal.', '',
+         'rf = right-fringe rows only (|k . err| <= pi in every frame); wrong fringe = the share of the others.', '',
+         '| model | c (fit) | clean rows | set | window photons | n | rmse nm | bias x / y nm | bound nm | ratio | bound+det nm | ratio+det | '
+         'wrong fringe | rmse rf nm | ratio rf +det | eval CRLB nm | cal_z_rms |',
+         '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+    f = lambda x: '-' if x is None else f'{x:.2f}'
+    for n, r in P.items():
+        for b in r['matched']:
+            lab = 'all' if b['lo'] == 0 and b['hi'] is None else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"
+            L.append(f"| {n} | {r['c']:.3f} | {r['n_clean']} | {b['set']} | {lab} | {b['n']} | {b['rmse_nm']:.2f} | {b['bias_x_nm']:+.2f} / {b['bias_y_nm']:+.2f} | "
+                     f"{b['bound_nm']:.2f} | {b['ratio_bound']:.2f} | {b['bound_det_nm']:.2f} | {b['ratio_bound_det']:.2f} | {b['wrong_fringe']:.3f} | "
+                     f"{b['rmse_rf_nm']:.2f} | {b['ratio_rf_bound_det']:.2f} | {f(b['eval_crlb_nm'])} | {b['cal_z_rms']:.2f} |")
+    L += ['', '### Dexp-table selection (p >= 0.63, max(s_cal) < cut; truth = nearest ON emitter of the window, FP = none within 3 own sigma)', '',
+          '| model | rows | cut | n kept | kept share | fp share | rms_tp nm | median sigma nm |', '|---|---|---|---|---|---|---|---|']
+    for n, r in P.items():
+        for cn, x in list(r['selection'].items()) + [('p only', r['selection_p_only'])]:
+            L.append(f"| {n}{' (matched rows only)' if r['matched_only_rows'] else ''} | {r['n_rows']} | {cn} | {x['n']} | {x['share']:.3f} | {x['fp']:.3f} | "
+                     f"{x['rms_tp_nm']:.2f} | {x['med_sig_nm']:.2f} |")
+    return L + ['', '(secondary, below: the simplified diff_simflux_xy solve of the earlier evals, "position solve" tables)', '']
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | hybrid_int | framewise_int | intensity_unet | fourpi')
@@ -422,7 +558,8 @@ def main(argv=None):
     ap.add_argument('--seed', type=int, default=990001); ap.add_argument('--p', type=float, default=0.5)
     ap.add_argument('--P', type=int, default=None, help='patch size of the reference truth / CRLB (default: the direct model\'s, else 17)')
     ap.add_argument('--bins', type=float, nargs='+', default=BINS)
-    ap.add_argument('--solve', action='store_true', help='TIRF: also the pattern-aware position solve of every model (position metrics)')
+    ap.add_argument('--solve', action='store_true', help='TIRF: position evaluation through the PRODUCTION solve (eval_position; all '
+                    'detections, GT-free brightness-noise fit, Dexp-table selection) + the simplified diff_simflux_xy solve as a secondary table')
     ap.add_argument('--solve_cov', default='marginal', help="direct_int covariance given to the solve: 'marginal' | 'conditional'")
     ap.add_argument('--solve_prior_sig', type=float, default=0.45); ap.add_argument('--solve_iters', type=int, default=4)
     ap.add_argument('--solve_cmult', type=float, default=0.0); ap.add_argument('--px_nm', type=float, default=108.33)
@@ -470,6 +607,8 @@ def main(argv=None):
             rs.record_psf = True
             rs.record_em = True          # hybrid_int truth maps (no extra random draws)
     ref, per, ng = {}, {n: {} for n, _ in models}, 0
+    per_all, on_em = {}, {}
+    gen_or = torch.Generator(device=dev); gen_or.manual_seed(a.seed + 7)
     for sc in S.scenes(a.batches, seed=a.seed):
         with torch.no_grad():
             v = TD.prepare(cfg, S, A, sc, a.p, cal)                      # reference: truth, CRLB, keys (direct-model detections)
@@ -497,14 +636,41 @@ def main(argv=None):
                 cxy = pattern_crlb_xy(v['pt'], v['pos_true'][:, 0], v['pos_true'][:, 1], v['It'][:, :, 0], torch.nan_to_num(crt, nan=1.0))
                 cxy[~okc] = float('nan')
                 rows['CRXY'] = cxy.cpu().numpy()
+                # consistent bounds (eval_position.consistent_bound): crlb_full + the simulator's brightness noise; + the detector
+                crf_ = tirf_extras.full[:, :, 0]
+                okf = torch.isfinite(crf_).all(1)
+                Kb = EP.bright_K(v['ang'].cpu(), sim_ang_sd(S, sc)[v['b'].cpu()], *sim_step_frame_sd(S))
+                args = (v['pt'].cpu(), v['pos_true'][:, 0].cpu(), v['pos_true'][:, 1].cpu(), v['It'][:, :, 0].cpu(),
+                        torch.nan_to_num(crf_, nan=1.0).cpu(), Kb)
+                cb = EP.consistent_bound(*args); cbd = EP.consistent_bound(*args, sp=v['lsig'].exp().cpu())
+                cb[~okf.cpu()] = float('nan'); cbd[~okf.cpu()] = float('nan')
+                rows['CB'] = cb.numpy(); rows['CBD'] = cbd.numpy(); rows['ONALL_REF'] = v['on_all'].cpu().numpy()
+                rows['XYT_REF'] = v['pos_true'].cpu().numpy(); rows['P_REF'] = v['p'].cpu().numpy()
+                fv, gx, gy = EP.window_on_emitters(S, sc)
+                for k_, x_ in (('fov', fv.cpu() + sid*a.batch), ('x', gx.cpu()), ('y', gy.cpu())):
+                    on_em.setdefault(k_, []).append(x_)
+                # oracle production-solve inputs (matched rows only): truth + N(0, crlb_full) and oracle_noneigh_bgmap, L = diag sd
+                if 'O_oracle_noneigh_bgmap' in extra:
+                    sdf = torch.nan_to_num(crf_, nan=1e6).clamp(min=1e-6).sqrt()
+                    It_ = v['It'][:, :, 0]
+                    Ib = It_ + torch.randn(It_.shape, device=It_.device, generator=gen_or)*sdf
+                    gi_ = v['gi'].long()
+                    ctx0 = dict(S=S, sc=sc, sid=sid, batch=a.batch)
+                    for nm_, I_ in (('oracle_truth_noise', Ib), ('oracle_noneigh_bgmap', oe['oracle_noneigh_bgmap'])):
+                        ar = all_rows(ctx0, I_, torch.diag_embed(sdf), torch.zeros(len(gi_), It_.shape[1], 2, device=It_.device),
+                                      v['pos_det'], v['lsig'], v['p'], v['b'], gi_)
+                        for k_, x_ in ar.items():
+                            per_all.setdefault(nm_, {}).setdefault(k_, []).append(x_)
             for k, x in rows.items():
                 ref.setdefault(k, []).append(x)
-            ctx = dict(S=S, A=A, sc=sc, p=a.p, cal=cal, v=v, solve=solve_cfg)
+            ctx = dict(S=S, A=A, sc=sc, p=a.p, cal=cal, v=v, solve=solve_cfg, sid=sid, batch=a.batch)
             for name, m in models:
                 o = m.run(ctx)
                 if o is None:
                     continue
                 o.pop('_L', None)
+                for k_ in [k_ for k_ in o if k_.startswith('A_')]:
+                    per_all.setdefault(name, {}).setdefault(k_, []).append(o.pop(k_))
                 o['key'] = o.pop('b')*10**7 + o.pop('gi') + sid*10**12
                 for k, x in o.items():
                     per[name].setdefault(k, []).append(x)
@@ -558,6 +724,8 @@ def main(argv=None):
                                    bins=[dict(lo=lo, hi=None if np.isinf(hi) else hi, **pstats((wsum >= lo) & (wsum < hi)))
                                          for lo, hi in zip(edges[:-1], edges[1:])])
         res['results'][n] = out
+    if solve and per_all:
+        res['production'] = production_eval(per_all, R, on_em, a, edges)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix('.json').write_text(json.dumps(res, indent=1))
@@ -597,6 +765,8 @@ def main(argv=None):
                 lab = 'all' if b['lo'] == 'all' else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"
                 lines.append(f'| {lab} | ' + ' | '.join(fmt(b.get(c)) for c in pc) + ' |')
             lines.append('')
+    if 'production' in res:
+        lines = production_md(res['production'], a) + lines
     out.with_suffix('.md').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
 
