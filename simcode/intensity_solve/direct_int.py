@@ -351,14 +351,23 @@ def centre_values(field, b, ctr):
     return field[b[:, None, None], torch.arange(T, device=field.device)[None, :, None], ch[None, None, :], cy[:, None, :], cx[:, None, :]]
 
 
-def detector_rows(A, frames, p_min, calibration=None):
-    """frozen DetectorNet (bf16 autocast on CUDA, as train_emitter.prepare_scene) -> calibrated detection rows at p >= p_min"""
+def detector_rows(A, frames, p_min, calibration=None, return_feats=False):
+    """frozen DetectorNet (bf16 autocast on CUDA, as train_emitter.prepare_scene) -> calibrated detection rows at p >= p_min.
+    return_feats: also the detector's shared per-frame U-Net features [B, T, C_s, H, W] (bf16 on CUDA, detached) of the same pass
+    (A.forward = to_global_coords(apply_output_scaling(head(unet_combiner(unet_shared(per-frame input))))), identical output)."""
     from .templates import calibrated_rows
     with torch.no_grad():
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=frames.is_cuda):
-            out = A(frames)
+            if return_feats:
+                B, T, H, W = frames.shape
+                sf = A.unet_shared(A.prepare_input(frames).reshape(B*T, 1, H, W))
+                out = A.to_global_coords(A.apply_output_scaling(A.head(A.unet_combiner(sf.reshape(B, -1, H, W)))))
+                feats = sf.reshape(B, T, -1, H, W).detach()
+            else:
+                out = A(frames)
         out = out.float()
-    return calibrated_rows(out, A, p_min, calibration)
+    r = calibrated_rows(out, A, p_min, calibration)
+    return (r, feats) if return_feats else r
 
 
 def window_bg(S, sc):

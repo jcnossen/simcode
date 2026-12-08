@@ -122,6 +122,14 @@ def tirf_oracle(S, sc, v):
     oth = (emp - own).clamp(min=0)
     est = dict(oracle_raw=_wls_flat(y, gs, var, valid), oracle_noneigh=_wls_flat(y - oth, gs, var, valid),
                oracle_noneigh_bgmap=_wls_flat(y - oth - bgp, gs, var, valid))
+    return est, crowding(S, sc, gi, v['pos_det'])
+
+
+def crowding(S, sc, gi, pos_det):
+    """crowding categories of matched labels gi (scene gt index) [n]: nn = distance (px) to the nearest other emitter lit in the window
+    (same FOV); d2 = distance of the detection pos_det [n, 2] to the nearest other lit label; on_all = ON (onf >= 0.999) in all window frames"""
+    g = sc['gt']
+    T = S.T; T0 = S.mid*T
     xt, yt, fov = g['x'], g['y'], g['fov'].long()
     lit = g['phot'][:, T0:T0 + T].sum(1) > 0
     n = len(gi)
@@ -132,11 +140,11 @@ def tirf_oracle(S, sc, v):
         big = torch.full((m, len(xt)), 1e9, device=gi.device)
         d = torch.where(ok, torch.hypot(xt[None, :] - xt[gs_][:, None], yt[None, :] - yt[gs_][:, None]), big); d[ar, gs_] = 1e9
         nn[sl] = d.min(1).values
-        d = torch.where(ok, torch.hypot(xt[None, :] - v['pos_det'][sl, 0][:, None], yt[None, :] - v['pos_det'][sl, 1][:, None]), big)
+        d = torch.where(ok, torch.hypot(xt[None, :] - pos_det[sl, 0][:, None], yt[None, :] - pos_det[sl, 1][:, None]), big)
         d[ar, gs_] = 1e9
         d2[sl] = d.min(1).values
     on_all = (g['onf'][gi][:, T0:T0 + T] >= 0.999).all(1)
-    return est, dict(nn=nn, d2=d2, on_all=on_all)
+    return dict(nn=nn, d2=d2, on_all=on_all)
 
 
 SPLITS = (('isolated_nn>8px', lambda C: C['NN'] > 8), ('nn>4px', lambda C: C['NN'] > 4), ('crowded_nn<=4px', lambda C: C['NN'] <= 4),
@@ -228,6 +236,26 @@ class HybridModel:
         if len(ie) < 1:
             return None
         fd, ho = self.net(u['frames'], u['rn2'], u['det'])
+        o = HI.matched_outputs(ho, u)
+        n = len(ie)
+        Lm = DI.marginal_chol(o)
+        z = DI.forward_subst(Lm, (u['Ni'][:, :, None] - o['I']).reshape(n, -1))
+        c = lambda t: t.detach().float().cpu().numpy()
+        out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['b']).astype(np.int64), E=c(o['I']), SIG=c(o['sig']), ZM=c((z**2).sum(1)))
+        if ctx.get('solve'):
+            out.update(solve_rows(ctx, o['I'][:, :, 0], Lm, u['pos_det'][:, 0], u['pos_det'][:, 1], u['b'], u['gi']))
+        return out
+
+
+class FramewiseModel(HybridModel):
+    """the framewise 3-map estimator (framewise_int): hybrid_int.prepare with the detector's per-frame features"""
+    def run(self, ctx):
+        from . import hybrid_int as HI
+        u = HI.prepare(ctx['S'], ctx['A'], ctx['sc'], ctx['p'], self.net.K, ctx['cal'], feats=True)
+        ie = u['ie']
+        if len(ie) < 1:
+            return None
+        fd, ho = self.net(u['frames'], u['rn2'], u['det'], u['S'])
         o = HI.matched_outputs(ho, u)
         n = len(ie)
         Lm = DI.marginal_chol(o)
@@ -387,7 +415,7 @@ def stats(E, Tt, D, sel):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | hybrid_int | intensity_unet | fourpi')
+    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | hybrid_int | framewise_int | intensity_unet | fourpi')
     ap.add_argument('--base'); ap.add_argument('--live'); ap.add_argument('--sigma_scale'); ap.add_argument('--calib')
     ap.add_argument('--batches', type=int, default=32); ap.add_argument('--batch', type=int, default=16)
     ap.add_argument('--size', type=int, default=64); ap.add_argument('--label_min', type=float)
@@ -426,6 +454,8 @@ def main(argv=None):
             models.append((name, DirectModel(path, dev)))
         elif kind == 'hybrid_int':
             models.append((name, HybridModel(path, dev)))
+        elif kind == 'framewise_int':
+            models.append((name, FramewiseModel(path, dev)))
         elif kind == 'intensity_unet':
             models.append((name, UNetModel(path, dev, calib)))
         elif kind == 'fourpi':

@@ -523,6 +523,9 @@ def build_intensity_net(arch, **kwargs):
     if arch == 'hybrid_int':
         from .hybrid_int import HybridIntNet
         return HybridIntNet(**kwargs)
+    if arch == 'framewise_int':
+        from .framewise_int import FramewiseIntNet
+        return FramewiseIntNet(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

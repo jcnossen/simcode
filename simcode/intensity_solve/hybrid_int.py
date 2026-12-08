@@ -177,15 +177,18 @@ def own_targets(sc, gi, ctr, K, T0, T):
     return phot[:, :, None, None]*torch.where(second[:, :, None, None], st1[:, None], st0[:, None])
 
 
-def prepare(S, A, sc, p_min, K=41, calibration=None):
+def prepare(S, A, sc, p_min, K=41, calibration=None, feats=False):
     """TIRF SimWindow scene (rs.record_psf, rs.record_em on) -> batch dict for HybridIntNet: frames, rn2, truth maps, all detections
-    at p >= p_min (matched: true own map, It, position truth; unmatched: zero own map)"""
+    at p >= p_min (matched: true own map, It, position truth; unmatched: zero own map). feats: also 'S' = the detector's shared
+    per-frame features [B, T, C_s, H, W] of the same detection pass (framewise_int)."""
     from .templates import match_rows
     lab = S.labels(sc)
     frames = S.window_frames(sc)
     B, T, H, W = frames.shape
     dev = frames.device
-    r = DI.detector_rows(A, frames, p_min, calibration)
+    r = DI.detector_rows(A, frames, p_min, calibration, return_feats=feats)
+    if feats:
+        r, Sf = r
     ie, ig = match_rows(r, lab)
     ie = torch.as_tensor(ie, device=dev, dtype=torch.long); ig = torch.as_tensor(ig, device=dev, dtype=torch.long)
     n = len(r['p'])
@@ -206,9 +209,12 @@ def prepare(S, A, sc, p_min, K=41, calibration=None):
     det = dict(b=b, ctr=ctr, off=off, lsig=torch.log(torch.stack([r['sx'], r['sy']], 1).float().clamp(min=1e-4)), p=r['p'].float(),
                splat=splat_map(B, H, W, b, ctr, r['p']))
     Ni = lab['Ni'][ig].float()
-    return dict(frames=frames, rn2=rn2, bg_t=bg, em_t=em, det=det, own_t=own, ie=ie, gi=gi, It=own[ie].sum((-1, -2))[:, :, None],
-                Ni=Ni, matched=matched, pos_true=torch.stack([lab['x'][ig], lab['y'][ig]], 1).float(),
-                pos_det=torch.stack([x, y], 1)[ie], lsig=det['lsig'][ie], b=b[ie], n_det=n, n_gt=len(lab['x']))
+    out = dict(frames=frames, rn2=rn2, bg_t=bg, em_t=em, det=det, own_t=own, ie=ie, gi=gi, It=own[ie].sum((-1, -2))[:, :, None],
+               Ni=Ni, matched=matched, pos_true=torch.stack([lab['x'][ig], lab['y'][ig]], 1).float(),
+               pos_det=torch.stack([x, y], 1)[ie], lsig=det['lsig'][ie], b=b[ie], n_det=n, n_gt=len(lab['x']))
+    if feats:
+        out['S'] = Sf
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ loss
