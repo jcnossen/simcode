@@ -151,6 +151,9 @@ class AcquisitionSim:
         # emitters not on in the rendered frames), and gt['psf_img1'] for the second pattern angle of a per-angle PSF (else = psf_img):
         # the noiseless own image in frame t = gt['phot'][:, t] x that frame's stamp (direct intensity estimator CRLB)
         self.record_psf = False
+        # record_em (opt-in, no extra random draws): scene() also returns 'em' [nb, T_r, H, W], the noiseless all-emitter light of the
+        # rendered frames (photoelectrons; the noiseless frame is em + bg)
+        self.record_em = False
         self.zmin, self.zmax = self.sim.zmin, self.sim.zmax; self.focus = self.sim.focus
         # per-pixel read noise: the calibration's camera maps when it has them (2026-11-15, as its gain / offset), else the preset's
         self.rn_map = (self.sim.rn_map.float() if self.sim.rn_map is not None
@@ -726,6 +729,7 @@ class AcquisitionSim:
                                  fast_scatter=bool(getattr(self, 'fast_scatter', False)))
         off = margin + hr + 1
         img = img[:, :, off:off + H, off:off + W]
+        em_img = img if getattr(self, 'record_em', False) else None
         bgt, bst = self.background(nb, steps_r, mode=bgmode, **bgkw)
         mu = img + bgt
         Hm, Wm = self.rn_map.shape
@@ -751,4 +755,6 @@ class AcquisitionSim:
                    rn=rn, bg=bgt, bg_static=bst, steps=steps, gt=gt, nb=nb)
         if fr_sl is not None:
             out['render_slice'] = fr_sl
+        if em_img is not None:          # record_em (opt-in, no extra draws): noiseless light of ALL emitters [nb, T_r, H, W] (e-), mu = em + bg
+            out['em'] = em_img
         return out

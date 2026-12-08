@@ -248,7 +248,7 @@ def _global_sum(x):
     return x
 
 
-def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True, norm='est', floor=0.1):
+def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True, norm='est', floor=0.1, return_slopes=False):
     """fraction-slope term (train_emitter.loss_fn's anchor, per bin of the true window photons): in each bin [bins[i], bins[i + 1])
     (last bin open) the OLS slope of the estimated on the true per-token fractions (tokens k = frames x channels) over ALL emitters of
     the bin: the selection depends on the truth only (an estimate-dependent filter such as train_emitter's 'estimated sum > 0.2 x
@@ -283,8 +283,28 @@ def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True, norm='est', 
     var = Stt - St*St/N.clamp(min=1.)
     slope = cov/var.clamp(min=1e-9)
     ok = (ne.detach() >= min_count) & (var.detach() > 1e-9)
+    if return_slopes:          # differentiable per-bin slopes and the valid-bin mask (adaptive per-bin weights)
+        return slope, ok
     term = ((slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
     return term, torch.where(ok, slope, torch.full_like(slope, float('nan'))).detach()
+
+
+class AdaptiveSlope:
+    """constraint-style per-bin weights of the slope term: loss = sum_b lam_b (slope_b - 1)^2 over the valid bins; after each step
+    lam_b <- clamp(lam_b + eta (|slope_b - 1| - tol), lam_min, lam_max) (dual ascent: rises while the bin is outside the tolerance,
+    relaxes inside). lam is a tensor the caller keeps (e.g. a model buffer: saved / resumed with the weights; identical on all DDP
+    ranks because the slopes are global)."""
+    def __init__(self, tol=0.02, eta=1.0, lam_min=0.0, lam_max=100.0):
+        self.tol, self.eta, self.lam_min, self.lam_max = float(tol), float(eta), float(lam_min), float(lam_max)
+
+    def loss(self, lam, slope, ok):
+        return (lam.detach().clone()*(slope - 1.)**2*ok).sum()          # clone: update() changes lam in place before backward
+
+    @torch.no_grad()
+    def update(self, lam, slope, ok):
+        step = self.eta*((slope.detach() - 1.).abs() - self.tol)
+        lam.copy_(torch.where(ok, (lam + step).clamp(self.lam_min, self.lam_max), lam))
+        return lam
 
 
 # ------------------------------------------------------------------------------------------------ data (TIRF-SIM / 4Pi scenes)
