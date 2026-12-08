@@ -316,8 +316,9 @@ class FramewiseIntensityTask(HybridIntensityTask):
                     res['pos_ratio_bound_det'] = float(np.sqrt((e[okb]**2).sum(1).mean()/2)*px_nm / bd)
             if self.stage == 'solve' and use.sum() >= 2:
                 res['val_pos_loss'] = float(0.5*((e[use]/s_c[use])**2).sum(1).mean())
+                res['val_pos_nll'] = float((0.5*(e[use]/s_c[use])**2 + np.log(s_c[use])).sum(1).mean())
                 res['val_stage1'] = res['val_nll']
-                res['val_nll'] = res['val_pos_loss'] + float(self.cfg.get('w_anchor', 0.5))*res['val_stage1']
+                res['val_nll'] = res['val_pos_nll'] + float(self.cfg.get('w_anchor', 0.5))*res['val_stage1']
         # safety rule (on the training net's validation; pre_rms persisted as a model buffer so resume keeps it)
         cfg = self.cfg
         if net is ctl:
