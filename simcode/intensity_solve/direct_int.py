@@ -236,6 +236,48 @@ def dint_loss(o, It, bgt, pos, w_bg=1.0, red=None):
                       C_rel=float((o['Cpl'].detach()/o['A'][:, None, None]).pow(2).mean().sqrt()), zp_rms=float(zp.detach().pow(2).mean().sqrt()))
 
 
+SLOPE_BINS = (150., 400., 700., 1000., 1500.)
+
+
+def _global_sum(x):
+    """sum over the DDP ranks, differentiable (identity without an initialised process group)"""
+    import torch.distributed as dist
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        from torch.distributed.nn.functional import all_reduce
+        return all_reduce(x)
+    return x
+
+
+def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True):
+    """fraction-slope term (as train_emitter.loss_fn's anchor, per bin of the true window photons): in each bin [bins[i], bins[i + 1])
+    (last bin open) the OLS slope of the estimated on the true per-token fractions I_k / sum_k I_k (tokens k = frames x channels) over
+    the emitters with true window photons > 50 and estimated window sum > 0.2 x the truth (train_emitter's rule); term = mean over the
+    bins with >= min_count emitters (counted over all DDP ranks when reduce) of (slope - 1)^2. The OLS sums are global over the ranks
+    (differentiable all_reduce). I, It [n, ...] -> term (scalar tensor), slopes [len(bins)] (nan: bin below min_count)"""
+    n = I.shape[0]
+    e = I.reshape(n, -1).float(); t = It.reshape(n, -1).float()
+    K = e.shape[1]
+    ws, wt = e.sum(1), t.sum(1)
+    good = (wt > 50.) & (ws > 0.2*wt)
+    fe = e/ws.clamp(min=1e-6)[:, None]; ft = t/wt.clamp(min=1e-6)[:, None]
+    edges = list(bins) + [float('inf')]
+    rows = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (good & (wt >= lo) & (wt < hi)).float()[:, None]
+        mt = m.expand(n, K)
+        rows.append(torch.stack([mt.sum(), (mt*ft).sum(), (mt*fe).sum(), (mt*ft*fe).sum(), (mt*ft*ft).sum(), m.sum()]))
+    Sx = torch.stack(rows)                                                    # [nbin, 6]
+    if reduce:
+        Sx = _global_sum(Sx)
+    N, St, Se, Ste, Stt, ne = Sx.unbind(1)
+    cov = Ste - St*Se/N.clamp(min=1.)
+    var = Stt - St*St/N.clamp(min=1.)
+    slope = cov/var.clamp(min=1e-9)
+    ok = (ne.detach() >= min_count) & (var.detach() > 1e-9)
+    term = ((slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
+    return term, torch.where(ok, slope, torch.full_like(slope, float('nan'))).detach()
+
+
 # ------------------------------------------------------------------------------------------------ data (TIRF-SIM / 4Pi scenes)
 def gather_patches(field, b, ctr, P):
     """field [B, T', C', H, W] (T' / C' = 1 broadcast), b [n], ctr [n, C, 2] (long x, y) -> [n, T', C, P, P] (zero outside), valid

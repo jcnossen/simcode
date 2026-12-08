@@ -16,6 +16,7 @@ Config keys: live, base, sigma_scale, seed, batch, val_batch, val_batches, size,
 kwargs; T, C, d from the modality}, steps, lr, min_lr, lr_schedule ('cosine' default | 'legacy'), warmup, weight_decay, grad_clip,
 ema_decay, w_bg, p_min_train, p_val, max_det (cap on training detections per step, default 3000),
 keep_checkpoints (default true: numbered weight copies in ckpts/ every save_every steps),
+w_slope (0: off) x binned fraction-slope term (direct_int.binned_slope; slope_bins of the true window photons, last open; slope_min_count),
 stage 'intensity' (default) | 'solve' (stage 2, TIRF: + the pattern-aware position solve loss, direct_solve module doc), init_from (stage-1
 weights), w_anchor (0.2: weight of the stage-1 loss in stage 2), solve_cov ('marginal' | 'conditional'), solve_prior_sig (0.45 px),
 solve_iters (4), solve_cmult (0), px_nm (108.33), val_solve (position metrics in validation; default: stage == 'solve'), log_every, ckpt_every, save_every, out, resume, title.
@@ -39,7 +40,8 @@ DEFAULTS = dict(seed=20261208, batch=32, val_batches=16, size=64, halo=0, label_
                 steps=20000, lr=5e-4, lr_schedule='cosine', warmup=500, weight_decay=1e-4, grad_clip=1.0, ema_decay=0.995, w_bg=1.0,
                 p_min_train=0.3, p_val=0.5, log_every=500, ckpt_every=500, save_every=2000, resume=True, sigma_scale=None,
                 prefetch_workers=0, max_det=3000, stage='intensity', init_from=None, w_anchor=0.2, solve_cov='marginal',
-                solve_prior_sig=0.45, solve_iters=4, solve_cmult=0.0, px_nm=108.33, val_solve=None)
+                solve_prior_sig=0.45, solve_iters=4, solve_cmult=0.0, px_nm=108.33, val_solve=None,
+                w_slope=0.0, slope_bins=list(DI.SLOPE_BINS), slope_min_count=32)
 
 
 def is_fourpi(cfg):
@@ -164,6 +166,11 @@ class DirectIntensityTask:
             return sum(p.sum()*0.0 for p in raw_net.parameters()), dict(nll=float('nan'))
         o = net(DI.net_inputs(v))
         loss, parts = DI.dint_loss(o, v['It'], v['bgt'], (v['pos_true'], v['pos_det'], v['lsig']), self.w_bg)
+        ws = float(cfg.get('w_slope', 0.0))
+        if ws > 0:
+            st, sl = DI.binned_slope(o['I'], v['It'], cfg.get('slope_bins', DI.SLOPE_BINS), int(cfg.get('slope_min_count', 32)))
+            loss = loss + ws*st
+            parts = dict(parts, slope_term=float(st.detach()), **{f'slope_b{i}': float(x) for i, x in enumerate(sl.tolist())})
         if self.stage == 'solve':
             from .direct_solve import solve_loss
             ls, ps = solve_loss(o, v, cfg)
@@ -207,6 +214,12 @@ class DirectIntensityTask:
         cat = {k: np.concatenate(x) for k, x in acc.items()}
         ang, phi = cat.pop('ANG', None), cat.pop('PHI', None)
         res.update(summarise(**cat))
+        st, sl = DI.binned_slope(torch.as_tensor(cat['E']), torch.as_tensor(cat['Tt']), self.cfg.get('slope_bins', DI.SLOPE_BINS),
+                                 int(self.cfg.get('slope_min_count', 32)), reduce=False)
+        res['slope_term'] = float(st)
+        res.update({f'slope_b{i}': float(x) for i, x in enumerate(sl.tolist())})
+        res['val_nll_no_slope'] = res['val_nll']
+        res['val_nll'] = res['val_nll'] + float(self.cfg.get('w_slope', 0.0))*res['slope_term']      # = the training loss
         if ang is not None:            # SIM modulation depth from the estimated vs the true intensities (eval_direct.sim_depth_phase)
             from .eval_direct import sim_depth_phase
             me, _, ne = sim_depth_phase(cat['E'][:, :, 0], ang, phi)
@@ -239,7 +252,8 @@ class DirectIntensityTask:
         g = lambda k: ev_best.get(k, float('nan'))
         return (f'step {step:6d} ({dt:.3f}s) lr={lr:.1e} tr={tr_nll:.3f} val={ev_best["val_nll"]:.3f} '
                 f'(raw={ev_raw["val_nll"]:.3f} ema={ev_ema["val_nll"]:.3f}) sum_rms={g("sum_rel_rmse"):.3f} I_bias={g("I_rel_bias"):+.3f} '
-                f'mahal={g("mahal2_dof"):.3f} bg_z={g("bg_z_rms"):.3f} fslope={g("fraction_slope"):.3f} depth_bias={g("depth_bias"):+.3f}'
+                f'mahal={g("mahal2_dof"):.3f} bg_z={g("bg_z_rms"):.3f} fslope={g("fraction_slope"):.3f} depth_bias={g("depth_bias"):+.3f} '
+                f'slope_bins=[{",".join(f"{g(k):.2f}" for k in sorted(k for k in ev_best if k.startswith("slope_b")))}] sterm={g("slope_term"):.4f}'
                 + (f' | xy_rmse={g("pos_xy_rmse_nm"):.2f}nm m2/2={g("pos_mahal2_half"):.3f} wrong_fringe={g("pos_wrong_fringe_share"):.3f} '
                    f'clamped={g("pos_clamped_share"):.3f}' if self.val_solve else ''))
 
