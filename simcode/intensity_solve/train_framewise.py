@@ -17,7 +17,8 @@ second label within 1.5 px of the detection) and the controller state.
 
 Config keys: those of train_hybrid (model = FramewiseIntNet kwargs) + slope_mode ('slow' | 'fixed'), w_slope (0.8), slope_start (2000),
 slope_ramp (2000), slope_gain (0.01), slope_every (10), slope_ema_beta (0.99), slope_tol (0.03), slope_lam_min (0.2), slope_lam_max (5),
-freeze_lt02 (0.03), freeze_rms_rise (0.15).
+freeze_lt02 (0.03), freeze_rms_rise (0.15), map_norm ('sum': own / others map terms summed over the support pixels
+per frame; 'mean': per pixel as tirf_h1).
 """
 import argparse
 import json
@@ -39,7 +40,7 @@ DEFAULTS = dict(seed=20261208, batch=16, val_batch=16, val_batches=12, size=64, 
                 ema_decay=0.995, p_min_train=0.3, p_val=0.5, log_every=250, ckpt_every=500, save_every=2000, resume=True,
                 sigma_scale=None, prefetch_workers=0, weights={}, slope_mode='slow', w_slope=0.8, slope_start=2000, slope_ramp=2000,
                 slope_gain=0.01, slope_every=10, slope_ema_beta=0.99, slope_tol=0.03, slope_lam_min=0.2, slope_lam_max=5.0,
-                freeze_lt02=0.03, freeze_rms_rise=0.15, slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
+                freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
                 slope_floor=0.1, keep_checkpoints=True)
 
 
@@ -106,7 +107,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
     def step_loss(self, net, raw_net, v, cfg):
         step = int(v.get('step', 0)); self.cur_step = step
         fd, ho = net(v['frames'], v['rn2'], v['det'], v['S'])
-        loss, parts = HI.hybrid_loss(fd, ho, v, self.w, None, None, self.slope_cfg)
+        loss, parts = HI.hybrid_loss(fd, ho, v, self.w, None, None, self.slope_cfg, map_norm=cfg['map_norm'])
         if len(v['ie']) >= 2:
             o = HI.matched_outputs(ho, v)
             sc = self.slope_cfg
@@ -142,7 +143,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
         for v in val_data:
             fd, ho = net(v['frames'], v['rn2'], v['det'], v['S'])
             ie = v['ie']
-            _, pp = HI.hybrid_loss(fd, ho, v, self.w, None, None, dict(self.slope_cfg, reduce=False))
+            _, pp = HI.hybrid_loss(fd, ho, v, self.w, None, None, dict(self.slope_cfg, reduce=False), map_norm=self.cfg['map_norm'])
             parts.append(dict(pp, n=len(ie)))
             var = HI.pixel_var(v)
             mp['bg'].append(((fd['bg'] - v['bg_t'])**2/var).mean().item())

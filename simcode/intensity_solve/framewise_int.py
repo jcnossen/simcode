@@ -18,24 +18,41 @@ Outputs and loss: the hybrid_int interfaces (fd = bg, em, s; ho = own, I, L, Cpl
 """
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 import torch.nn.functional as F
 
 from . import direct_int as DI
 from .hybrid_int import UNet
 
 
+def gather_cl(field, b, ctr, K):
+    """field [B, C, H, W], b [n], ctr [n, 2] (long x, y) -> patches [n, C, K, K] centred on ctr (zero outside the image), valid
+    [n, K, K]. Channels-last row gather: the backward is an index_add of C-vectors (fast with many overlapping patches)."""
+    B, C, H, W = field.shape
+    h = K//2
+    fl = F.pad(field, (h, h, h, h)).permute(0, 2, 3, 1).reshape(-1, C)            # [B (H + 2h) (W + 2h), C]
+    Wp = W + 2*h
+    o = torch.arange(K, device=b.device)
+    yy = ctr[:, 1, None] + o[None]; xx = ctr[:, 0, None] + o[None]               # padded coordinates of the window rows / cols [n, K]
+    valid = (((yy - h) >= 0) & ((yy - h) < H))[:, :, None] & (((xx - h) >= 0) & ((xx - h) < W))[:, None, :]
+    yy = yy.clamp(0, H + 2*h - 1); xx = xx.clamp(0, Wp - 1)
+    idx = (b[:, None, None]*(H + 2*h) + yy[:, :, None])*Wp + xx[:, None, :]       # [n, K, K]
+    return fl[idx].permute(0, 3, 1, 2), valid
+
+
 class FramewiseIntNet(nn.Module):
     arch = 'framewise_int'
 
     def __init__(self, T=6, K=41, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=32, d=2, own_mode='free', A_floor=50., bf16=True,
-                 cov_hidden=128):
+                 cov_hidden=128, chunk=256):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
+        self.chunk = int(chunk)
         self.T, self.K, self.cs, self.cf, self.hc, self.d, self.own_mode, self.A_floor, self.bf16 = \
             int(T), int(K), int(cs), int(cf), int(hc), int(d), own_mode, float(A_floor), bool(bf16)
         self.kw = dict(T=T, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d, own_mode=own_mode, A_floor=A_floor, bf16=bf16,
-                       cov_hidden=cov_hidden)
+                       cov_hidden=cov_hidden, chunk=chunk)
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
@@ -82,30 +99,54 @@ class FramewiseIntNet(nn.Module):
         s2 = (s**2)[:, None, None, None]
         return dict(bg=F.softplus(z[:, :, 0])*s2, em=F.softplus(z[:, :, 1])*s2, F=Fw.float(), P=P.float().reshape(B, T, self.cp, H, W), s=s)
 
+    def _own_logits(self, Fall, b, ctr, off, p, s):
+        """per-detection per-frame head on a chunk of detections. Fall [B, cf + T cp + 2 T + 1, H, W]: F, P_t, bg_t / s^2, em_t / s^2,
+        splat (channels-last row gather: the backward is a row index_add, not a per-element scatter) -> logits q [m, T, K, K] (float32),
+        support-pooled features [m, hc]"""
+        T, K, cf, cp = self.T, self.K, self.cf, self.cp
+        m = len(b)
+        g, valid = gather_cl(Fall, b, ctr, K)                                      # [m, C, K, K], [m, K, K]
+        Fp = g[:, :cf]
+        Pp = g[:, cf:cf + T*cp].reshape(m, T, cp, K, K)
+        bgp = g[:, cf + T*cp:cf + T*cp + T]; emp = g[:, cf + T*cp + T:cf + T*cp + 2*T]
+        spl = g[:, -1]
+        h = K//2
+        spl = spl.clone(); spl[:, h, h] = (spl[:, h, h] - p).clamp(min=0)          # the others only
+        o = torch.arange(K, device=b.device, dtype=torch.float32) - h
+        dx = ((o[None, None, :] - off[:, 0, None, None])/h).expand(m, K, K)
+        dy = ((o[None, :, None] - off[:, 1, None, None])/h).expand(m, K, K)
+        vm = valid.float()
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and b.is_cuda):
+            shared = torch.cat([Fp, dx[:, None], dy[:, None], spl[:, None], vm[:, None]], 1)   # [m, cf + 4, K, K]
+            x = torch.cat([shared[:, None].expand(m, T, *shared.shape[1:]), Pp, bgp[:, :, None], emp[:, :, None]], 2)
+            x = x.reshape(m*T, -1, K, K)
+            g1 = F.gelu(self.h1(x)); g2 = F.gelu(self.h2(g1)); q = self.h3(g2)
+        q = q.float().reshape(m, T, K, K)
+        g2 = g2.float().reshape(m, T, self.hc, K, K).mean(1)
+        pooled = (g2*vm[:, None]).sum((-1, -2))/vm.sum((-1, -2)).clamp(min=1)[:, None]
+        return q, pooled
+
     def heads(self, fd, det):
         """per detection (det: b, ctr [n, 2], off [n, 2], lsig, p, splat [B, H, W]) -> own [n, T, K, K], I [n, T, 1], L, Cpl, sig, A, valid, em_s"""
         T, K = self.T, self.K
         b, ctr, off = det['b'], det['ctr'][:, None], det['off']
         n = len(b)
         s2 = (fd['s']**2)[b][:, None, None, None]
-        Fp, valid = DI.gather_patches(fd['F'][:, :, None], b, ctr, K)               # [n, cf, 1, K, K]
-        Pp = DI.gather_patches(fd['P'].reshape(fd['P'].shape[0], T*self.cp, *fd['P'].shape[-2:])[:, :, None], b, ctr, K)[0][:, :, 0]
-        Pp = Pp.reshape(n, T, self.cp, K, K)
-        bgp = DI.gather_patches(fd['bg'][:, :, None], b, ctr, K)[0][:, :, 0]         # [n, T, K, K]
-        emp = DI.gather_patches(fd['em'][:, :, None], b, ctr, K)[0][:, :, 0]
-        spl = DI.gather_patches(det['splat'][:, None, None], b, ctr, K)[0][:, 0, 0]
-        h = K//2
-        spl = spl.clone(); spl[:, h, h] = (spl[:, h, h] - det['p']).clamp(min=0)    # the others only
-        o = torch.arange(K, device=b.device, dtype=torch.float32) - h
-        dx = ((o[None, None, :] - off[:, 0, None, None])/h).expand(n, K, K)
-        dy = ((o[None, :, None] - off[:, 1, None, None])/h).expand(n, K, K)
-        vm = valid[:, 0].float()
-        shared = torch.cat([Fp[:, :, 0], dx[:, None], dy[:, None], spl[:, None], vm[:, None]], 1)       # [n, cf + 4, K, K]
-        x = torch.cat([shared[:, None].expand(n, T, *shared.shape[1:]), Pp, (bgp/s2)[:, :, None], (emp/s2)[:, :, None]], 2)
-        x = x.reshape(n*T, -1, K, K)
-        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and x.is_cuda):
-            g1 = F.gelu(self.h1(x)); g2 = F.gelu(self.h2(g1)); q = self.h3(g2)
-        q = q.float().reshape(n, T, K, K); g2 = g2.float().reshape(n, T, self.hc, K, K)
+        emp, valid = gather_cl(fd['em'], b, ctr[:, 0], K)                            # [n, T, K, K], [n, K, K]
+        vm = valid.float()
+        Bf = fd['F'].shape[0]
+        s2f = (fd['s']**2)[:, None, None, None]
+        Fall = torch.cat([fd['F'], fd['P'].reshape(Bf, T*self.cp, *fd['F'].shape[-2:]), fd['bg']/s2f, fd['em']/s2f, det['splat'][:, None]], 1)
+        Fall = Fall.to(torch.bfloat16) if (self.bf16 and Fall.is_cuda) else Fall
+        qs, ps = [], []
+        ck = self.training and torch.is_grad_enabled()
+        for i0 in range(0, n, self.chunk):       # chunks of detections, recomputed in the backward (activation memory ~ chunk, not n)
+            sl = slice(i0, i0 + self.chunk)
+            args = (Fall, b[sl], ctr[sl, 0], off[sl], det['p'][sl], fd['s'])
+            q_, p_ = torch.utils.checkpoint.checkpoint(self._own_logits, *args, use_reentrant=False) if ck else self._own_logits(*args)
+            qs.append(q_); ps.append(p_)
+        q = torch.cat(qs) if qs else emp[:, :, :, :]*0.
+        pooled = torch.cat(ps) if ps else emp.new_zeros(0, self.hc)
         if self.own_mode == 'gate':
             own = emp*torch.sigmoid(q)
         else:
@@ -113,7 +154,6 @@ class FramewiseIntNet(nn.Module):
         own = own*vm[:, None]
         I = own.sum((-1, -2))                                                          # [n, T]
         A = (I.detach().mean(1)).clamp(min=self.A_floor)
-        pooled = (g2.mean(1)*vm[:, None]).sum((-1, -2))/vm.sum((-1, -2)).clamp(min=1)[:, None]
         feat = torch.cat([pooled, torch.log(I.detach().clamp(min=1.)/A[:, None]), torch.log(A/100.)[:, None], det['lsig'].float(),
                           det['p'].float()[:, None], off.float()], 1)
         qh = self.cov(feat)
@@ -125,7 +165,7 @@ class FramewiseIntNet(nn.Module):
         L = A[:, None, None]*Dg[:, :, None]*N
         Cpl = A[:, None, None]*qh[:, T + self.n_off:].reshape(n, T, self.d)
         sig = torch.sqrt((L*L).sum(-1) + (Cpl*Cpl).sum(-1))
-        return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid[:, 0], em_s=emp)
+        return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid, em_s=emp)
 
     def forward(self, frames, rn2, det, Sf):
         fd = self.field(frames, rn2, Sf)

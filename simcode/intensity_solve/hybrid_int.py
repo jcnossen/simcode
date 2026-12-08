@@ -223,9 +223,11 @@ def pixel_var(v, floor=1.0):
     return v['bg_t'] + v['em_t'] + v['rn2'][:, None] + floor
 
 
-def map_terms(fd, ho, v, floor=1.0):
+def map_terms(fd, ho, v, floor=1.0, norm='mean'):
     """per-pixel supervised terms (0.5 residual^2 / expected variance, mean per pixel): full-field bg and em, own and others on the
-    in-FOV support pixels (mean per detection, then over detections; others on the matched detections only)"""
+    in-FOV support pixels (mean per detection, then over detections; others on the matched detections only).
+    norm 'sum': own and others summed over the support pixels per frame (mean over frames and detections) instead of the mean per
+    pixel (the own light sits on ~25 of the K^2 pixels: the mean dilutes its per-frame signal ~K^2/25 x)"""
     var = pixel_var(v, floor)
     l_bg = 0.5*((fd['bg'] - v['bg_t'])**2/var).mean()
     l_em = 0.5*((fd['em'] - v['em_t'])**2/var).mean()
@@ -235,7 +237,7 @@ def map_terms(fd, ho, v, floor=1.0):
     vs = torch.where(vs > 0, vs, torch.full_like(vs, floor + 1.))
     vm = ho['valid'].float()[:, None]
     T = ho['own'].shape[1]
-    npx = (vm.sum((1, 2, 3))*T).clamp(min=1)                                     # in-FOV support pixels x frames
+    npx = (vm.sum((1, 2, 3))*T).clamp(min=1) if norm == 'mean' else torch.full_like(vm[:, 0, 0, 0], float(T))   # pixels x frames | frames
     l_own = (0.5*(ho['own'] - v['own_t'])**2/vs*vm).sum((1, 2, 3))/npx
     l_own = l_own.mean() if len(l_own) else ho['own'].sum()*0.
     ie = v['ie']
@@ -261,9 +263,10 @@ def matched_outputs(ho, v):
     return {k: ho[k][ie] for k in ('I', 'L', 'Cpl', 'sig', 'A')}
 
 
-def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None):
-    """total loss and parts. w: dict of weights bg, em, own, oth, pix, nll, slope (fixed-weight slope mode when adaptive is None)"""
-    mt = map_terms(fd, ho, v)
+def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None, map_norm='mean'):
+    """total loss and parts. w: dict of weights bg, em, own, oth, pix, nll, slope (fixed-weight slope mode when adaptive is None);
+    map_norm: map_terms norm of the own / others terms"""
+    mt = map_terms(fd, ho, v, norm=map_norm)
     lp = pixel_nll(fd, v)
     o = matched_outputs(ho, v)
     T = o['I'].shape[1]
