@@ -14,7 +14,8 @@ bias / rms of I and of the window sum, Mahalanobis^2 / dof, bg bias / rms / z rm
 
 Config keys: live, base, sigma_scale, seed, batch, val_batch, val_batches, size, halo, label_min, photon_label, model {DirectIntNet
 kwargs; T, C, d from the modality}, steps, lr, min_lr, lr_schedule ('cosine' default | 'legacy'), warmup, weight_decay, grad_clip,
-ema_decay, w_bg, p_min_train, p_val, max_det (cap on training detections per step, default 3000), log_every, ckpt_every, save_every, out, resume, title.
+ema_decay, w_bg, p_min_train, p_val, max_det (cap on training detections per step, default 3000),
+keep_checkpoints (default true: numbered weight copies in ckpts/ every save_every steps), log_every, ckpt_every, save_every, out, resume, title.
 Outputs (train_loop): direct_int.pt / direct_int_ema.pt / direct_int_best.pt (+ .json meta, loadable with
 emitter_net.load_intensity_net), last.ckpt, train.log, tb/.
 """
@@ -114,6 +115,7 @@ class DirectIntensityTask:
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
         self.mk = model_kwargs(cfg)
         self.w_bg = float(cfg['w_bg'])
+        self.keep = bool(cfg.get('keep_checkpoints', True))
         net = DI.DirectIntNet(**self.mk).to(dev)
         meta = dict(arch='direct_int', model=net.kwargs(), base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
                     modality='fourpi' if is_fourpi(cfg) else 'tirf', p_val=cfg['p_val'], photon_label=cfg['photon_label'],
@@ -168,6 +170,10 @@ class DirectIntensityTask:
 
     def save_weights(self, path, net, meta):
         save_intensity_net(path, net, meta)
+        if self.keep and meta.get('step') is not None and Path(path).name in (f'{self.weight_stem}.pt', f'{self.weight_stem}_ema.pt'):
+            # numbered copies (every save_every steps): ckpts/direct_int[_ema]_step{N}.pt (+ .json)
+            p = Path(path)
+            save_intensity_net(p.parent/'ckpts'/f'{p.stem}_step{int(meta["step"])}.pt', net, meta)
 
     def format_eval(self, step, dt, lr, tr_nll, ev_best, ev_raw, ev_ema):
         g = lambda k: ev_best.get(k, float('nan'))
