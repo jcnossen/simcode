@@ -568,6 +568,31 @@ class AcquisitionSim:
         self._packed_bank = bank
         return bank
 
+    def _packed_eval(self, pos, member):
+        """the packed bank's PSF stamps of positions pos [..., 3] for bank members member (broadcast) = bank.evaluate(pos, member),
+        bit for bit; with fast_spline (default True) through simulate.spline_eval (strided knot-window gather, ~1.5x faster on
+        the S = 4 TIRF banks), the member -> knot-volume map and the default-response volumes built once and cached."""
+        bank, _ = self._packed_bank
+        if not getattr(self, 'fast_spline', True):
+            return bank.evaluate(pos, member)
+        fe = getattr(self, '_fast_eval', None)
+        if fe is None:
+            from .spline_eval import supported
+            spl = bank.spline
+            if not supported(spl):
+                fe = False
+            elif all(m.spline_index.numel() == 1 for m in bank.members):
+                fe = (spl, spl.knots.contiguous(), bank.starts + torch.stack([m.spline_index.reshape(()) for m in bank.members]))
+            else:          # = IndexedSplines.evaluate's bank of default-response volumes (constant: built once)
+                vol = torch.stack([m.default_volume(spl.knots[sl]) for m, sl in zip(bank.members, bank.slices)]).contiguous()
+                fe = (spl, vol, torch.arange(len(bank.members), device=spl.knots.device))
+            self._fast_eval = fe
+        if fe is False:
+            return bank.evaluate(pos, member)
+        from .spline_eval import evaluate_values
+        spl, K, mp = fe
+        return evaluate_values(spl, pos, mp[member], K)
+
     @staticmethod
     def _add_stamps(img, cx, cy, fov, phot, steps, psf, psf1=None, fast_scatter=False):
         """Add overlapping emitter stamps to their camera frames on GPU."""
@@ -655,10 +680,10 @@ class AcquisitionSim:
                     with torch.no_grad():
                         if is_ang:
                             idx_ab = torch.stack([2 * grp, 2 * grp + 1], 1)
-                            out_p = bank.evaluate(pos[:, None, :], idx_ab)
+                            out_p = self._packed_eval(pos[:, None, :], idx_ab)
                             psf, psf1 = out_p[:, 0], out_p[:, 1]
                         else:
-                            psf = bank.evaluate(pos, grp)
+                            psf = self._packed_eval(pos, grp)
                             psf1 = None
                 else:
                     psf = torch.zeros(Na, R, R, device=dev)
