@@ -520,6 +520,9 @@ def build_intensity_net(arch, **kwargs):
     if arch == 'direct_int':
         from .direct_int import DirectIntNet
         return DirectIntNet(**kwargs)
+    if arch == 'hybrid_int':
+        from .hybrid_int import HybridIntNet
+        return HybridIntNet(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

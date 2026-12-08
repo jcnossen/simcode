@@ -150,6 +150,30 @@ class DirectModel:
         return out
 
 
+class HybridModel:
+    """the 3-map hybrid estimator (hybrid_int) via its own prepare (full-field maps + per-detection heads)"""
+    def __init__(self, path, dev):
+        from .emitter_net import load_intensity_net
+        self.net, self.meta = load_intensity_net(path, dev=dev)
+
+    def run(self, ctx):
+        from . import hybrid_int as HI
+        u = HI.prepare(ctx['S'], ctx['A'], ctx['sc'], ctx['p'], self.net.K, ctx['cal'])
+        ie = u['ie']
+        if len(ie) < 1:
+            return None
+        fd, ho = self.net(u['frames'], u['rn2'], u['det'])
+        o = HI.matched_outputs(ho, u)
+        n = len(ie)
+        Lm = DI.marginal_chol(o)
+        z = DI.forward_subst(Lm, (u['Ni'][:, :, None] - o['I']).reshape(n, -1))
+        c = lambda t: t.detach().float().cpu().numpy()
+        out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['b']).astype(np.int64), E=c(o['I']), SIG=c(o['sig']), ZM=c((z**2).sum(1)))
+        if ctx.get('solve'):
+            out.update(solve_rows(ctx, o['I'][:, :, 0], Lm, u['pos_det'][:, 0], u['pos_det'][:, 1], u['b'], u['gi']))
+        return out
+
+
 class UNetModel:
     """master's TIRF intensity nets (intensity_unet / emitter_net / resid_wls) via train_emitter.prepare_scene + forward_batch"""
     def __init__(self, path, dev, calib):
@@ -291,7 +315,7 @@ def stats(E, Tt, D, sel):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | intensity_unet | fourpi')
+    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | hybrid_int | intensity_unet | fourpi')
     ap.add_argument('--base'); ap.add_argument('--live'); ap.add_argument('--sigma_scale'); ap.add_argument('--calib')
     ap.add_argument('--batches', type=int, default=32); ap.add_argument('--batch', type=int, default=16)
     ap.add_argument('--size', type=int, default=64); ap.add_argument('--label_min', type=float)
@@ -328,6 +352,8 @@ def main(argv=None):
     for name, kind, path in specs:
         if kind == 'direct_int':
             models.append((name, DirectModel(path, dev)))
+        elif kind == 'hybrid_int':
+            models.append((name, HybridModel(path, dev)))
         elif kind == 'intensity_unet':
             models.append((name, UNetModel(path, dev, calib)))
         elif kind == 'fourpi':
@@ -340,6 +366,7 @@ def main(argv=None):
     if not fourpi:
         for rs in S.live.gen.all_rs():
             rs.record_psf = True
+            rs.record_em = True          # hybrid_int truth maps (no extra random draws)
     ref, per, ng = {}, {n: {} for n, _ in models}, 0
     for sc in S.scenes(a.batches, seed=a.seed):
         with torch.no_grad():
