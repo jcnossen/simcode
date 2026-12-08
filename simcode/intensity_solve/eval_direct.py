@@ -285,6 +285,9 @@ def stats(E, Tt, D, sel):
     r = dict(n=int(len(E)), I_rel_bias=float((E - Tt).mean()/tm), I_rel_rmse=float(np.sqrt(((E - Tt)**2).mean())/tm),
              sum_rel_bias=float((ws - wt).mean()/max(wt.mean(), 1e-9)), sum_rel_rmse=float(np.sqrt(((ws - wt)**2).mean())/max(wt.mean(), 1e-9)),
              fraction_slope=TD.fraction_slope(E.reshape(len(E), -1), Tt.reshape(len(Tt), -1)))
+    ra = ws/np.maximum(wt, 1e-9)
+    r.update(sum_ratio_median=float(np.median(ra)), sum_ratio_lt02=float(np.mean(ra < 0.2)), sum_ratio_lt05=float(np.mean(ra < 0.5)),
+             sum_ratio_of_means=float(ws.mean()/max(wt.mean(), 1e-9)))
     if 'SIG' in D:
         r['I_z_sd'] = float(((E - Tt)/np.maximum(D['SIG'][sel], 1e-9)).std())
     if 'ZM' in D:
@@ -442,7 +445,7 @@ def main(argv=None):
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix('.json').write_text(json.dumps(res, indent=1))
-    cols = ['n', 'I_rel_bias', 'I_rel_rmse', 'sum_rel_bias', 'sum_rel_rmse', 'mahal2_dof', 'I_z_sd', 'fraction_slope', 'crlb_ratio'] + \
+    cols = ['n', 'I_rel_bias', 'I_rel_rmse', 'sum_rel_rmse', 'sum_ratio_median', 'sum_ratio_lt02', 'mahal2_dof', 'I_z_sd', 'fraction_slope', 'crlb_ratio'] + \
         (['fourpi_phase_rmse_rad'] if fourpi else ['depth_bias', 'depth_rmse', 'sim_phase_rmse_rad']) + ['bg_rel_bias', 'bg_rel_rmse', 'bg_z_rms']
     fmt = lambda x: '-' if x is None else (f'{x:d}' if isinstance(x, int) else f'{x:.3f}')
     lines = [f"# intensity eval ({res['modality']}, seed {a.seed}, {a.batches} x {a.batch} FOV, p >= {a.p})", '',
