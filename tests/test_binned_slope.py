@@ -31,3 +31,14 @@ def test_gradient():
     term, _ = binned_slope(I, It)
     term.backward()
     assert torch.isfinite(I.grad).all() and I.grad.abs().sum() > 0
+
+
+def test_truth_only_selection_penalises_collapse():
+    """collapsing the window sum of some emitters must not remove them from the term (no estimate-dependent filter)"""
+    W, f, It = _data(seed=2)
+    I = It.clone()
+    I[::5] = 1e-3*I[::5]                                                    # 20 % collapsed, the rest perfect
+    term, _ = binned_slope(I, It)
+    assert float(term) > 0.02                                                # ~ (0.8 - 1)^2: the collapsed fifth counts
+    term_t, sl = binned_slope(It*0.8, It, norm='true')                      # 'true' normalisation sees a scale error
+    assert torch.allclose(sl[torch.isfinite(sl)], torch.full_like(sl[torch.isfinite(sl)], 0.8), atol=1e-4)

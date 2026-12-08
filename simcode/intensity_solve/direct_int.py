@@ -248,18 +248,27 @@ def _global_sum(x):
     return x
 
 
-def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True):
-    """fraction-slope term (as train_emitter.loss_fn's anchor, per bin of the true window photons): in each bin [bins[i], bins[i + 1])
-    (last bin open) the OLS slope of the estimated on the true per-token fractions I_k / sum_k I_k (tokens k = frames x channels) over
-    the emitters with true window photons > 50 and estimated window sum > 0.2 x the truth (train_emitter's rule); term = mean over the
-    bins with >= min_count emitters (counted over all DDP ranks when reduce) of (slope - 1)^2. The OLS sums are global over the ranks
+def binned_slope(I, It, bins=SLOPE_BINS, min_count=32, reduce=True, norm='est', floor=0.1):
+    """fraction-slope term (train_emitter.loss_fn's anchor, per bin of the true window photons): in each bin [bins[i], bins[i + 1])
+    (last bin open) the OLS slope of the estimated on the true per-token fractions (tokens k = frames x channels) over ALL emitters of
+    the bin: the selection depends on the truth only (an estimate-dependent filter such as train_emitter's 'estimated sum > 0.2 x
+    truth' lets the network drop hard emitters out of the term by collapsing their window sum: seen in tirf_v2_slope, 9 % of the
+    emitters with est / true sum < 0.2). Fractions: norm 'est' = I_k / max(sum_k I_k, floor x true sum) (scale-free; the floor keeps a
+    collapsed sum finite and penalised), 'true' = I_k / true sum (also anchors the window scale). term = mean over the bins with
+    >= min_count emitters (counted over all DDP ranks when reduce) of (slope - 1)^2; the OLS sums are global over the ranks
     (differentiable all_reduce). I, It [n, ...] -> term (scalar tensor), slopes [len(bins)] (nan: bin below min_count)"""
     n = I.shape[0]
     e = I.reshape(n, -1).float(); t = It.reshape(n, -1).float()
     K = e.shape[1]
     ws, wt = e.sum(1), t.sum(1)
-    good = (wt > 50.) & (ws > 0.2*wt)
-    fe = e/ws.clamp(min=1e-6)[:, None]; ft = t/wt.clamp(min=1e-6)[:, None]
+    if norm == 'est':
+        den = torch.maximum(ws, floor*wt)
+    elif norm == 'true':
+        den = wt
+    else:
+        raise ValueError(f"norm {norm!r}: 'est' or 'true'")
+    good = wt > 0
+    fe = e/den.clamp(min=1e-6)[:, None]; ft = t/wt.clamp(min=1e-6)[:, None]
     edges = list(bins) + [float('inf')]
     rows = []
     for lo, hi in zip(edges[:-1], edges[1:]):
