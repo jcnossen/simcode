@@ -15,8 +15,9 @@ share < 0.2, the share of the detected photons outside the support, depth bias.
 Config keys: live, base, sigma_scale, calib, seed, batch, val_batch, val_batches, size, halo, label_min, photon_label, model
 {HybridIntNet kwargs}, steps, lr, min_lr, lr_schedule, warmup, weight_decay, grad_clip, ema_decay, p_min_train, p_val, log_every,
 ckpt_every, save_every, out, resume, title, weights {bg, em, own, oth, pix, nll: 1}, slope_mode ('adaptive' | 'fixed'), w_slope (fixed
-mode, 0.8), slope_tol (0.02), slope_eta (1.0), slope_lam0 (0.8), slope_lam_max (100), slope_bins, slope_min_count, slope_norm,
-slope_floor, ratio_control (true: also the window-sum ratio per bin), ratio_lam0, w_ratio (fixed mode), bias_ema_beta (0.9), keep_checkpoints.
+mode, 0.8), slope_tol (0.02), slope_eta (0.2), slope_lam0 (0.8), slope_lam_max (100), slope_bins, slope_min_count, slope_norm,
+slope_floor, ratio_control (true: also the window-sum ratio per bin), ratio_lam0, w_ratio (fixed mode), bias_ema_beta (0.9), ctl_start (500: controller updates from this step; multipliers frozen at *_lam0 before), keep_checkpoints.
+The window-sum penalty is lam (log ratio_b)^2 (= (ratio - 1)^2 near 1, bounded gradient far off).
 """
 import argparse
 import json
@@ -36,9 +37,9 @@ from .train_loop import run_intensity_training
 DEFAULTS = dict(seed=20261208, batch=11, val_batch=16, val_batches=12, size=64, halo=0, label_min=200., photon_label='detected',
                 model={}, steps=20000, lr=5e-4, min_lr=1.5e-5, lr_schedule='cosine', warmup=500, weight_decay=1e-4, grad_clip=1.0,
                 ema_decay=0.995, p_min_train=0.3, p_val=0.5, log_every=250, ckpt_every=500, save_every=2000, resume=True,
-                sigma_scale=None, prefetch_workers=0, weights={}, slope_mode='adaptive', w_slope=0.8, slope_tol=0.02, slope_eta=1.0,
+                sigma_scale=None, prefetch_workers=0, weights={}, slope_mode='adaptive', w_slope=0.8, slope_tol=0.02, slope_eta=0.2,
                 slope_lam0=0.8, slope_lam_max=100.0, slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
-                slope_floor=0.1, keep_checkpoints=True, ratio_control=True, ratio_lam0=0.8, w_ratio=0.8, bias_ema_beta=0.9)
+                slope_floor=0.1, keep_checkpoints=True, ratio_control=True, ratio_lam0=0.8, w_ratio=0.8, bias_ema_beta=0.9, ctl_start=500)
 
 
 def make_sim(cfg, seed, batch):
@@ -86,11 +87,14 @@ class HybridIntensityTask:
     def train_stream(self, cfg, di, start_step, steps):
         S = make_sim(cfg, int(cfg['seed']) + di['rank']*100003, cfg['batch'])
         for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
-            yield s_idx, prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
+            v = prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
+            v['step'] = s_idx
+            yield s_idx, v
 
     def step_loss(self, net, raw_net, v, cfg):
         fd, ho = net(v['frames'], v['rn2'], v['det'])
-        loss, parts = HI.hybrid_loss(fd, ho, v, self.w, self.adaptive, raw_net, self.slope_cfg)
+        sc = dict(self.slope_cfg, update=(int(v.get('step', 0)) >= int(cfg['ctl_start'])))
+        loss, parts = HI.hybrid_loss(fd, ho, v, self.w, self.adaptive, raw_net, sc)
         if not torch.isfinite(loss):
             raise ValueError('non-finite loss')
         parts.update({f'lam_b{i}': float(x) for i, x in enumerate(raw_net.slope_lambda.tolist())})

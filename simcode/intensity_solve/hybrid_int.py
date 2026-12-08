@@ -70,6 +70,8 @@ class HybridIntNet(nn.Module):
         self.T, self.K, self.cf, self.hc, self.d, self.own_mode, self.A_floor, self.bf16 = int(T), int(K), int(cf), int(hc), int(d), own_mode, float(A_floor), bool(bf16)
         self.kw = dict(T=T, K=K, ch=list(ch), cf=cf, hc=hc, d=d, own_mode=own_mode, A_floor=A_floor, bf16=bf16, cov_hidden=cov_hidden)
         self.unet = UNet(T + 1, 2*T + cf, tuple(ch))
+        with torch.no_grad():          # start near 'no emitter light' (softplus(-4) = 0.018 s^2 per pixel) instead of 0.69 s^2 on every pixel
+            self.unet.out.bias[T:2*T].fill_(-4.0)
         hin = cf + 2*T + 4                                        # F, bg / s^2, em / s^2, dx, dy, splat of the others, in-FOV mask
         self.h1 = nn.Conv2d(hin, hc, 3, padding=1); self.h2 = nn.Conv2d(hc, hc, 3, padding=1); self.h3 = nn.Conv2d(hc, T, 3, padding=1)
         nT = T*(T - 1)//2
@@ -216,8 +218,8 @@ def pixel_var(v, floor=1.0):
 
 
 def map_terms(fd, ho, v, floor=1.0):
-    """per-pixel supervised terms (0.5 residual^2 / expected variance): full-field bg and em (mean per pixel), own and others on the
-    supports (sum over the support / T per detection, mean over detections; others on the matched detections only)"""
+    """per-pixel supervised terms (0.5 residual^2 / expected variance, mean per pixel): full-field bg and em, own and others on the
+    in-FOV support pixels (mean per detection, then over detections; others on the matched detections only)"""
     var = pixel_var(v, floor)
     l_bg = 0.5*((fd['bg'] - v['bg_t'])**2/var).mean()
     l_em = 0.5*((fd['em'] - v['em_t'])**2/var).mean()
@@ -227,14 +229,15 @@ def map_terms(fd, ho, v, floor=1.0):
     vs = torch.where(vs > 0, vs, torch.full_like(vs, floor + 1.))
     vm = ho['valid'].float()[:, None]
     T = ho['own'].shape[1]
-    l_own = (0.5*(ho['own'] - v['own_t'])**2/vs*vm).sum((1, 2, 3))/T
+    npx = (vm.sum((1, 2, 3))*T).clamp(min=1)                                     # in-FOV support pixels x frames
+    l_own = (0.5*(ho['own'] - v['own_t'])**2/vs*vm).sum((1, 2, 3))/npx
     l_own = l_own.mean() if len(l_own) else ho['own'].sum()*0.
     ie = v['ie']
     if len(ie):
         emt = DI.gather_patches(v['em_t'][:, :, None], det['b'][ie], det['ctr'][ie][:, None], K)[0][:, :, 0]
         oth_t = (emt - v['own_t'][ie]).clamp(min=0)
         oth = (ho['em_s'][ie] - ho['own'][ie]).clamp(min=0)
-        l_oth = ((0.5*(oth - oth_t)**2/vs[ie]*vm[ie]).sum((1, 2, 3))/T).mean()
+        l_oth = ((0.5*(oth - oth_t)**2/vs[ie]*vm[ie]).sum((1, 2, 3))/npx[ie]).mean()
     else:
         l_oth = ho['own'].sum()*0.
     return dict(bg=l_bg, em=l_em, own=l_own, oth=l_oth)
@@ -272,15 +275,18 @@ def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None):
         slope, ok = DI.binned_slope(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)), reduce=sc.get('reduce', True),
                                     norm=sc.get('norm', 'est'), floor=float(sc.get('floor', 0.1)), return_slopes=True)
         ratio, okr = DI.binned_sum_ratio(o['I'], v['It'], sc.get('bins', DI.SLOPE_BINS), int(sc.get('min_count', 32)), reduce=sc.get('reduce', True))
+        # window-sum scale penalty on log(ratio) (= (ratio - 1)^2 near 1; bounded gradient for far-off ratios early in training)
+        lratio = torch.log(ratio.clamp(min=1e-3))
         if adaptive is not None:
             ls = adaptive.loss(net.slope_lambda, slope, ok)
-            lr_ = adaptive.loss(net.ratio_lambda, ratio, okr) if sc.get('ratio', True) else ratio.sum()*0.
-            adaptive.update(net.slope_lambda, slope, ok, net.slope_ema, float(sc.get('ema_beta', 0.9)))
-            if sc.get('ratio', True):
-                adaptive.update(net.ratio_lambda, ratio, okr, net.ratio_ema, float(sc.get('ema_beta', 0.9)))
+            lr_ = adaptive.loss(net.ratio_lambda, lratio + 1., okr) if sc.get('ratio', True) else ratio.sum()*0.
+            if sc.get('update', True):       # the controller starts after ctl_start steps (frozen multipliers before)
+                adaptive.update(net.slope_lambda, slope, ok, net.slope_ema, float(sc.get('ema_beta', 0.9)))
+                if sc.get('ratio', True):
+                    adaptive.update(net.ratio_lambda, ratio, okr, net.ratio_ema, float(sc.get('ema_beta', 0.9)))
         else:
             ls = float(w.get('slope', 0.0))*((slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
-            lr_ = float(w.get('ratio', 0.0))*((ratio - 1.)**2*okr).sum()/okr.sum().clamp(min=1)
+            lr_ = float(w.get('ratio', 0.0))*(lratio**2*okr).sum()/okr.sum().clamp(min=1)
         loss = loss + ls + lr_
         parts['slope_loss'] = float(ls.detach()); parts['ratio_loss'] = float(lr_.detach())
         parts.update({f'slope_b{i}': (float(x) if bool(k) else float('nan')) for i, (x, k) in enumerate(zip(slope.detach().tolist(), ok.tolist()))})
