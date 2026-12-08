@@ -171,9 +171,16 @@ class FourPiModel:
         cfgp = run/'config.resolved.json'
         self.cfg = json.loads(cfgp.read_text()) if cfgp.exists() else {}
         self.meta = json.loads(Path(path).with_suffix('.json').read_text())
-        # weights written by train_fourpi_direct before its meta carried wls_free: the run config has p_nb / p_joint (that trainer)
-        wls_free = self.meta.get('wls_free', 'p_nb' in self.cfg)
-        self.net = build_fourpi_intensity_net(self.meta['arch'], wls_free=wls_free, **self.meta['model']).to(dev).eval()
+        self.J = None
+        if self.meta.get('wls_free', False) or self.meta['arch'] in ('fourpi_24_unet', 'fourpi_3_unet'):
+            self.net = build_fourpi_intensity_net(self.meta['arch'], wls_free=True, **self.meta['model']).to(dev).eval()
+        else:          # WLS-based nets (train_fourpi_emitter; meta without wls_free = legacy WLS): the joint solve J of that trainer
+            from .train_fourpi_emitter import FourPiWLSIntensityTask
+            t = FourPiWLSIntensityTask()
+            wcfg = dict(self.cfg, live=live, arch=self.meta['arch'], model=dict(self.meta['model']))
+            self.net, _ = t.setup(wcfg, dict(dev=dev))
+            self.net.eval()
+            self.J, self.wcfg = t.J, wcfg
         self.net.load_state_dict(torch.load(path, map_location=dev, weights_only=True))
         live_d = json.loads(Path(live).read_text())
         psf = self.meta.get('psf') or live_d['psf']; psf1 = self.meta.get('psf_angle1') or live_d.get('psf_angle1')
@@ -183,8 +190,23 @@ class FourPiModel:
                 lut.spline.backend = 'sep'
         self.coh = float(self.meta.get('coh', 1.0)); self.vread = float(self.cfg.get('vread', 1.14**2 + 0.2**2))
 
+    def run_wls(self, ctx):
+        from .train_fourpi_emitter import prepare_4pi, _target_photons
+        cfg = dict(self.wcfg, p_nb=float(self.wcfg.get('p_nb', 0.3)), p_joint=ctx['p'])
+        u = prepare_4pi(ctx['S'], ctx['A'], ctx['sc'], cfg, ctx['cal'])
+        ie = u['ie']
+        if len(ie) < 1:
+            return None
+        o_wls = self.J(u['img'], u['b0'], u['det'])
+        ro = self.net(o_wls, u['det'])
+        c = lambda t: t.detach().float().cpu().numpy()
+        return dict(gi=c(u['gi']).astype(np.int64), b=c(u['det']['b'][ie]).astype(np.int64),
+                    E=c(_target_photons(ro['Y'][ie], o_wls['Bt'][ie])))
+
     def run(self, ctx):
         from .train_fourpi_direct import prepare_4pi_direct, _target_photons_3
+        if self.J is not None:
+            return self.run_wls(ctx)
         cfg = dict(p_nb=float(self.cfg.get('p_nb', 0.3)), p_joint=ctx['p'])
         u = prepare_4pi_direct(ctx['S'], ctx['A'], ctx['sc'], cfg, ctx['cal'])
         if len(u['det']['b']) < 1:
