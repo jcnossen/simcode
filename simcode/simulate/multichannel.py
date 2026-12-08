@@ -442,7 +442,11 @@ class MultiChannelAcquisitionSim:
         pos_nc = torch.stack([dx_all, dy_all, z[:, None].expand(-1, NC)], -1)                  # [n, NC, 3]
         # pos_s0: [n, 1, NC, 1, 3] (stride-0 along nA and 3 components); sidx: [n, nA, NC, 3]
         sidx = self._packed_sidx[lut_i[sb]]
-        comps = self._packed_spl.evaluate_splines(pos_nc[:, None, :, None, :], sidx, False)    # [n, nA, NC, 3, P, P]
+        if getattr(self, 'fast_spline', True):      # bit-identical strided knot-window gather (simulate/spline_eval.py)
+            from .spline_eval import evaluate_values
+            comps = evaluate_values(self._packed_spl, pos_nc[:, None, :, None, :], sidx)        # [n, nA, NC, 3, P, P]
+        else:
+            comps = self._packed_spl.evaluate_splines(pos_nc[:, None, :, None, :], sidx, False)    # [n, nA, NC, 3, P, P]
         # Coherent 4Pi combination over angles: [n, nA, NC, P, P]
         a_off = torch.tensor([1.0 if a else 0.0 for a in angs], device=dev, dtype=torch.float32)  # [nA]
         ph = Phi[:, None] + delta[sb, None] * a_off[None, :]                                   # [n, nA]
