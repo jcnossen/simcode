@@ -146,6 +146,11 @@ class AcquisitionSim:
         # record_psf_sum (2026-11-24, V1Net 'detected' photon labels): scene() also returns gt['psf_sum'] [N, T], the mass of each frame's
         # rendered PSF on the R x R render support (= the share of gt['phot'] that is put into the image before the FOV crop)
         self.record_psf_sum = False
+        # record_psf (opt-in, eval only, no extra random draws): scene() also returns gt['psf_img'] [N, R, R], the rendered (unit-photon)
+        # PSF stamp of every emitter as put into the image (bank variant and halo jitter included; centred on round(x), round(y); zero for
+        # emitters not on in the rendered frames), and gt['psf_img1'] for the second pattern angle of a per-angle PSF (else = psf_img):
+        # the noiseless own image in frame t = gt['phot'][:, t] x that frame's stamp (direct intensity estimator CRLB)
+        self.record_psf = False
         self.zmin, self.zmax = self.sim.zmin, self.sim.zmax; self.focus = self.sim.focus
         # per-pixel read noise: the calibration's camera maps when it has them (2026-11-15, as its gain / offset), else the preset's
         self.rn_map = (self.sim.rn_map.float() if self.sim.rn_map is not None
@@ -663,6 +668,9 @@ class AcquisitionSim:
         img = torch.zeros(nb, T_r, H + 2 * (margin + hr) + 2, W + 2 * (margin + hr) + 2, device=dev)
         xr_, yr_ = x, y
         psf_sum_out = torch.zeros(N, T_r, device=dev) if self.record_psf_sum else None
+        rec = bool(getattr(self, 'record_psf', False))
+        psf_img_out = torch.zeros(N, sim.R, sim.R, device=dev) if rec else None
+        psf_img1_out = torch.zeros(N, sim.R, sim.R, device=dev) if rec else None
         if N > 0:
             act_idx = torch.nonzero(onf_r.sum(1) > 0)[:, 0] if fr_sl is not None else None
             if act_idx is not None:
@@ -702,6 +710,9 @@ class AcquisitionSim:
                     hh = hmax * torch.rand(Na, 1, 1, device=dev)
                     psf = (1 - hh) * psf + hh * gb
                     if ang: psf1 = (1 - hh) * psf1 + hh * gb
+                if rec:
+                    ia = act_idx if act_idx is not None else slice(None)
+                    psf_img_out[ia] = psf; psf_img1_out[ia] = psf1 if ang else psf
                 if self.record_psf_sum:
                     ps_a = psf.sum((1, 2))[:, None].expand(Na, T_r)
                     if ang:
@@ -732,6 +743,8 @@ class AcquisitionSim:
         gt = dict(fov=fov, x=x, y=y, z=z, bright=bright, t0=t0, t1=t1, onf=onf, phot=phot)
         if self.record_psf_sum:
             gt['psf_sum'] = psf_sum_out.contiguous()
+        if rec:
+            gt['psf_img'], gt['psf_img1'] = psf_img_out, psf_img1_out
         out = dict(frames=frames, illum=mk(patt[:, fr_sl] if fr_sl is not None else patt),
                    illum_est=mk(P['patt_est'][:, fr_sl] if fr_sl is not None else P['patt_est']),
                    patt=patt, patt_est=P['patt_est'], shift_est=P['shift_est'],

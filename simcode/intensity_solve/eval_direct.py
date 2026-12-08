@@ -1,0 +1,366 @@
+"""Per-detection intensity evaluation on held-out simulated scenes, for the direct intensity estimator (direct_int) and master's
+intensity networks on the SAME detections (frozen DetectorNet, same scenes; models compared on the labels every model matched).
+
+python -m simcode.intensity_solve.eval_direct --models "direct=direct_int:RUN/ckpts/direct_int_ema_step20000.pt" \
+    "unet=intensity_unet:/path/emitter_int_best.pt" [--batches 32 --batch 16 --seed 990001 --p 0.5 --out DIR/eval]
+4Pi: "direct=direct_int:..." "unet4pi=fourpi:/path/fourpi_int_best.pt" (the modality follows the direct_int run's live args, or --live).
+Detector / live / sigma_scale: from the first direct_int model's meta (--base / --live / --sigma_scale override; required when no
+direct_int model is given).
+
+Truth per (frame, channel): TIRF = SimWindow 'detected' N_i; 4Pi = gt['T'] (photons rendered into each native channel crop). The 4Pi
+networks of master are trained on a different target (canonical projections of the noiseless own image), so part of their bias
+versus gt['T'] may be the target definition. Statistics per bin of the true window photons (sum over frames and channels; --bins)
+and overall, per model:
+  * relative bias / rms of I[t, c] and of the window sum (/ mean truth of the bin);
+  * calibration (models with a covariance): Mahalanobis^2 / dof under the marginal covariance, sd of the per-token z-scores;
+  * fraction slope (OLS slope of estimated on true per-token fractions);
+  * CRLB ratio: rms error / sqrt(mean CRLB) per token (true I >= 1), CRLB of I with known position and PSF (the emitter's own
+    noiseless image from the simulator: TIRF AcquisitionSim.record_psf stamp, 4Pi Sim4Pi.own_images), unknown flat bg in the P x P
+    patch (P = the direct model's), Poisson + read noise; neighbours / PSF / position uncertainty not in the bound (>= 1 expected);
+  * TIRF: SIM modulation depth / phase per pattern angle from I_t (Z = (2/3) sum_t I_t e^{i phi_t}) versus the same from the truth
+    (depth bias / rms where the estimate's angle mean > 0.25 x the truth's, share undefined; phase rms rad);
+  * 4Pi: interference phase per SIM angle arg sum_c S_c e^{i c pi/2} (S_c = channel photons summed over the angle's 3 frames)
+    versus the same from the truth (rms rad);
+  * direct_int only: background bias / rms / z rms.
+Outputs OUT.json (all numbers) and OUT.md (tables).
+"""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from simcode.detector.infer import load_base
+from simcode.detector.sigma_scale import load as load_scale
+from . import direct_int as DI
+from . import train_direct as TD
+
+BINS = [150, 400, 700, 1000, 1500, 2500, 4000]
+
+
+def crlb_flat(g, b, rn2, I, valid):
+    """CRLB of I (known unit-photon image g [m, P, P], flat bg unknown) for mu = I g + b_true, var = mu + rn2 -> [m]"""
+    mu = I[:, None, None]*g + b
+    w = valid.float()/(mu.clamp(min=1e-6) + rn2)
+    f11 = (g*g*w).sum((1, 2)); f12 = (g*w).sum((1, 2)); f22 = w.sum((1, 2))
+    return f22/(f11*f22 - f12**2).clamp(min=1e-12)
+
+
+def tirf_extras(S, sc, v):
+    """own-image CRLB [n, T, 1], share of the stamp inside the patch [n, T, 1], pattern angle [n, T], phase at the true position [n, T]"""
+    g = sc['gt']
+    n, T, P = len(v['p']), S.T, v['y'].shape[-1]
+    dev = v['p'].device
+    sl = slice(S.mid*T, (S.mid + 1)*T)
+    gi = v['gi']
+    R = g['psf_img'].shape[-1]; hr = R//2; h = P//2
+    xr, yr = torch.round(g['x'][gi]).long(), torch.round(g['y'][gi]).long()
+    o = torch.arange(P, device=dev) - h
+    sx = (v['ctr'][:, 0, 0] - xr)[:, None] + o[None] + hr; sy = (v['ctr'][:, 0, 1] - yr)[:, None] + o[None] + hr
+    ok = ((sy >= 0) & (sy < R))[:, :, None] & ((sx >= 0) & (sx < R))[:, None, :]
+    idx = (torch.arange(n, device=dev)[:, None, None], sy.clamp(0, R - 1)[:, :, None], sx.clamp(0, R - 1)[:, None, :])
+    st0 = g['psf_img'][gi][idx]*ok; st1 = g['psf_img1'][gi][idx]*ok
+    ps = g['psf_sum'][gi]
+    psum = ps if ps.shape[1] == T else ps[:, sl]
+    ang = S.angles(sc)[v['b']]
+    bgp = DI.gather_patches(DI.window_bg(S, sc)[:, :, None], v['b'], v['ctr'], P)[0][:, :, 0]          # [n, T, P, P]
+    rn2 = v['rn2'][:, 0, 0] if v['rn2'].dim() == 5 else torch.full_like(bgp[:, 0], float(v['rn2']))
+    It = v['It'][:, :, 0]
+    cr = torch.full((n, T), float('nan'), device=dev); gm = torch.zeros(n, T, device=dev)
+    for t in range(T):
+        stamp = torch.where((ang[:, t] == 0)[:, None, None], st0, st1)
+        gt_ = stamp/psum[:, t].clamp(min=1e-9)[:, None, None]
+        c = crlb_flat(gt_, bgp[:, t], rn2, It[:, t], v['valid'][:, 0])
+        gm[:, t] = gt_.sum((1, 2))
+        cr[:, t] = torch.where(It[:, t] >= 1, c, torch.full_like(c, float('nan')))
+    patt = sc['patt'][:, sl][v['b']]                                         # [n, T, 5]: kx, ky, phase, depth, power
+    phi = patt[..., 0]*g['x'][gi][:, None] + patt[..., 1]*g['y'][gi][:, None] - patt[..., 2]
+    return cr[:, :, None], gm[:, :, None], ang, phi
+
+
+def fourpi_extras(S, sc, v):
+    P = v['y'].shape[-1]
+    own = S.own_images(sc, v['gi'], v['ctr'], P)                             # [n, T, C, P, P]
+    It = v['It']
+    n, T, C = It.shape
+    bgp = DI.gather_patches(sc['bgmap'].float().expand_as(sc['img']), v['b'], v['ctr'], P)[0]
+    rn2 = torch.full_like(own[:, 0, 0], float(v['rn2']))
+    cr = torch.full((n, T, C), float('nan'), device=It.device); gm = torch.zeros(n, T, C, device=It.device)
+    for t in range(T):
+        for c in range(C):
+            g = own[:, t, c]/It[:, t, c].clamp(min=1e-9)[:, None, None]
+            gm[:, t, c] = g.sum((1, 2))
+            cc = crlb_flat(g, bgp[:, t, c], rn2, It[:, t, c], v['valid'][:, c])
+            cr[:, t, c] = torch.where(It[:, t, c] >= 1, cc, torch.full_like(cc, float('nan')))
+    return cr, gm
+
+
+def sim_depth_phase(I, ang, phi):
+    """per angle a in (0, 1): Z = (2/3) sum_t I_t exp(i phi_t) -> m = |Z| / mean I, theta = arg Z, mean I; each [n, 2]"""
+    I = I.astype(np.float64)
+    m, th, mn = np.zeros((len(I), 2)), np.zeros((len(I), 2)), np.zeros((len(I), 2))
+    for a in (0, 1):
+        k = (ang == a).astype(np.float64)
+        Z = (2/3)*(I*k*np.exp(1j*phi)).sum(1)
+        mean = (I*k).sum(1)/np.maximum(k.sum(1), 1)
+        m[:, a] = np.abs(Z)/np.maximum(mean, 1e-9); th[:, a] = np.angle(Z); mn[:, a] = mean
+    return m, th, mn
+
+
+def phase4pi(I):
+    e = np.exp(1j*np.pi/2*np.arange(I.shape[2]))
+    return np.stack([np.angle((I[:, fr].sum(1)*e).sum(1)) for fr in (slice(0, 3), slice(3, 6))], 1)
+
+
+def wrap(x):
+    return (x + np.pi) % (2*np.pi) - np.pi
+
+
+# ------------------------------------------------------------------------------------------------ models
+class DirectModel:
+    def __init__(self, path, dev):
+        from .emitter_net import load_intensity_net
+        self.net, self.meta = load_intensity_net(path, dev=dev)
+
+    def run(self, ctx):
+        v = ctx['v']
+        o, r = TD.outputs(self.net, v)
+        return dict(gi=v['gi'].cpu().numpy(), b=v['b'].cpu().numpy(), E=r['E'], SIG=r['SIG'], ZM=r['ZM'], BG=r['BG'], BGT=r['BGT'], SDB=r['SDB'])
+
+
+class UNetModel:
+    """master's TIRF intensity nets (intensity_unet / emitter_net / resid_wls) via train_emitter.prepare_scene + forward_batch"""
+    def __init__(self, path, dev, calib):
+        from .emitter_net import load_intensity_net
+        from . import templates as PI
+        self.net, self.meta = load_intensity_net(path, dev=dev)
+        self.arch = self.meta['arch']
+        self.wls = self.jf = self.tmpl = None
+        if self.arch == 'resid_wls':
+            from . import widefield as WF
+            self.wls = WF.JointIntensitySolve(T=6).to(dev).eval()
+            self.jf = self.wls.make_fitter(calib, S=self.wls.S, bg_poly=self.wls.K, n_irls0=self.wls.n_irls0, device=dev)
+        else:
+            self.tmpl = PI.PSFTemplate(calib, P=self.net.P, device=dev)
+
+    def run(self, ctx):
+        from .train_emitter import prepare_scene, forward_batch
+        u = prepare_scene(ctx['S'], ctx['A'], ctx['sc'], ctx['p'], ctx['cal'], self.arch)
+        ie = u['ie']
+        if len(ie) == 0:
+            return None
+        o = forward_batch(self.net, self.arch, u, self.wls, self.jf, self.tmpl)
+        I, L = o['I'][ie].float(), o['L'][ie].float()
+        n = len(ie)
+        gi = u['lab']['gi'][torch.as_tensor(u['ig'], device=ie.device, dtype=torch.long)].long()
+        Ig = u['Ni'].float()
+        z = DI.forward_subst(L, Ig - I)
+        c = lambda t: t.detach().float().cpu().numpy()
+        return dict(gi=c(gi).astype(np.int64), b=c(u['det']['b'][ie]).astype(np.int64), E=c(I)[:, :, None],
+                    SIG=c((L*L).sum(-1).sqrt())[:, :, None], ZM=c((z**2).sum(1)))
+
+
+class FourPiModel:
+    """master's 4Pi intensity nets (train_fourpi_direct) via prepare_4pi_direct; photons per (t, c) = I (24-output nets) or the
+    3-component photons of the projections (K-component nets: _target_photons_3)"""
+    def __init__(self, path, dev, live):
+        from .fourpi_emitter_net import build_fourpi_intensity_net
+        from . import fourpi as J4
+        run = Path(path).parent
+        cfgp = run/'config.resolved.json'
+        self.cfg = json.loads(cfgp.read_text()) if cfgp.exists() else {}
+        self.meta = json.loads(Path(path).with_suffix('.json').read_text())
+        # weights written by train_fourpi_direct before its meta carried wls_free: the run config has p_nb / p_joint (that trainer)
+        wls_free = self.meta.get('wls_free', 'p_nb' in self.cfg)
+        self.net = build_fourpi_intensity_net(self.meta['arch'], wls_free=wls_free, **self.meta['model']).to(dev).eval()
+        self.net.load_state_dict(torch.load(path, map_location=dev, weights_only=True))
+        live_d = json.loads(Path(live).read_text())
+        psf = self.meta.get('psf') or live_d['psf']; psf1 = self.meta.get('psf_angle1') or live_d.get('psf_angle1')
+        self.luts = [J4.lut_of(psf, live_d.get('work'), dev=dev)] + ([J4.lut_of(psf1, live_d.get('work'), dev=dev)] if psf1 else [])
+        for lut in self.luts:
+            if hasattr(lut, 'spline') and hasattr(lut.spline, 'backend'):
+                lut.spline.backend = 'sep'
+        self.coh = float(self.meta.get('coh', 1.0)); self.vread = float(self.cfg.get('vread', 1.14**2 + 0.2**2))
+
+    def run(self, ctx):
+        from .train_fourpi_direct import prepare_4pi_direct, _target_photons_3
+        cfg = dict(p_nb=float(self.cfg.get('p_nb', 0.3)), p_joint=ctx['p'])
+        u = prepare_4pi_direct(ctx['S'], ctx['A'], ctx['sc'], cfg, ctx['cal'])
+        if len(u['det']['b']) < 1:
+            return None
+        ang = self.net.ang
+        ro = self.net(u['img'], u['det'], u['p_map'], self.luts, cand=u['cand'], coh=self.coh, ang=ang, vread=self.vread)
+        c = lambda t: t.detach().float().cpu().numpy()
+        out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['det']['b']).astype(np.int64))
+        if 'w0_ang' in ro:
+            I, L = ro['I'].float(), ro['L'].float()
+            out.update(E=c(I), SIG=c((L*L).sum(-1).sqrt()).reshape(I.shape))
+            out['_L'] = L
+        else:
+            B_ang = ro['B_ang']
+            ang_idx = [0 if B_ang.shape[1] == 1 else a for a in ang]
+            out.update(E=c(_target_photons_3(ro['Y'], B_ang[:, ang_idx])))
+        return out
+
+
+def stats(E, Tt, D, sel):
+    """statistics of model estimates E [n, T, C] against the truth Tt on rows sel"""
+    E, Tt = E[sel], Tt[sel]
+    if len(E) < 3:
+        return dict(n=int(len(E)))
+    tm = max(float(Tt.mean()), 1e-9)
+    ws, wt = E.sum((1, 2)), Tt.sum((1, 2))
+    r = dict(n=int(len(E)), I_rel_bias=float((E - Tt).mean()/tm), I_rel_rmse=float(np.sqrt(((E - Tt)**2).mean())/tm),
+             sum_rel_bias=float((ws - wt).mean()/max(wt.mean(), 1e-9)), sum_rel_rmse=float(np.sqrt(((ws - wt)**2).mean())/max(wt.mean(), 1e-9)),
+             fraction_slope=TD.fraction_slope(E.reshape(len(E), -1), Tt.reshape(len(Tt), -1)))
+    if 'SIG' in D:
+        r['I_z_sd'] = float(((E - Tt)/np.maximum(D['SIG'][sel], 1e-9)).std())
+    if 'ZM' in D:
+        r['mahal2_dof'] = float(D['ZM'][sel].mean()/(E.shape[1]*E.shape[2]))
+    if 'BG' in D:
+        BG, BGT, SDB = D['BG'][sel], D['BGT'][sel], D['SDB'][sel]
+        bm = max(float(BGT.mean()), 1e-9)
+        r.update(bg_rel_bias=float((BG - BGT).mean()/bm), bg_rel_rmse=float(np.sqrt(((BG - BGT)**2).mean())/bm),
+                 bg_z_rms=float(np.sqrt((((BG - BGT)/SDB)**2).mean())))
+    cr = D['CR'][sel]
+    k = np.isfinite(cr)
+    if k.any():
+        r['crlb_ratio'] = float(np.sqrt(((E - Tt)**2)[k].mean()/cr[k].mean()))
+        r['crlb_ratio_median'] = float(np.median(np.abs((E - Tt)[k])/np.sqrt(cr[k]))/0.6745)
+        r['own_mass_in_patch'] = float(np.nanmedian(D['GM'][sel][k]))
+    if 'ang' in D:
+        ang, phi = D['ang'][sel], D['phi'][sel]
+        me, te, ne = sim_depth_phase(E[:, :, 0], ang, phi)
+        mt, tt, nt = sim_depth_phase(Tt[:, :, 0], ang, phi)
+        ok = ne > 0.25*nt
+        dm = np.where(ok, me - mt, np.nan)
+        r.update(depth_bias=float(np.nanmean(dm)), depth_rmse=float(np.sqrt(np.nanmean(dm**2))), depth_undefined_share=float(np.isnan(dm).mean()),
+                 sim_phase_rmse_rad=float(np.sqrt((wrap(te - tt)**2).mean())))
+    if E.shape[2] == 4:
+        r['fourpi_phase_rmse_rad'] = float(np.sqrt((wrap(phase4pi(E) - phase4pi(Tt))**2).mean()))
+    return r
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | intensity_unet | fourpi')
+    ap.add_argument('--base'); ap.add_argument('--live'); ap.add_argument('--sigma_scale'); ap.add_argument('--calib')
+    ap.add_argument('--batches', type=int, default=32); ap.add_argument('--batch', type=int, default=16)
+    ap.add_argument('--size', type=int, default=64); ap.add_argument('--label_min', type=float)
+    ap.add_argument('--seed', type=int, default=990001); ap.add_argument('--p', type=float, default=0.5)
+    ap.add_argument('--P', type=int, default=None, help='patch size of the reference truth / CRLB (default: the direct model\'s, else 17)')
+    ap.add_argument('--bins', type=float, nargs='+', default=BINS)
+    ap.add_argument('--out', required=True)
+    a = ap.parse_args(argv)
+    dev = 'cuda'
+    specs = []
+    for m in a.models:
+        name, rest = m.split('=', 1)
+        kind, path = rest.split(':', 1)
+        specs.append((name, kind, path))
+    dmeta = next((json.loads(Path(p).with_suffix('.json').read_text()) for _, k, p in specs if k == 'direct_int'), {})
+    base = a.base or dmeta.get('base'); live = a.live or dmeta.get('live')
+    sscale = a.sigma_scale if a.sigma_scale is not None else dmeta.get('sigma_scale')
+    if not (base and live):
+        raise SystemExit('--base and --live are required without a direct_int model')
+    calib = a.calib or dmeta.get('calib')
+    if calib is None and not TD.is_fourpi(dict(live=live)):
+        calib = json.loads(Path(live).read_text()).get('calib')
+    fourpi = TD.is_fourpi(dict(live=live))
+    label_min = a.label_min if a.label_min is not None else dmeta.get('label_min', 150. if fourpi else 200.)
+    P = a.P or (dmeta.get('model') or {}).get('P', 17)
+    cfg = dict(live=live, size=a.size, halo=0, label_min=label_min, photon_label='detected', model=dict(P=P))
+    A, _ = load_base(base, dev)
+    cal = load_scale(sscale) if sscale else None
+    models = []
+    for name, kind, path in specs:
+        if kind == 'direct_int':
+            models.append((name, DirectModel(path, dev)))
+        elif kind == 'intensity_unet':
+            models.append((name, UNetModel(path, dev, calib)))
+        elif kind == 'fourpi':
+            models.append((name, FourPiModel(path, dev, live)))
+        else:
+            raise SystemExit(f'unknown model kind {kind!r}')
+    S = TD.make_sim(cfg, a.seed, a.batch)
+    if not fourpi:
+        for rs in S.live.gen.all_rs():
+            rs.record_psf = True
+    ref, per, ng = {}, {n: {} for n, _ in models}, 0
+    for sc in S.scenes(a.batches, seed=a.seed):
+        with torch.no_grad():
+            v = TD.prepare(cfg, S, A, sc, a.p, cal)                      # reference: truth, CRLB, keys (direct-model detections)
+            ng += v['n_gt']
+            if len(v['p']) < 1:
+                continue
+            key = (v['b'].long()*10**7 + v['gi'].long()).cpu().numpy()   # scene-unique label key (scene counter added below)
+            if fourpi:
+                cr, gm = fourpi_extras(S, sc, v)
+                extra = {}
+            else:
+                cr, gm, ang, phi = tirf_extras(S, sc, v)
+                extra = dict(ang=ang.cpu().numpy(), phi=phi.double().cpu().numpy())
+            sid = len(ref.get('key', []))
+            rows = dict(key=key + sid*10**12, Tt=v['It'].float().cpu().numpy(), CR=cr.cpu().numpy(),
+                        GM=gm.cpu().numpy(), **extra)
+            for k, x in rows.items():
+                ref.setdefault(k, []).append(x)
+            ctx = dict(S=S, A=A, sc=sc, p=a.p, cal=cal, v=v)
+            for name, m in models:
+                o = m.run(ctx)
+                if o is None:
+                    continue
+                o.pop('_L', None)
+                o['key'] = o.pop('b')*10**7 + o.pop('gi') + sid*10**12
+                for k, x in o.items():
+                    per[name].setdefault(k, []).append(x)
+    R = {k: np.concatenate(x) for k, x in ref.items()}
+    P_ = {n: {k: np.concatenate(x) for k, x in d.items()} for n, d in per.items()}
+    common = R['key']
+    for n in P_:
+        common = np.intersect1d(common, P_[n]['key'])
+    o_r = np.argsort(R['key'])
+    ir = o_r[np.searchsorted(R['key'][o_r], common)]
+    Rc = {k: x[ir] for k, x in R.items()}
+    wsum = Rc['Tt'].sum((1, 2))
+    edges = list(a.bins) + [np.inf]
+    res = dict(models={n: (k, p) for n, k, p in specs}, base=base, live=live, sigma_scale=sscale, modality='fourpi' if fourpi else 'tirf',
+               seed=a.seed, batches=a.batches, batch=a.batch, p=a.p, P=P, n_gt=ng, matched_reference=int(len(R['key'])),
+               matched_per_model={n: int(len(d['key'])) for n, d in P_.items()}, common=int(len(common)), results={})
+    for n, d in P_.items():
+        order = np.argsort(d['key'])
+        im = order[np.searchsorted(d['key'][order], common)]
+        D = {k: x[im] for k, x in d.items() if k != 'key'}
+        D.update(CR=Rc['CR'], GM=Rc['GM'])
+        if not fourpi:
+            D.update(ang=Rc['ang'], phi=Rc['phi'])
+        E = D.pop('E')
+        if E.ndim == 2:
+            E = E[:, :, None]
+        out = dict(all=stats(E, Rc['Tt'], D, np.ones(len(E), bool)), bins=[])
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            out['bins'].append(dict(lo=lo, hi=None if np.isinf(hi) else hi, **stats(E, Rc['Tt'], D, (wsum >= lo) & (wsum < hi))))
+        res['results'][n] = out
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.with_suffix('.json').write_text(json.dumps(res, indent=1))
+    cols = ['n', 'I_rel_bias', 'I_rel_rmse', 'sum_rel_bias', 'sum_rel_rmse', 'mahal2_dof', 'I_z_sd', 'fraction_slope', 'crlb_ratio'] + \
+        (['fourpi_phase_rmse_rad'] if fourpi else ['depth_bias', 'depth_rmse', 'sim_phase_rmse_rad']) + ['bg_rel_bias', 'bg_rel_rmse', 'bg_z_rms']
+    fmt = lambda x: '-' if x is None else (f'{x:d}' if isinstance(x, int) else f'{x:.3f}')
+    lines = [f"# intensity eval ({res['modality']}, seed {a.seed}, {a.batches} x {a.batch} FOV, p >= {a.p})", '',
+             f"labels {ng}; matched: reference {res['matched_reference']}, " + ', '.join(f'{n} {k}' for n, k in res['matched_per_model'].items()) +
+             f"; common {res['common']}", '']
+    for n, r in res['results'].items():
+        lines += [f'## {n} ({res["models"][n][0]}: {res["models"][n][1]})', '', '| window photons | ' + ' | '.join(cols) + ' |',
+                  '|' + '---|'*(len(cols) + 1)]
+        for b in r['bins'] + [dict(lo='all', hi=None, **r['all'])]:
+            lab = 'all' if b['lo'] == 'all' else f"{int(b['lo'])}-{'' if b['hi'] is None else int(b['hi'])}"
+            lines.append(f'| {lab} | ' + ' | '.join(fmt(b.get(c)) for c in cols) + ' |')
+        lines.append('')
+    out.with_suffix('.md').write_text('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+
+
+if __name__ == '__main__':
+    main()
