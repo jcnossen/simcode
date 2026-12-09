@@ -20,14 +20,15 @@ import torch
 from .fourpi import kin_starts
 
 
-def _grad_at(sv, th, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w, k2=None, delta=None, live=False):
+def _grad_at(sv, th, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+             k2=None, delta=None, lut_i=None, live=False):
     """Evaluate cost gradient g = dJ/dth = -J_u^T r_u - J_p^T r_p at `th` (and optionally return J_u, J_p).
     When live=True, th is treated as detached constant (pred, J_pred evaluated under no_grad) while Y, Lb, Cpl carry autograd."""
     n, p = th.shape
     dt = Y.dtype
     dev = Y.device
     with torch.no_grad():
-        sv._ctx = dict(p0=None, Wsum=None, W=None, W_per_angle=False, k2=k2, delta=delta)
+        sv._ctx = dict(p0=None, Wsum=None, W=None, W_per_angle=False, k2=k2, delta=delta, lut_i=lut_i)
         pred, J = sv.model(th.detach(), mode, Phi0, doff, m, psi, fit_phi=False)
         pred = pred.to(dt)
         J = J.to(dt)
@@ -109,7 +110,7 @@ def _damped_step(g, H, free, dt):
 
 
 def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
-                k2=None, delta=None, exact_hess=True, hess_eps=1e-4):
+                k2=None, delta=None, lut_i=None, exact_hess=True, hess_eps=1e-4):
     """Attach exact implicit-function-theorem gradients wrt (Y, Lb, Cpl) at converged optimum `th_star`."""
     n, K = th_star.shape
     dt = Y.dtype
@@ -118,7 +119,8 @@ def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, pri
     with torch.no_grad():
         Y_d, Lb_d = Y.detach(), Lb.detach()
         C_d = None if Cpl is None else Cpl.detach()
-        g0, H_gn = _grad_at(sv, th0, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w, k2, delta, live=False)
+        g0, H_gn = _grad_at(sv, th0, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+                            k2, delta, lut_i, live=False)
         if exact_hess:
             H = torch.empty(n, K, K, device=Y.device, dtype=dt)
             eps_vec = torch.full((n, K), float(hess_eps), device=Y.device, dtype=dt)
@@ -133,8 +135,10 @@ def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, pri
                     th_p[:, 2] = th_p[:, 2].clamp(z_lo, z_hi)
                     th_m[:, 2] = th_m[:, 2].clamp(z_lo, z_hi)
                 denom = (th_p[:, j] - th_m[:, j]).clamp(min=1e-12)
-                gp, _ = _grad_at(sv, th_p, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w, k2, delta, live=False)
-                gm, _ = _grad_at(sv, th_m, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w, k2, delta, live=False)
+                gp, _ = _grad_at(sv, th_p, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+                                 k2, delta, lut_i, live=False)
+                gm, _ = _grad_at(sv, th_m, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+                                 k2, delta, lut_i, live=False)
                 H[:, :, j] = (gp - gm) / denom[:, None]
             H = 0.5 * (H + H.transpose(1, 2))
             bad_h = ~torch.isfinite(H).all((1, 2))
@@ -144,7 +148,8 @@ def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, pri
             H = H_gn
         free = _free_mask(th0, g0, H, mode, sv.zr, sv.T, dt)
     # 2. Live gradient g(th0; Y, Lb, Cpl) -> exact IFT step
-    g_live = _grad_at(sv, th0, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w, k2, delta, live=True)
+    g_live = _grad_at(sv, th0, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+                      k2, delta, lut_i, live=True)
     stp = _damped_step(g_live, H.detach(), free, dt)
     # Zero out forward shift from residual numerical tolerance so forward value equals th0 exactly while keeping exact d(stp)/dtheta
     return th0 - (stp - stp.detach())
@@ -176,16 +181,19 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
     sp = torch.exp(ls)
     k2 = o.get('k2')
     delta = o.get('delta')
+    lut_i = o.get('lut_i')
     if k2 is not None:
         k2 = k2.detach().to(dt)
     if delta is not None:
         delta = delta.detach().to(dt)
+    if lut_i is not None:
+        lut_i = lut_i.detach().long()
     Phi0_d = Phi0.detach().to(dt)
     doff_d = doff.detach().to(dt)
     m_d = None if m is None else m.detach().to(dt)
     psi_d = None if psi is None else psi.detach().to(dt)
 
-    # 1. Production solve with no_grad (in float32 for speed with LUTs, or dt if float64)
+    # 1. Production solve with no_grad (in float32 for speed with LUTs, active_set=False avoids per-iter CPU-GPU sync)
     o_ng = dict(Y=Y.detach().float(), Lb=Lb.detach().float(), dxy=dxy.float(), z=z_in.float(), ls=ls.float())
     if Cpl is not None:
         o_ng['C'] = Cpl.detach().float()
@@ -193,6 +201,8 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
         o_ng['k2'] = k2.float()
     if delta is not None:
         o_ng['delta'] = delta.float()
+    if lut_i is not None:
+        o_ng['lut_i'] = lut_i
     Phi_f, doff_f = Phi0_d.float(), doff_d.float()
     m_f = None if m_d is None else m_d.float()
     psi_f = None if psi_d is None else psi_d.float()
@@ -200,7 +210,7 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
     with torch.no_grad():
         if mode == 'on':
             ron = sv.solve_flat(o_ng, Phi_f, doff_f, m_f, psi_f, mode='on', iters=iters, Lam=Lam,
-                                zstarts=zstarts, prior_w=prior_w)
+                                zstarts=zstarts, prior_w=prior_w, active_set=False)
             usek = torch.zeros(n, dtype=torch.bool, device=dev)
             sig = ron['sig'][:, :3].to(dt)
             chi2 = ron['chi2'].to(dt)
@@ -208,9 +218,9 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
             th_kin = None
         else:
             ron = sv.solve_flat(o_ng, Phi_f, doff_f, m_f, psi_f, mode='on', iters=iters, Lam=Lam,
-                                zstarts=zstarts, prior_w=prior_w)
+                                zstarts=zstarts, prior_w=prior_w, active_set=False)
             o2 = dict(o_ng, z0=ron['th'][:, 2], xy0=ron['th'][:, :2])
-            sv._ctx = dict(k2=o_ng.get('k2'), delta=o_ng.get('delta'))
+            sv._ctx = dict(k2=o_ng.get('k2'), delta=o_ng.get('delta'), lut_i=lut_i)
             k1, _ = kin_starts({'th': torch.cat([ron['th'][:, :3], o_ng['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)},
                                m_f, psi_f, sv)
             ton_def = torch.full((n, 1), -0.5, device=dev)
@@ -227,7 +237,8 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
                 rk_sub = sv.solve_flat(o2_k, Phi_f[need_k], doff_f[need_k],
                                        None if m_f is None else m_f[need_k],
                                        None if psi_f is None else psi_f[need_k],
-                                       mode='kin', kin0=k1[need_k], iters=iters, zstarts=(0.0,), prior_w=prior_w)
+                                       mode='kin', kin0=k1[need_k], iters=iters, zstarts=(0.0,), prior_w=prior_w,
+                                       active_set=False)
                 better = torch.ones(len(need_k), dtype=torch.bool, device=dev) if mode == 'kin' else (rk_sub['obj'] < rk['obj'][need_k])
                 if bool(better.any()):
                     idx_b = need_k[better]
@@ -256,6 +267,7 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
             None if m_d is None else m_d[idx_on], None if psi_d is None else psi_d[idx_on],
             'on', prior_w,
             k2=None if k2 is None else k2[idx_on], delta=None if delta is None else delta[idx_on],
+            lut_i=None if lut_i is None else lut_i[idx_on],
             exact_hess=exact_hess, hess_eps=hess_eps,
         )
         th_out[idx_on] = th_d[:, :3]
@@ -268,6 +280,7 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
             None if m_d is None else m_d[idx_k], None if psi_d is None else psi_d[idx_k],
             'kin', prior_w,
             k2=None if k2 is None else k2[idx_k], delta=None if delta is None else delta[idx_k],
+            lut_i=None if lut_i is None else lut_i[idx_k],
             exact_hess=exact_hess, hess_eps=hess_eps,
         )
         th_out[idx_k] = th_d[:, :3]

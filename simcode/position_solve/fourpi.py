@@ -318,6 +318,30 @@ class FourPiSolve:
                 if W.dim() == 6 and not ctx.get('W_per_angle', False) and W.shape[1] == self.T:
                     return self._readout_frames(x, y, z, Phi, doff, W)
                 return self._readout_angle(x, y, z, Phi, doff, W)
+        tabs_bank = getattr(self, 'tabs_bank', None)
+        lut_i = ctx.get('lut_i')
+        if tabs_bank is not None and lut_i is not None:
+            xr, zr = self.tab_lim
+            n = len(x)
+            delta_n = ctx.get('delta')
+            n_psf = int(self._tabs_bank_npsf)
+            pc = torch.stack([x[:, None] + doff[:, :, 0], y[:, None] + doff[:, :, 1], z[:, None].expand(n, 4)], -1)  # [n, 4, 3]
+            g = torch.stack([pc[..., 0] / xr, pc[..., 1] / xr, (pc[..., 2] - zr[0]) / (zr[1] - zr[0]) * 2 - 1], -1)   # [n, 4, 3]
+            grid = g.permute(1, 0, 2)[:, :, None, None, :].to(tabs_bank[0].dtype)                                      # [4, n, 1, 1, 3]
+            ar = torch.arange(n, device=x.device)
+            out = []
+            for a in range(nA):
+                tab_a = tabs_bank[0 if len(tabs_bank) == 1 else a]                                                     # [4, n_psf*12*K, nz, ny, nx]
+                o = torch.nn.functional.grid_sample(tab_a, grid, mode='bilinear', align_corners=True, padding_mode='border')
+                # [4, n_psf, 4, 3, K, n] -> gather (lut_i, ar) -> [4, n, 4, 3, K] -> [n, 4, 4, 3, K]
+                Kt = o[:, :, :, 0, 0].reshape(4, n_psf, 4, 3, K, n)[:, lut_i, :, :, :, ar].permute(1, 0, 2, 3, 4).to(x.dtype)
+                da = (delta_n if (delta_n is not None and a > 0) else self.delta[a])
+                ph = Phi + da
+                cP, sP = torch.cos(ph)[:, None, None, None], torch.sin(ph)[:, None, None, None]
+                val = Kt[:, :, :, 0] + cP * Kt[:, :, :, 1] - sP * Kt[:, :, :, 2]                                       # [n, 4, 4, K]
+                dp = -sP * Kt[:, :, :1, 1] - cP * Kt[:, :, :1, 2]                                                      # [n, 4, 1, K]
+                out.append(torch.cat([val, dp], 2).transpose(2, 3))                                                    # [n, 4, K, 5]
+            return torch.stack(out, 1), None
         tabs_a = getattr(self, 'tabs_angle', None)
         if tabs_a is not None:
             xr, zr = self.tab_lim
@@ -529,7 +553,7 @@ class FourPiSolve:
         Y = o['Y']; Lb = o['Lb']
         Cpl = o.get('C')
         full_ctx = dict(p0=o.get('p0'), Wsum=o.get('Wsum'), W=o.get('W'), W_per_angle=bool(o.get('W_per_angle', False)),
-                        k2=o.get('k2'), delta=o.get('delta'))
+                        k2=o.get('k2'), delta=o.get('delta'), lut_i=o.get('lut_i'))
         self._ctx = full_ctx
         nb = 4 if o.get('Wsum') is not None else 0
         sb_full = o.get('sb')
@@ -551,6 +575,7 @@ class FourPiSolve:
                     W_per_angle=full_ctx['W_per_angle'],
                     k2=None if full_ctx['k2'] is None else full_ctx['k2'][idx],
                     delta=None if full_ctx['delta'] is None else full_ctx['delta'][idx],
+                    lut_i=None if full_ctx['lut_i'] is None else full_ctx['lut_i'][idx],
                 )
                 Y_s, Lb_s, Phi_s, doff_s = Y[idx], Lb[idx], Phi0[idx], doff[idx]
                 Cpl_s = None if Cpl is None else Cpl[idx]
@@ -814,13 +839,13 @@ class FourPiSolve:
         return res
 
     def solve_flat(self, o, Phi0, doff, m, psi, mode='on', iters=20, Lam=0.257,
-                   zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None):
+                   zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None, active_set=True):
         """Fast K=1 flat-sum LUT solver for FramewiseIntNet4Pi (total per-(frame, channel) photons + 24x24 L + 24x3 C)."""
         if getattr(self, 'tabs_angle', None) is None or getattr(self, '_flat_meta', None) is None or getattr(self, 'K', None) != 1:
             self.build_flat_tables()
         o_lut = {k: v for k, v in o.items() if k not in ('W', 'p0')}
         return self.solve(o_lut, Phi0, doff, m, psi, mode=mode, iters=iters, Lam=Lam, zstarts=zstarts,
-                          prior_w=prior_w, fit_phi=fit_phi, phistarts=phistarts, kin0=kin0)
+                          prior_w=prior_w, fit_phi=fit_phi, phistarts=phistarts, kin0=kin0, active_set=active_set)
 
 
 def kin_start(rf, m, psi, sv):

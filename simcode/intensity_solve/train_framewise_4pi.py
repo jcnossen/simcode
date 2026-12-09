@@ -36,14 +36,15 @@ DEFAULTS = dict(
     slope_norm='est', slope_floor=0.1, keep_checkpoints=True, init_from=None,
     rn_maps=None, rn_map_prob=0.85, bright_jit=0.0,
     # Stage-2 differentiable 3D 4Pi-SIMFLUX position-solve fine-tuning (1:1 mirror of train_framewise.py)
-    stage='maps', val_solve=False, w_anchor=0.5, max_solve=384,
-    solve_mode='auto', solve_iters=20, solve_coh=1.0, solve_zstarts=(-1.0, 0.0, 1.0),
+    stage='maps', val_solve=False, w_anchor=0.5, max_solve=512,
+    solve_mode='auto', solve_iters=20, solve_coh=1.0, solve_zstarts=(-0.5, 0.0, 0.5),
     solve_sig_floor_xy=0.02, solve_sig_floor_z=0.002, px_nm=108.33,
 )
 
 
 def build_flat_solver_bank(S, coh=1.0):
-    """Build one K=1 flat-sum FourPiSolve table per PSF variant in S.sim.luts (exact match to each scene's lut_i)."""
+    """Build a single batched K=1 flat-sum FourPiSolve containing all PSF variants in S.sim.luts
+    (tabs_bank [4, n_psf*12, nz, ny, nx] per angle -> 1 batched grid_sample for all LUTs & channels)."""
     from simcode.position_solve.fourpi import FourPiSolve
     zr = tuple(S.args.get('sim', {}).get('zlut', (-0.6, 0.6)))
     bank = []
@@ -54,11 +55,21 @@ def build_flat_solver_bank(S, coh=1.0):
         sv.luts_angle = None if luts_a1 is None else [lut, luts_a1[i]]
         sv.build_flat_tables()
         bank.append(sv)
-    return bank
+    sv0 = bank[0]
+    nA = len(sv0.tabs_angle)
+    n_psf = len(bank)
+    nz, ny, nx = sv0.tabs_angle[0].shape[-3:]
+    sv0.tabs_bank = [
+        torch.stack([sv.tabs_angle[a][:, :12] for sv in bank], dim=1)
+        .reshape(4, n_psf * 12, nz, ny, nx).contiguous()
+        for a in range(nA)
+    ]
+    sv0._tabs_bank_npsf = n_psf
+    return [sv0]
 
 
 def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
-    """Run FourPiSolve.solve_flat (or solve_flat_diff when diff=True) grouped by scene lut_i."""
+    """Run FourPiSolve.solve_flat_diff (batched across all scene lut_i in a single call when tabs_bank is packed)."""
     from simcode.position_solve.fourpi_diff import solve_flat_diff
     I = o['I'][sel].float()[..., None]                                                    # [m, T, 4, 1]
     Lb = o['L'][sel].float()                                                              # [m, 24, 24]
@@ -75,7 +86,7 @@ def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
     lut_i = v['lut_i'][sel].long() if 'lut_i' in v else torch.zeros(len(I), device=I.device, dtype=torch.long)
     mode = str(cfg.get('solve_mode', 'auto'))
     iters = int(cfg.get('solve_iters', 20))
-    zstarts = tuple(float(x) for x in cfg.get('solve_zstarts', (-1.0, 0.0, 1.0)))
+    zstarts = tuple(float(x) for x in cfg.get('solve_zstarts', (-0.5, 0.0, 0.5)))
 
     n = len(I)
     if n == 0:
@@ -84,6 +95,8 @@ def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
     if len(sv_bank) == 1:
         oi = dict(Y=I, Lb=Lb, C=Cpl, dxy=dxy, z=z, ls=ls, k2=k2, delta=delta)
         sv = sv_bank[0]
+        if getattr(sv, 'tabs_bank', None) is not None:
+            oi['lut_i'] = lut_i.clamp(0, int(sv._tabs_bank_npsf) - 1)
         if diff:
             return solve_flat_diff(sv, oi, Phi0, doff, m_dep, psi, mode=mode, iters=iters, zstarts=zstarts)
         with torch.no_grad():
