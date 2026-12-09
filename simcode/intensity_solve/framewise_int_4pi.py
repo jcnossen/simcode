@@ -299,11 +299,29 @@ def prepare_4pi(S, A, sc, p_min, K=17, calibration=None):
     det = dict(b=b, ctr=ctr, off=off, lsig=torch.log(sxyz), z=z, p=r['p'].float(),
                splat=splat_map_4pi(B, C, H, W, b, ctr, r['p']))
     It = own[ie].sum((-1, -2))                                                            # [m, T, C]
-    Ni_full = sc['gt']['T'][gi].float()                                                   # [m, T, C] (17x17 rendered)
+    G = sc['gt']
+    Ni_full = G['T'][gi].float()                                                          # [m, T, C] (17x17 rendered)
+    # Local solve metadata for Stage-2 differentiable FourPiSolve.solve_flat
+    b_m = b[ie]
+    cx_m, cy_m = cx[ie].float(), cy[ie].float()
+    pos_true = torch.stack([lab['x'][ig], lab['y'][ig], lab['z'][ig]], 1).float()
+    pos_true_local = torch.stack([lab['x'][ig].float() - cx_m, lab['y'][ig].float() - cy_m, lab['z'][ig].float()], 1)
+    k2_m = G['k'][gi].float()                                                             # [m, 2, 2]
+    ang_idx = torch.tensor([0, 0, 0, 1, 1, 1], device=dev, dtype=torch.long)
+    st_idx = torch.tensor([0, 1, 2, 0, 1, 2], device=dev, dtype=torch.long)
+    psi_raw = G['psi'][gi].float()[:, ang_idx, st_idx]                                    # [m, 6]
+    Xg = cx_m + sc['ox'][b_m].float()
+    Yg = cy_m + sc['oy'][b_m].float()
+    kk = k2_m[:, ang_idx]                                                                 # [m, 6, 2]
+    psi_local = psi_raw - (kk[..., 0] * Xg[:, None] + kk[..., 1] * Yg[:, None])           # [m, 6]
+    on_all = (G['q'][gi].float().min(1).values > 0.999).float() if len(gi) else torch.zeros(0, device=dev)
     return dict(img=img, rn2=rn2, S=Sf, grids=grids, bg_t=bg_t, em_t=em_t, det=det, own_t=own,
                 ie=ie, gi=gi, It=It, Ni=Ni_full, matched=matched,
-                pos_true=torch.stack([lab['x'][ig], lab['y'][ig], lab['z'][ig]], 1).float(),
-                pos_det=torch.stack([x, y, z], 1)[ie], lsig=det['lsig'][ie], b=b[ie],
+                pos_true=pos_true, pos_true_local=pos_true_local,
+                pos_det=torch.stack([x, y, z], 1)[ie], dxy=dxy[ie], doff=doff[ie], lsig=det['lsig'][ie], b=b_m,
+                Phi0=G['Phi'][gi].float(), delta=G['delta'][gi].float(), k2=k2_m,
+                m_dep=G['m'][gi].float(), psi_local=psi_local, on_all=on_all,
+                lut_i=sc['scene']['lut_i'][b_m].long() if 'scene' in sc and 'lut_i' in sc['scene'] else torch.zeros(len(ie), device=dev, dtype=torch.long),
                 n_det=n, n_gt=len(lab['x']))
 
 

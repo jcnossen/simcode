@@ -322,6 +322,7 @@ class FourPiSolve:
         if tabs_a is not None:
             xr, zr = self.tab_lim
             n = len(x)
+            delta_n = ctx.get('delta')
             out = [[] for _ in range(nA)]; outg = [[] for _ in range(nA)]
             for c in range(4):
                 pc = torch.stack([x + doff[:, c, 0], y + doff[:, c, 1], z], 1)
@@ -331,7 +332,8 @@ class FourPiSolve:
                     tab_c = tabs_a[0 if len(tabs_a) == 1 else a][c:c + 1]     # [1, 21*K, nz, ny, nx]
                     o = torch.nn.functional.grid_sample(tab_c, grid, mode='bilinear', align_corners=True, padding_mode='border')
                     Kt = o[0, :, :, 0, 0].T.reshape(n, 7, 3, K)               # [n, (val,dx,dy,dz,gx,gy,gz), comp, K]
-                    ph = Phi + self.delta[a]
+                    da = (delta_n if (delta_n is not None and a > 0) else self.delta[a])
+                    ph = Phi + da
                     cP, sP = torch.cos(ph)[:, None, None], torch.sin(ph)[:, None, None]
                     val = Kt[:, :, 0] + cP * Kt[:, :, 1] - sP * Kt[:, :, 2]   # [n, 7, K]
                     dp = -sP * Kt[:, :1, 1] - cP * Kt[:, :1, 2]
@@ -424,13 +426,14 @@ class FourPiSolve:
 
     def pattern(self, x, y, m, psi):
         """m [n,T] or [n], psi [n,T] -> factor, d/dx, d/dy [n,T]; 1D wave per angle (self.k) or the full 2D wave vectors
-        (self.k2): the estimated pattern is rotated by a few mrad, which the 1D form puts into psi at the candidate pixel only.
-        No pattern (self.k None): factor 1, derivatives 0 (m, psi ignored)"""
-        k2 = getattr(self, 'k2', None)
+        (self.k2 or per-emitter ctx['k2'] [n, 2, 2]). No pattern (self.k None and k2 None): factor 1, derivatives 0."""
+        ctx = getattr(self, '_ctx', None) or {}
+        k2 = ctx.get('k2') if ctx.get('k2') is not None else getattr(self, 'k2', None)
         if self.k is None and k2 is None:
             one = torch.ones(len(x), self.T, device=x.device, dtype=x.dtype)
             return one, torch.zeros_like(one), torch.zeros_like(one)
         m = m if m.dim() == 2 else m[:, None].expand(-1, self.T)
+        k2_batch = torch.is_tensor(k2) and k2.dim() == 3
         P = []; dPx = []; dPy = []
         for t in range(self.T):
             a = self.ang[t]
@@ -440,6 +443,12 @@ class FourPiSolve:
                 P.append(1 + m[:, t] * torch.cos(arg))
                 d = -m[:, t] * self.k[a] * torch.sin(arg)
                 dPx.append(d if a == 0 else torch.zeros_like(d)); dPy.append(d if a == 1 else torch.zeros_like(d))
+            elif k2_batch:
+                kx, ky = k2[:, a, 0], k2[:, a, 1]
+                arg = kx * x + ky * y - psi[:, t]
+                P.append(1 + m[:, t] * torch.cos(arg))
+                d = -m[:, t] * torch.sin(arg)
+                dPx.append(d * kx); dPy.append(d * ky)
             else:
                 arg = k2[a][0] * x + k2[a][1] * y - psi[:, t]
                 P.append(1 + m[:, t] * torch.cos(arg))
@@ -473,8 +482,8 @@ class FourPiSolve:
             t = torch.arange(T, device=th.device, dtype=th.dtype)[None]
             a1 = torch.minimum(t + 1, toff[:, None]); a0 = torch.maximum(t, ton[:, None])
             q_raw = a1 - a0; q = q_raw.clamp(0, 1)
-            dq_off = ((toff[:, None] < t + 1) & (toff[:, None] > t) & (q_raw > 0)).float()
-            dq_on = -((ton[:, None] > t) & (ton[:, None] < t + 1) & (q_raw > 0)).float()
+            dq_off = ((toff[:, None] < t + 1) & (toff[:, None] > t) & (q_raw > 0)).to(th.dtype)
+            dq_on = -((ton[:, None] > t) & (ton[:, None] < t + 1) & (q_raw > 0)).to(th.dtype)
             Pt, dPx, dPy = self.pattern(x, y, m, psi)
             Nt = F[:, None] * q * Pt
             dN = torch.stack([F[:, None] * q * dPx, F[:, None] * q * dPy, torch.zeros_like(Pt), q * Pt,
@@ -486,16 +495,16 @@ class FourPiSolve:
             dN = torch.stack([F[:, None] * dPx, F[:, None] * dPy, torch.zeros_like(Pt), Pt], -1)
         else:
             Nt = th[:, 3:3 + T]
-            dN = torch.cat([torch.zeros(n, T, 3, device=th.device), torch.eye(T, device=th.device)[None].expand(n, T, T)], -1)
+            dN = torch.cat([torch.zeros(n, T, 3, device=th.device, dtype=th.dtype), torch.eye(T, device=th.device, dtype=th.dtype)[None].expand(n, T, T)], -1)
         npad = (1 if fit_phi else 0) + nb
         if npad:
-            dN = torch.cat([dN, torch.zeros(n, T, npad, device=th.device)], -1)
+            dN = torch.cat([dN, torch.zeros(n, T, npad, device=th.device, dtype=th.dtype)], -1)
         pred = Nt[:, :, None, None] * A[..., 0]
-        geo = [A[..., 1:4], torch.zeros(*A.shape[:-1], nk, device=th.device)]
+        geo = [A[..., 1:4], torch.zeros(*A.shape[:-1], nk, device=th.device, dtype=th.dtype)]
         if fit_phi:
             geo.append(A[..., 4:5])
         if nb:
-            geo.append(torch.zeros(*A.shape[:-1], nb, device=th.device))
+            geo.append(torch.zeros(*A.shape[:-1], nb, device=th.device, dtype=th.dtype))
         J = Nt[:, :, None, None, None] * torch.cat(geo, -1) + dN[:, :, None, None, :] * A[..., 0:1]
         if nb:   # residual background per channel, common to the frames
             b = th[:, p - 4:]
@@ -519,7 +528,8 @@ class FourPiSolve:
         if mode == 'kin' and T < 2: raise ValueError("FourPiSolve: mode 'kin' needs T >= 2 frames")
         Y = o['Y']; Lb = o['Lb']
         Cpl = o.get('C')
-        full_ctx = dict(p0=o.get('p0'), Wsum=o.get('Wsum'), W=o.get('W'), W_per_angle=bool(o.get('W_per_angle', False)))
+        full_ctx = dict(p0=o.get('p0'), Wsum=o.get('Wsum'), W=o.get('W'), W_per_angle=bool(o.get('W_per_angle', False)),
+                        k2=o.get('k2'), delta=o.get('delta'))
         self._ctx = full_ctx
         nb = 4 if o.get('Wsum') is not None else 0
         sb_full = o.get('sb')
@@ -539,6 +549,8 @@ class FourPiSolve:
                     Wsum=None if full_ctx['Wsum'] is None else full_ctx['Wsum'][idx],
                     W=None if full_ctx['W'] is None else full_ctx['W'][idx],
                     W_per_angle=full_ctx['W_per_angle'],
+                    k2=None if full_ctx['k2'] is None else full_ctx['k2'][idx],
+                    delta=None if full_ctx['delta'] is None else full_ctx['delta'][idx],
                 )
                 Y_s, Lb_s, Phi_s, doff_s = Y[idx], Lb[idx], Phi0[idx], doff[idx]
                 Cpl_s = None if Cpl is None else Cpl[idx]
@@ -562,7 +574,7 @@ class FourPiSolve:
                 ru = torch.linalg.solve_triangular(Lb_s, r[..., None], upper=False)[..., 0].reshape(ns, -1)
                 Ju = torch.linalg.solve_triangular(Lb_s, J, upper=False).reshape(ns, -1, th_s.shape[1])
             rp = (mu_s - th_s[:, :3]) / sp_s * prior_w
-            Jp = torch.zeros(ns, 3 + nb, th_s.shape[1], device=dev)
+            Jp = torch.zeros(ns, 3 + nb, th_s.shape[1], device=dev, dtype=th_s.dtype)
             for i in range(3): Jp[:, i, i] = prior_w / sp_s[:, i]
             if nb:
                 pb = th_s.shape[1] - 4
@@ -593,12 +605,12 @@ class FourPiSolve:
                     th = torch.cat([th, (Phi0 + ph)[:, None]], 1)
                 if nb:
                     th = torch.cat([th, torch.zeros(n, 4, device=dev)], 1)
-            lam = torch.full((n,), 1e-2, device=dev)
+            lam = torch.full((n,), 1e-2, device=dev, dtype=th.dtype)
             r_a, J_a, _ = resid(th)
             obj = (r_a ** 2).sum(1)
             obj_a = obj
             act = torch.arange(n, device=dev)
-            eye = torch.eye(th.shape[1], device=dev)
+            eye = torch.eye(th.shape[1], device=dev, dtype=th.dtype)
             for it in range(iters):
                 if len(act) == 0:
                     break

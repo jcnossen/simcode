@@ -9,6 +9,7 @@ Mirrors train_framewise.py (TIRF-SIM) identically:
 """
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +35,81 @@ DEFAULTS = dict(
     freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32,
     slope_norm='est', slope_floor=0.1, keep_checkpoints=True, init_from=None,
     rn_maps=None, rn_map_prob=0.85, bright_jit=0.0,
+    # Stage-2 differentiable 3D 4Pi-SIMFLUX position-solve fine-tuning (1:1 mirror of train_framewise.py)
+    stage='maps', val_solve=False, w_anchor=0.5, max_solve=384,
+    solve_mode='auto', solve_iters=20, solve_coh=1.0, solve_zstarts=(-1.0, 0.0, 1.0),
+    solve_sig_floor_xy=0.02, solve_sig_floor_z=0.002, px_nm=108.33,
 )
+
+
+def build_flat_solver_bank(S, coh=1.0):
+    """Build one K=1 flat-sum FourPiSolve table per PSF variant in S.sim.luts (exact match to each scene's lut_i)."""
+    from simcode.position_solve.fourpi import FourPiSolve
+    zr = tuple(S.args.get('sim', {}).get('zlut', (-0.6, 0.6)))
+    bank = []
+    luts_a1 = getattr(S.sim, 'luts_a1', None)
+    for i, lut in enumerate(S.sim.luts):
+        sv = FourPiSolve(lut, (('flat', 0.0),), P=int(S.sim.P), dev=S.device, zr=zr)
+        sv.coh_scale = float(coh)
+        sv.luts_angle = None if luts_a1 is None else [lut, luts_a1[i]]
+        sv.build_flat_tables()
+        bank.append(sv)
+    return bank
+
+
+def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
+    """Run FourPiSolve.solve_flat (or solve_flat_diff when diff=True) grouped by scene lut_i."""
+    from simcode.position_solve.fourpi_diff import solve_flat_diff
+    I = o['I'][sel].float()[..., None]                                                    # [m, T, 4, 1]
+    Lb = o['L'][sel].float()                                                              # [m, 24, 24]
+    Cpl = o['Cpl'][sel].float()                                                           # [m, 24, 3]
+    dxy = v['dxy'][sel].float()
+    z = v['pos_det'][sel, 2].float()
+    ls = v['lsig'][sel].float()
+    Phi0 = v['Phi0'][sel].float()
+    doff = v['doff'][sel].float()
+    m_dep = v['m_dep'][sel].float()
+    psi = v['psi_local'][sel].float()
+    k2 = v['k2'][sel].float()
+    delta = v['delta'][sel].float()
+    lut_i = v['lut_i'][sel].long() if 'lut_i' in v else torch.zeros(len(I), device=I.device, dtype=torch.long)
+    mode = str(cfg.get('solve_mode', 'auto'))
+    iters = int(cfg.get('solve_iters', 20))
+    zstarts = tuple(float(x) for x in cfg.get('solve_zstarts', (-1.0, 0.0, 1.0)))
+
+    n = len(I)
+    if n == 0:
+        z3 = I.new_zeros((0, 3))
+        return dict(th=z3, sig=z3)
+    if len(sv_bank) == 1:
+        oi = dict(Y=I, Lb=Lb, C=Cpl, dxy=dxy, z=z, ls=ls, k2=k2, delta=delta)
+        sv = sv_bank[0]
+        if diff:
+            return solve_flat_diff(sv, oi, Phi0, doff, m_dep, psi, mode=mode, iters=iters, zstarts=zstarts)
+        with torch.no_grad():
+            return solve_flat_diff(sv, oi, Phi0, doff, m_dep, psi, mode=mode, iters=iters, zstarts=zstarts)
+
+    ths, sigs, idxs = [], [], []
+    uniq = torch.unique(lut_i).tolist()
+    for li in uniq:
+        idx = torch.nonzero(lut_i == int(li), as_tuple=False).reshape(-1)
+        oi = dict(Y=I[idx], Lb=Lb[idx], C=Cpl[idx], dxy=dxy[idx], z=z[idx], ls=ls[idx],
+                  k2=k2[idx], delta=delta[idx])
+        sv = sv_bank[min(int(li), len(sv_bank) - 1)]
+        if diff:
+            r = solve_flat_diff(sv, oi, Phi0[idx], doff[idx], m_dep[idx], psi[idx],
+                                mode=mode, iters=iters, zstarts=zstarts)
+        else:
+            with torch.no_grad():
+                r = solve_flat_diff(sv, oi, Phi0[idx], doff[idx], m_dep[idx], psi[idx],
+                                    mode=mode, iters=iters, zstarts=zstarts)
+        ths.append(r['th'])
+        sigs.append(r['sig'])
+        idxs.append(idx)
+    perm = torch.cat(idxs, 0)
+    inv = torch.empty_like(perm)
+    inv[perm] = torch.arange(n, device=perm.device)
+    return dict(th=torch.cat(ths, 0)[inv], sig=torch.cat(sigs, 0)[inv])
 
 
 def make_sim4pi(cfg, seed, batch):
@@ -53,6 +128,10 @@ def make_sim4pi(cfg, seed, batch):
 class Framewise4PiTask:
     weight_stem = 'framewise_int_4pi'
     use_tensorboard = True
+    stage = 'maps'
+    val_solve = False
+    sv_val_bank = None
+    sv_train_bank = None
 
     def setup(self, cfg, di):
         dev = di['dev']
@@ -70,10 +149,14 @@ class Framewise4PiTask:
                               norm=cfg['slope_norm'], floor=cfg['slope_floor'])
         self.w = dict(cfg.get('weights') or {})
         self.keep = bool(cfg.get('keep_checkpoints', True))
+        self.stage = str(cfg.get('stage', 'maps'))
+        self.val_solve = bool(cfg.get('val_solve', False)) or (self.stage == 'solve')
+        self.sv_val_bank = None
+        self.sv_train_bank = None
         self.ctl_net = net
         self.cur_step = 0
         meta = dict(arch='framewise_int_4pi', wls_free=True, model=net.kwargs(), init_from=cfg.get('init_from'),
-                    base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'], modality='fourpi',
+                    stage=self.stage, base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'], modality='fourpi',
                     p_val=cfg['p_val'], photon_label=cfg['photon_label'], label_min=cfg['label_min'],
                     units='I [T, C]: photoelectrons of the emitter inside the K x K native support per frame and channel')
         return net, meta
@@ -87,6 +170,8 @@ class Framewise4PiTask:
 
     def build_val_data(self, cfg, di):
         S = make_sim4pi(cfg, int(cfg['seed']) + 7, int(cfg.get('val_batch', cfg['batch'])))
+        if self.val_solve and self.sv_val_bank is None:
+            self.sv_val_bank = build_flat_solver_bank(S, coh=float(cfg.get('solve_coh', 1.0)))
         K = int(cfg['model'].get('K', 17))
         out = []
         for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7):
@@ -100,6 +185,8 @@ class Framewise4PiTask:
 
     def train_stream(self, cfg, di, start_step, steps):
         S = make_sim4pi(cfg, int(cfg['seed']) + di['rank'] * 100003, cfg['batch'])
+        if self.stage == 'solve' and self.sv_train_bank is None:
+            self.sv_train_bank = build_flat_solver_bank(S, coh=float(cfg.get('solve_coh', 1.0)))
         K = int(cfg['model'].get('K', 17))
         for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
             v = F4.prepare_4pi(S, self.A, sc, cfg['p_min_train'], K, self.cal)
@@ -140,10 +227,47 @@ class Framewise4PiTask:
         ls = (lam.detach().clone() * (slope - 1.) ** 2 * ok).sum() / ok.sum().clamp(min=1)
         loss = loss + ls
         parts['slope_loss'] = float(ls.detach())
+        if self.stage == 'solve':
+            lpos, ppos = self._solve_loss(o, v, cfg)
+            parts.update(ppos, stage1=float(loss.detach()))
+            loss = lpos + float(cfg.get('w_anchor', 0.5)) * loss
         if not torch.isfinite(loss):
             raise ValueError('non-finite loss')
         parts.update({f'lam_b{i}': float(x) for i, x in enumerate(raw_net.slope_lambda.tolist())})
         return loss, dict(parts, nll=float(loss.detach()))
+
+    def _solve_loss(self, o, v, cfg):
+        """Stage-2 3D position-solve loss through fourpi_diff.solve_flat_diff:
+        0.5 * sum_{d=x,y,z} ((th_d - xyz_true_d) / clamp(sig_d.detach(), min=floor_d))^2 on right-fringe/lobe matched rows."""
+        n = len(v['ie'])
+        if n < 2 or not self.sv_train_bank:
+            return o['I'].sum() * 0.0, dict(pos_loss=float('nan'), wf_xy=0.0, wf_z=0.0)
+        ms = int(cfg.get('max_solve') or 0)
+        if ms and n > ms:
+            sel = torch.randperm(n, device=o['I'].device)[:ms]
+        else:
+            sel = slice(None)
+        so = _solve_4pi_batch(self.sv_train_bank, o, v, sel, cfg, diff=True)
+        r = so['th']                                                                      # [m, 3]
+        f_xy = float(cfg.get('solve_sig_floor_xy', 0.02))
+        f_z = float(cfg.get('solve_sig_floor_z', 0.002))
+        fl = r.new_tensor([f_xy, f_xy, f_z])
+        s_cal = torch.maximum(so['sig'].detach(), fl)
+        xyzt = v['pos_true_local'][sel].float()
+        k2 = v['k2'][sel].float()
+        with torch.no_grad():
+            e = r.detach() - xyzt
+            fin = torch.isfinite(r).all(1) & torch.isfinite(s_cal).all(1)
+            wf_xy = (k2[:, :, 0] * e[:, None, 0] + k2[:, :, 1] * e[:, None, 1]).abs().amax(1) > math.pi
+            wf_z = e[:, 2].abs() > 0.125
+            use = fin & ~wf_xy & ~wf_z
+        if int(use.sum()) < 2:
+            return r.sum() * 0.0, dict(pos_loss=float('nan'),
+                                       wf_xy=float(wf_xy.float().mean()), wf_z=float(wf_z.float().mean()))
+        err = (r[use] - xyzt[use]) / s_cal[use]
+        lpos = 0.5 * err.pow(2).sum(1).mean()
+        return lpos, dict(pos_loss=float(lpos.detach()),
+                          wf_xy=float(wf_xy.float().mean()), wf_z=float(wf_z.float().mean()))
 
     @torch.no_grad()
     def evaluate(self, net, val_data):
@@ -180,6 +304,10 @@ class Framewise4PiTask:
                        EMIN=c(ev[:, 0]), COND=c(ev[:, -1] / ev[:, 0]))
             if 'nn' in v:
                 rec['NN'] = c(v['nn'])
+            if self.val_solve and self.sv_val_bank:
+                so = _solve_4pi_batch(self.sv_val_bank, o, v, slice(None), self.cfg, diff=False)
+                rec.update(POS_R=c(so['th']), POS_S=c(so['sig']), POS_XYZT=c(v['pos_true_local']),
+                           POS_K2=c(v['k2']), POS_ON=c(v['on_all']) if 'on_all' in v else np.ones(n, np.float32))
             for k, x in rec.items():
                 acc.setdefault(k, []).append(x)
         if was:
@@ -231,6 +359,36 @@ class Framewise4PiTask:
         ctl = self.ctl_net
         res.update({f'lam_b{i}': float(x) for i, x in enumerate(ctl.slope_lambda.tolist())})
         res.update({f'slope_ema_b{i}': float(x) for i, x in enumerate(ctl.slope_ema.tolist())})
+        if 'POS_R' in D:
+            px_nm = float(self.cfg.get('px_nm', 108.33))
+            e = D['POS_R'] - D['POS_XYZT']
+            f_xy = float(self.cfg.get('solve_sig_floor_xy', 0.02))
+            f_z = float(self.cfg.get('solve_sig_floor_z', 0.002))
+            s_c = np.maximum(D['POS_S'], np.array([f_xy, f_xy, f_z], dtype=np.float32))
+            k2 = D['POS_K2']
+            wf_xy = np.abs(k2[:, :, 0] * e[:, None, 0] + k2[:, :, 1] * e[:, None, 1]).max(1) > np.pi
+            wf_z = np.abs(e[:, 2]) > 0.125
+            fin = np.isfinite(e).all(1) & np.isfinite(D['POS_S']).all(1)
+            use = fin & ~wf_xy & ~wf_z
+            on_u = use & (D['POS_ON'] > 0.5)
+            res['pos_xy_rmse_nm'] = float(np.sqrt((e[use, :2] ** 2).sum(1).mean() / 2) * px_nm) if use.any() else float('nan')
+            res['pos_z_rmse_nm'] = float(np.sqrt((e[use, 2] ** 2).mean()) * 1000.0) if use.any() else float('nan')
+            res['pos_xy_rmse_all_nm'] = float(np.sqrt((e[fin, :2] ** 2).sum(1).mean() / 2) * px_nm) if fin.any() else float('nan')
+            res['pos_z_rmse_all_nm'] = float(np.sqrt((e[fin, 2] ** 2).mean()) * 1000.0) if fin.any() else float('nan')
+            res['pos_xy_rmse_on_nm'] = float(np.sqrt((e[on_u, :2] ** 2).sum(1).mean() / 2) * px_nm) if on_u.any() else float('nan')
+            res['pos_z_rmse_on_nm'] = float(np.sqrt((e[on_u, 2] ** 2).mean()) * 1000.0) if on_u.any() else float('nan')
+            res['pos_bias_x_nm'] = float(e[use, 0].mean() * px_nm) if use.any() else float('nan')
+            res['pos_bias_y_nm'] = float(e[use, 1].mean() * px_nm) if use.any() else float('nan')
+            res['pos_bias_z_nm'] = float(e[use, 2].mean() * 1000.0) if use.any() else float('nan')
+            res['pos_cal_z_rms_xy'] = float(np.sqrt(((e[use, :2] / s_c[use, :2]) ** 2).mean())) if use.any() else float('nan')
+            res['pos_cal_z_rms_z'] = float(np.sqrt(((e[use, 2] / s_c[use, 2]) ** 2).mean())) if use.any() else float('nan')
+            res['pos_wf_xy'] = float(wf_xy[fin].mean()) if fin.any() else float('nan')
+            res['pos_wf_z'] = float(wf_z[fin].mean()) if fin.any() else float('nan')
+            if self.stage == 'solve' and use.sum() >= 2:
+                res['val_pos_loss'] = float(0.5 * ((e[use] / s_c[use]) ** 2).sum(1).mean())
+                res['val_pos_nll'] = float((0.5 * (e[use] / s_c[use]) ** 2 + np.log(s_c[use])).sum(1).mean())
+                res['val_stage1'] = res['val_nll']
+                res['val_nll'] = res['val_pos_nll'] + float(self.cfg.get('w_anchor', 0.5)) * res['val_stage1']
         cfg = self.cfg
         if net is ctl:
             if self.cur_step <= int(cfg['slope_start']):
@@ -261,7 +419,13 @@ class Framewise4PiTask:
                 f'slope_bins=[{j("slope_b", ".2f")}] lam=[{j("lam_b", ".2f", ev_raw)}] frozen={int(r("ctl_frozen"))} '
                 f'ratio_med={g("sum_ratio_median"):.3f} lt02={g("sum_ratio_lt02"):.3f} '
                 f'L(min/cond)={g("L_eig_min_br"):.2f}/{g("L_cond_br"):.1f} '
-                f'maps(bg/em/own)={g("map_bg_noise_rms"):.3f}/{g("map_em_noise_rms"):.3f}/{g("map_own_noise_rms"):.3f}')
+                f'maps(bg/em/own)={g("map_bg_noise_rms"):.3f}/{g("map_em_noise_rms"):.3f}/{g("map_own_noise_rms"):.3f}'
+                + (f' | pos_xy={g("pos_xy_rmse_nm"):.2f}nm pos_z={g("pos_z_rmse_nm"):.2f}nm '
+                   f'(on={g("pos_xy_rmse_on_nm"):.2f}/{g("pos_z_rmse_on_nm"):.2f}) '
+                   f'bias={g("pos_bias_x_nm"):+.2f}/{g("pos_bias_y_nm"):+.2f}/{g("pos_bias_z_nm"):+.2f}nm '
+                   f'z_rms={g("pos_cal_z_rms_xy"):.2f}/{g("pos_cal_z_rms_z"):.2f} '
+                   f'wf={g("pos_wf_xy"):.3f}/{g("pos_wf_z"):.3f}'
+                   if self.val_solve else ''))
 
 
 def main(argv=None):

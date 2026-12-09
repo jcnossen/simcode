@@ -120,3 +120,47 @@ def test_framewise_4pi_per_ch_scale_independence(tmp_path):
     with torch.no_grad():
         _, ho2 = net2(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
         assert torch.allclose(ho1['I'], ho2['I'], atol=1e-5)
+
+
+def test_framewise_4pi_stage2_solve_loss_and_eval():
+    """Stage-2 (stage='solve') runs solve_flat_diff end-to-end, backprops finite grads, and logs 3D metrics."""
+    from tests.test_fourpi_diff import _SmoothFourPiSolve
+    torch.manual_seed(11)
+    v = _batch_4pi(cin_det=8)
+    m = len(v['ie'])
+    v['dxy'] = v['det']['off'][v['ie'], 0].clone()
+    v['doff'] = torch.zeros(m, 4, 2)
+    v['pos_true_local'] = torch.cat([v['dxy'], v['pos_det'][:, 2:3]], 1) + torch.tensor([0.04, -0.03, 0.01])
+    v['Phi0'] = torch.linspace(-1.0, 1.0, m)
+    v['delta'] = torch.full((m,), -0.2)
+    v['k2'] = torch.tensor([[[3.83, -0.02], [0.01, 3.84]]]).expand(m, 2, 2).clone()
+    v['m_dep'] = torch.full((m,), 0.85)
+    v['psi_local'] = torch.tensor([0.0, 2.094, 4.188, 0.2, 2.294, 4.388])[None].expand(m, 6).clone()
+    v['on_all'] = torch.ones(m)
+    v['lut_i'] = torch.zeros(m, dtype=torch.long)
+
+    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+                                own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
+    torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
+    sv = _SmoothFourPiSolve('cpu')
+    task = TF4.Framewise4PiTask()
+    cfg = dict(TF4.DEFAULTS, stage='solve', val_solve=True, w_anchor=0.5, max_solve=16,
+               solve_iters=15, solve_zstarts=(0.0,), slope_start=0, slope_ramp=0, slope_gain=0.0, slope_min_count=1)
+    task.cfg = cfg; task.stage = 'solve'; task.val_solve = True
+    task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1)
+    task.w = {}; task.ctl_net = net; task.cur_step = 1
+    task.sv_train_bank = [sv]; task.sv_val_bank = [sv]
+
+    v['step'] = 1
+    loss, parts = task.step_loss(net, net, v, cfg)
+    assert torch.isfinite(loss) and 'pos_loss' in parts and 'stage1' in parts
+    loss.backward()
+    for name in ('h3.weight', 'cov.0.weight'):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
+
+    ev = task.evaluate(net, [v])
+    for k in ('pos_xy_rmse_nm', 'pos_z_rmse_nm', 'pos_cal_z_rms_xy', 'pos_cal_z_rms_z', 'val_pos_nll', 'val_stage1'):
+        assert k in ev and math.isfinite(ev[k]), f'{k}={ev.get(k)}'
+    line = task.format_eval(1, 0.1, 1e-4, float(loss.detach()), ev, ev, ev)
+    assert 'pos_xy=' in line and 'pos_z=' in line
