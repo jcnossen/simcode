@@ -280,8 +280,8 @@ def prepare_4pi(S, A, sc, p_min, K=17, calibration=None):
     own = torch.zeros(n, T, C, K, K, device=dev)
     gi = lab['gi'][ig].long()
     if len(ie):
-        _, valid_m = DI.gather_patches(img[:, :1], b[ie], ctr[ie], K)                     # [m, 1, C, K, K]
-        vm = valid_m[:, 0].float()                                                        # [m, C, K, K]
+        _, valid_m = DI.gather_patches(img[:, :1], b[ie], ctr[ie], K)                     # [m, C, K, K]
+        vm = valid_m.float()                                                              # [m, C, K, K]
         own[ie] = S.own_images(sc, gi, ctr[ie], P=K) * vm[:, None]
     matched = torch.zeros(n, dtype=torch.bool, device=dev)
     matched[ie] = True
