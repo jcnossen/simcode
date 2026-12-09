@@ -94,3 +94,29 @@ def test_framewise_4pi_forward_backward_empty_and_reload(tmp_path):
     l1, _ = task.step_loss(net, net, v, cfg)
     l0, _ = task.step_loss(net, net, v0, cfg)
     assert torch.isfinite(l1) and torch.isfinite(l0)
+
+
+def test_framewise_4pi_per_ch_scale_independence(tmp_path):
+    """With per_ch_scale=True, perturbing channel 3 pixels & read-noise leaves channel 0 bg/em bit-identical."""
+    torch.manual_seed(7)
+    v = _batch_4pi(cin_det=8)
+    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+                                own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
+    net.eval()
+    with torch.no_grad():
+        fd1, ho1 = net(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+        assert fd1['s'].shape == (2, 4)
+        img2 = v['img'].clone(); img2[:, :, 3] = img2[:, :, 3] * 5.0 + 10.0
+        rn2_2 = v['rn2'].clone(); rn2_2[:, 3] = 9.0
+        fd2, _ = net(img2, rn2_2, v['det'], v['S'], v['grids'])
+        assert torch.allclose(fd1['s'][:, 0], fd2['s'][:, 0], atol=0.0)
+        assert torch.allclose(fd1['bg'][:, :, 0], fd2['bg'][:, :, 0], atol=1e-6)
+        assert torch.allclose(fd1['em'][:, :, 0], fd2['em'][:, :, 0], atol=1e-6)
+    # Reload preserves per_ch_scale=True
+    wp = tmp_path / 'fw4_pcs.pt'
+    save_intensity_net(wp, net, dict(model=net.kwargs(), wls_free=True))
+    net2, _ = load_fourpi_intensity_net(wp, dev='cpu')
+    assert net2.per_ch_scale is True
+    with torch.no_grad():
+        _, ho2 = net2(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+        assert torch.allclose(ho1['I'], ho2['I'], atol=1e-5)

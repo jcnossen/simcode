@@ -33,11 +33,20 @@ DEFAULTS = dict(
     slope_gain=0.01, slope_every=10, slope_ema_beta=0.99, slope_tol=0.03, slope_lam_min=0.2, slope_lam_max=5.0,
     freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32,
     slope_norm='est', slope_floor=0.1, keep_checkpoints=True, init_from=None,
+    rn_maps=None, rn_map_prob=0.85, bright_jit=0.0,
 )
 
 
 def make_sim4pi(cfg, seed, batch):
-    return Sim4Pi(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'],
+    from simcode.detector.sim4pi import load_args
+    a = json.loads(json.dumps(load_args(cfg['live'])))
+    if cfg.get('rn_maps'):
+        a.setdefault('sim', {})['rn_maps'] = list(cfg['rn_maps']) if isinstance(cfg['rn_maps'], (list, tuple)) else [cfg['rn_maps']]
+    if float(cfg.get('bright_jit', 0.0)) > 0:
+        a.setdefault('sample', {})['bright_jit'] = float(cfg['bright_jit'])
+    if cfg.get('rn_maps') and 'rn_map_prob' in cfg:
+        a.setdefault('sample', {})['rn_map_prob'] = float(cfg['rn_map_prob'])
+    return Sim4Pi(a, seed, batch, size=cfg['size'], halo=cfg['halo'],
                   label_min=cfg['label_min'], photon_label=cfg['photon_label'], need_bg=False)
 
 
@@ -164,8 +173,11 @@ class Framewise4PiTask:
             o = F4.matched_outputs_4pi(ho, v)
             n = len(ie)
             z = DI.forward_subst(DI.marginal_chol(o), (v['It'] - o['I']).reshape(n, -1))
+            L_m = o['L'].float()
+            ev = torch.linalg.eigvalsh(L_m @ L_m.transpose(-1, -2)).clamp(min=1e-6).sqrt()
             c = lambda t: t.float().cpu().numpy()
-            rec = dict(E=c(o['I']), Tt=c(v['It']), SIG=c(o['sig']), ZM=c((z ** 2).sum(1)), NI=c(v['Ni']))
+            rec = dict(E=c(o['I']), Tt=c(v['It']), SIG=c(o['sig']), ZM=c((z ** 2).sum(1)), NI=c(v['Ni']),
+                       EMIN=c(ev[:, 0]), COND=c(ev[:, -1] / ev[:, 0]))
             if 'nn' in v:
                 rec['NN'] = c(v['nn'])
             for k, x in rec.items():
@@ -200,6 +212,13 @@ class Framewise4PiTask:
         res['sum_ratio_median'] = float(np.median(ra))
         res['sum_ratio_lt02'] = float(np.mean(ra < 0.2))
         res['own_outside_support_share'] = float(1 - wt.sum() / max(D['NI'].sum(), 1e-9))
+        br = wt > 1500
+        if br.sum() >= 10:
+            res['L_eig_min_br'] = float(np.median(D['EMIN'][br]))
+            res['L_cond_br'] = float(np.median(D['COND'][br]))
+        else:
+            res['L_eig_min_br'] = float(np.median(D['EMIN']))
+            res['L_cond_br'] = float(np.median(D['COND']))
         if 'NN' in D:
             for nm, m in (('iso6', D['NN'] > 6), ('crowd6', D['NN'] <= 6)):
                 if m.sum() >= 10:
@@ -241,6 +260,7 @@ class Framewise4PiTask:
                 f'mahal={g("mahal2_dof"):.3f} fslope={g("fraction_slope"):.3f} (sim={g("sim_slope"):.3f} ch={g("ch_slope"):.3f}) '
                 f'slope_bins=[{j("slope_b", ".2f")}] lam=[{j("lam_b", ".2f", ev_raw)}] frozen={int(r("ctl_frozen"))} '
                 f'ratio_med={g("sum_ratio_median"):.3f} lt02={g("sum_ratio_lt02"):.3f} '
+                f'L(min/cond)={g("L_eig_min_br"):.2f}/{g("L_cond_br"):.1f} '
                 f'maps(bg/em/own)={g("map_bg_noise_rms"):.3f}/{g("map_em_noise_rms"):.3f}/{g("map_own_noise_rms"):.3f}')
 
 

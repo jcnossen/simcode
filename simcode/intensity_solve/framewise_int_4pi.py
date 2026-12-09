@@ -68,16 +68,19 @@ class FramewiseIntNet4Pi(nn.Module):
     wls_free = True
 
     def __init__(self, T=6, C=4, K=17, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=64, d=3,
-                 own_mode='free', A_floor=50., bf16=True, cov_hidden=256, chunk=256, dil=2):
+                 own_mode='free', A_floor=50., bf16=True, cov_hidden=256, chunk=256, dil=2, per_ch_scale=False):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
         self.T, self.C, self.K = int(T), int(C), int(K)
         self.cs, self.cf, self.hc, self.d = int(cs), int(cf), int(hc), int(d)
         self.own_mode, self.A_floor, self.bf16, self.chunk = own_mode, float(A_floor), bool(bf16), int(chunk)
+        self.per_ch_scale = bool(per_ch_scale)
         self.P = self.K
         self.kw = dict(T=T, C=C, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d,
                        own_mode=own_mode, A_floor=A_floor, bf16=bf16, cov_hidden=cov_hidden, chunk=chunk, dil=dil)
+        if self.per_ch_scale:
+            self.kw['per_ch_scale'] = True
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
@@ -118,21 +121,25 @@ class FramewiseIntNet4Pi(nn.Module):
         return dict(self.kw)
 
     @staticmethod
-    def field_scale(img, rn2):
+    def field_scale(img, rn2, per_ch=False):
+        if per_ch:
+            return torch.sqrt(img.clamp(min=0).mean((1, 3, 4)) + rn2.mean((2, 3))).clamp(min=1.0)
         return torch.sqrt(img.clamp(min=0).mean((1, 2, 3, 4)) + rn2.mean((1, 2, 3))).clamp(min=1.0)
 
     def field(self, img, rn2, Sf, grids):
         """img [B, T, C, H, W], rn2 [B, C, H, W], Sf [B, T, C_s, H, W], grids [B, C, H, W, 2]
-        -> dict bg, em [B, T, C, H, W], F [B, C, cf, H, W], P [B, T, C, cp, H, W], s [B]."""
+        -> dict bg, em [B, T, C, H, W], F [B, C, cf, H, W], P [B, T, C, cp, H, W], s [B] or [B, C]."""
         B, T, C, H, W = img.shape
         rn2f = _expand_rn2(rn2, B, C, H, W, img.device)
-        s = self.field_scale(img.float(), rn2f)
+        s = self.field_scale(img.float(), rn2f, per_ch=self.per_ch_scale)
+        s_bc = s[:, None, :, None, None] if self.per_ch_scale else s[:, None, None, None, None]
+        s2_rn = (s[:, :, None, None] ** 2) if self.per_ch_scale else (s[:, None, None, None] ** 2)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and img.is_cuda):
             r0 = self.red(Sf.reshape(B * T, -1, H, W).to(self.red.weight.dtype if not img.is_cuda else Sf.dtype))
             r0 = r0.reshape(B, T, self.cs, H, W)
             r_nat = warp_ch0_to_native(r0, grids) + self.ch_emb[None, None, :, :, None, None].to(r0.dtype)
-            yv = (img.float() / s[:, None, None, None, None]).to(r_nat.dtype)
-            rv = (rn2f / (s[:, None, None, None] ** 2))[:, None].expand(B, T, C, H, W).to(r_nat.dtype)
+            yv = (img.float() / s_bc).to(r_nat.dtype)
+            rv = (rn2f / s2_rn)[:, None].expand(B, T, C, H, W).to(r_nat.dtype)
             P = torch.cat([r_nat, yv[:, :, :, None], rv[:, :, :, None]], dim=3)           # [B, T, C, cp, H, W]
             P_comb = P.permute(0, 2, 1, 3, 4, 5).reshape(B * C, T * self.cp, H, W)
             Fw = self.comb(P_comb).reshape(B, C, self.cf, H, W)                           # [B, C, cf, H, W]
@@ -140,7 +147,7 @@ class FramewiseIntNet4Pi(nn.Module):
             Px = P.reshape(B * T * C, self.cp, H, W)
             z = self.m2(F.gelu(self.m1(torch.cat([Px, Fx.to(Px.dtype)], dim=1))))
         z = z.float().reshape(B, T, C, 2, H, W)
-        s2 = (s ** 2)[:, None, None, None, None]
+        s2 = s_bc ** 2
         return dict(bg=F.softplus(z[:, :, :, 0]) * s2, em=F.softplus(z[:, :, :, 1]) * s2,
                     F=Fw.float(), P=P.float(), s=s)
 
@@ -189,7 +196,7 @@ class FramewiseIntNet4Pi(nn.Module):
         n = len(b)
         dev = b.device
         Bf, _, H, W = fd['F'].shape[0], C, fd['F'].shape[-2], fd['F'].shape[-1]
-        s2f = (fd['s'] ** 2)[:, None, None, None, None]
+        s2f = (fd['s'] ** 2)[:, None, :, None, None] if self.per_ch_scale else (fd['s'] ** 2)[:, None, None, None, None]
         # Pack Fall per (B, C) so gather_cl runs once per chunk
         P_bc = fd['P'].permute(0, 2, 1, 3, 4, 5).reshape(Bf * C, T * self.cp, H, W)
         bg_bc = (fd['bg'] / s2f).permute(0, 2, 1, 3, 4).reshape(Bf * C, T, H, W)
@@ -220,7 +227,7 @@ class FramewiseIntNet4Pi(nn.Module):
             qs.append(q_); ps.append(p_)
         q = torch.cat(qs, 0)
         pooled = torch.cat(ps, 0)
-        s2 = (fd['s'] ** 2)[b][:, None, None, None, None]
+        s2 = (fd['s'][b] ** 2)[:, None, :, None, None] if self.per_ch_scale else (fd['s'] ** 2)[b][:, None, None, None, None]
         if self.own_mode == 'gate':
             own = emp * torch.sigmoid(q)
         else:
@@ -272,9 +279,12 @@ def prepare_4pi(S, A, sc, p_min, K=17, calibration=None):
     dxy = torch.stack([x - cx.float(), y - cy.float()], 1)
     _, ctr, doff = S.native_centres(sc, b, cx, cy)                                        # [n, C, 2]
     off = dxy[:, None, :] + doff                                                          # [n, C, 2]
-    smp = S.smp
-    rn2_val = float(smp.get('rn', 1.14)) ** 2 + float(smp.get('offerr', 0.2)) ** 2
-    rn2 = torch.full((B, C, H, W), rn2_val, device=dev, dtype=torch.float32)
+    if sc.get('rn2') is not None:
+        rn2 = sc['rn2'].to(device=dev, dtype=torch.float32)
+    else:
+        smp = S.smp
+        rn2_val = float(smp.get('rn', 1.14)) ** 2 + float(smp.get('offerr', 0.2)) ** 2
+        rn2 = torch.full((B, C, H, W), rn2_val, device=dev, dtype=torch.float32)
     bg_t = sc['bgmap'].float().expand(B, T, C, H, W).contiguous()
     em_t = (sc['mu'].float() - bg_t).clamp(min=0)
     own = torch.zeros(n, T, C, K, K, device=dev)

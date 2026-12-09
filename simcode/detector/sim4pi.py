@@ -273,6 +273,7 @@ class Sim4Pi:
             o = torch.arange(P, device=dev) - h
             rx = torch.round(G['lx'][gi]).long(); ry = torch.round(G['ly'][gi]).long()
             g_all = G['g_own'][gi]                                                                 # [n, nA, C, Pl, Pl]
+            nt_tc = G.get('Nt_tc')
             angs = sorted(set(sim.ang))
             ni = torch.arange(n, device=dev)[:, None, None]
             for c in range(C):
@@ -284,7 +285,8 @@ class Sim4Pi:
                 for ai, a in enumerate(angs):
                     gimg = g_all[:, ai, c][ni, iy_c, ix_c] * msk
                     for t in [t for t in range(T_) if sim.ang[t] == a]:
-                        out[:, t, c] = G['Nt'][gi, t, None, None] * gimg
+                        nt_t = nt_tc[gi, t, c, None, None] if nt_tc is not None else G['Nt'][gi, t, None, None]
+                        out[:, t, c] = nt_t * gimg
             return out
         bi = G['b'][gi]; o = torch.arange(P, device=dev) - h
         lx, ly, z = G['lx'][gi], G['ly'][gi], G['z'][gi]
@@ -307,7 +309,8 @@ class Sim4Pi:
                     ph = (G['Phi'][gi][k] + (G['delta'][gi][k] if a else 0.0))[:, None, None]
                     gimg = (inc + torch.cos(ph)*cr - torch.sin(ph)*cim)[ix]*msk
                     for t in [t for t in range(T_) if sim.ang[t] == a]:
-                        out[k, t, c] = G['Nt'][gi][k, t, None, None]*gimg
+                        nt_t = G['Nt_tc'][gi][k, t, c, None, None] if 'Nt_tc' in G else G['Nt'][gi][k, t, None, None]
+                        out[k, t, c] = nt_t*gimg
         return out
 
 
