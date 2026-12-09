@@ -888,6 +888,9 @@ def build_fourpi_intensity_net(arch, wls_free=None, **kwargs):
         return FourPi24IntensityUNet(**kwargs)
     if arch == 'fourpi_3_unet':
         return FourPi3BasisIntensityUNet(**kwargs)
+    if arch == 'framewise_int_4pi':
+        from .framewise_int_4pi import FramewiseIntNet4Pi
+        return FramewiseIntNet4Pi(**kwargs)
     raise ValueError(f'unknown 4Pi intensity net arch {arch!r}')
 
 

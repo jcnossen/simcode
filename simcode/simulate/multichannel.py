@@ -164,8 +164,10 @@ class MultiChannelAcquisitionSim:
         self._reg_norm = torch.tensor([r.norm for r in regs], device=dev, dtype=torch.float32)  # [n_cells, 4]
         if self._reg_same_order and self.C > 1:
             self._reg_ci = torch.stack([torch.stack([r.ci[c] for c in range(1, self.C)], 0) for r in regs], 0).contiguous()  # [n_cells, NC-1, F, 2]
+            self._reg_cf = torch.stack([torch.stack([r.cf[c] for c in range(1, self.C)], 0) for r in regs], 0).contiguous()  # [n_cells, NC-1, F, 2]
         else:
             self._reg_ci = None
+            self._reg_cf = None
 
         # Pack all PSF variants & angles into one IndexedSplines bank for single-call batched evaluation
         from torch_psf.spline import IndexedSplines

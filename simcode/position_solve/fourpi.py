@@ -215,6 +215,50 @@ class FourPiSolve:
         self.tab_lim = (xr, zr)
         self._mf_meta = dict(coh=coh, tau=float(tau))
 
+    def build_flat_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, chunk=4096):
+        """Tabulate K=1 flat-sum (w = 1 over the spline support) [inc, coh*cr, coh*ci] and PSF gradients per angle LUT
+        for FramewiseIntNet4Pi (whose I[t, c] = sum_{px} own[t, c, px] is the total rendered photons per frame & channel)."""
+        dev = self.dev
+        self.K = 1
+        coh = float(getattr(self, 'coh_scale', 1.0))
+        la = getattr(self, 'luts_angle', None)
+        luts = [self.lut] if la is None else list(la)
+        zr = self.zr if zr is None else tuple(zr)
+        xs = torch.arange(-xr, xr + 1e-6, hx, device=dev)
+        zs = torch.arange(zr[0], zr[1] + 1e-6, hz, device=dev)
+        Z, Y, X = torch.meshgrid(zs, xs, xs, indexing='ij')
+        pos = torch.stack([X.reshape(-1), Y.reshape(-1), Z.reshape(-1)], 1)
+        nz, ny, nx = len(zs), len(xs), len(xs)
+        tabs = []
+        with torch.no_grad():
+            for lut_ in luts:
+                Sp = lut_.spline
+                idx = Sp.spline_index.T[None]
+                vals = []
+                for i in range(0, len(pos), chunk):
+                    p = pos[i:i + chunk]
+                    m_ = len(p)
+                    pc = p[:, None, :].expand(m_, 4, 3)
+                    with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+                        v, gx, gy, gz = Sp.evaluate_splines(pc[:, :, None, :], idx, True)
+                    Q = v.shape[-2] * v.shape[-1]
+                    ev = torch.stack([v, gx, gy, gz], 2).reshape(m_, 4, 4, 3, Q)
+                    if coh != 1.0:
+                        ev = torch.cat([ev[..., :1, :], ev[..., 1:, :] * coh], -2)
+                    Kt = ev.sum(-1)[..., None]                                # [m, 4, 4(val,gx,gy,gz), 3(comp), 1]
+                    vals.append(Kt)
+                VG = torch.cat(vals, 0)
+                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12, nz, ny, nx)
+                V = VG[:, :3]
+                dX = torch.gradient(V, spacing=hx, dim=4)[0]
+                dY = torch.gradient(V, spacing=hx, dim=3)[0]
+                dZ = torch.gradient(V, spacing=hz, dim=2)[0]
+                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3:]], 1).contiguous()
+                tabs.append(tab_a)
+        self.tabs_angle = tabs
+        self.tab_lim = (xr, zr)
+        self._flat_meta = dict(coh=coh)
+
     def build_k3_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, tau=0.003, ridge=1e-6, chunk=4096):
         """Tabulate K=3 biorthogonal W3(p) @ [inc, coh*cr, coh*ci] and PSF gradients per angle LUT for FourPi3BasisIntensityUNet.
         Stores self.tabs_angle: list of [4, 63, nz, ny, nx] (~107 MB/angle, builds in ~2.5 s)."""
@@ -474,6 +518,7 @@ class FourPiSolve:
         dev = o['Y'].device; n = o['Y'].shape[0]; T = self.T; z_lo, z_hi = self.zr
         if mode == 'kin' and T < 2: raise ValueError("FourPiSolve: mode 'kin' needs T >= 2 frames")
         Y = o['Y']; Lb = o['Lb']
+        Cpl = o.get('C')
         full_ctx = dict(p0=o.get('p0'), Wsum=o.get('Wsum'), W=o.get('W'), W_per_angle=bool(o.get('W_per_angle', False)))
         self._ctx = full_ctx
         nb = 4 if o.get('Wsum') is not None else 0
@@ -485,6 +530,7 @@ class FourPiSolve:
             if idx is None:
                 self._ctx = full_ctx
                 Y_s, Lb_s, Phi_s, doff_s = Y, Lb, Phi0, doff
+                Cpl_s = Cpl
                 m_s, psi_s, mu_s, sp_s, sb_s = m, psi, mu_p, sp, sb_full
                 ns = n
             else:
@@ -495,6 +541,7 @@ class FourPiSolve:
                     W_per_angle=full_ctx['W_per_angle'],
                 )
                 Y_s, Lb_s, Phi_s, doff_s = Y[idx], Lb[idx], Phi0[idx], doff[idx]
+                Cpl_s = None if Cpl is None else Cpl[idx]
                 m_s = None if m is None else m[idx]
                 psi_s = None if psi is None else psi[idx]
                 mu_s, sp_s = mu_p[idx], sp[idx]
@@ -502,6 +549,12 @@ class FourPiSolve:
                 ns = len(idx)
             pred, J = self.model(th_s, mode, Phi_s, doff_s, m_s, psi_s, fit_phi)
             r = Y_s - pred
+            if Cpl_s is not None:
+                zp_s = (th_s[:, :3] - mu_s) / sp_s
+                r = (r.reshape(ns, -1) + (Cpl_s * zp_s[:, None, :]).sum(-1)).reshape_as(r)
+                J = J.clone()
+                Jf = J.reshape(ns, -1, th_s.shape[1])
+                Jf[:, :, :3] = Jf[:, :, :3] - Cpl_s / sp_s[:, None, :]
             if Lb_s.dim() == 3:
                 ru = torch.linalg.solve_triangular(Lb_s, r.reshape(ns, -1, 1), upper=False)[..., 0]
                 Ju = torch.linalg.solve_triangular(Lb_s, J.reshape(ns, -1, th_s.shape[1]), upper=False)
@@ -747,6 +800,15 @@ class FourPiSolve:
                     for k in ('th', 'obj', 'chi2', 'sig'):
                         res[k][idx_b] = r2[k][better]
         return res
+
+    def solve_flat(self, o, Phi0, doff, m, psi, mode='on', iters=20, Lam=0.257,
+                   zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None):
+        """Fast K=1 flat-sum LUT solver for FramewiseIntNet4Pi (total per-(frame, channel) photons + 24x24 L + 24x3 C)."""
+        if getattr(self, 'tabs_angle', None) is None or getattr(self, '_flat_meta', None) is None or getattr(self, 'K', None) != 1:
+            self.build_flat_tables()
+        o_lut = {k: v for k, v in o.items() if k not in ('W', 'p0')}
+        return self.solve(o_lut, Phi0, doff, m, psi, mode=mode, iters=iters, Lam=Lam, zstarts=zstarts,
+                          prior_w=prior_w, fit_phi=fit_phi, phistarts=phistarts, kin0=kin0)
 
 
 def kin_start(rf, m, psi, sv):

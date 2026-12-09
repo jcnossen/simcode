@@ -526,6 +526,9 @@ def build_intensity_net(arch, **kwargs):
     if arch == 'framewise_int':
         from .framewise_int import FramewiseIntNet
         return FramewiseIntNet(**kwargs)
+    if arch == 'framewise_int_4pi':
+        from .framewise_int_4pi import FramewiseIntNet4Pi
+        return FramewiseIntNet4Pi(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

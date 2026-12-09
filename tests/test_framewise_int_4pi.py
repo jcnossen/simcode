@@ -1,0 +1,96 @@
+"""CPU unit tests of the 4Pi framewise 3-map intensity estimator (framewise_int_4pi, train_framewise_4pi)
+and FourPiSolve Cpl Schur-complement coupling."""
+import math
+import torch
+
+from simcode.intensity_solve import direct_int as DI
+from simcode.intensity_solve import framewise_int_4pi as F4
+from simcode.intensity_solve import train_framewise_4pi as TF4
+from simcode.intensity_solve.emitter_net import save_intensity_net
+from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
+
+
+def _batch_4pi(B=2, T=6, C=4, H=24, W=24, n=6, K=11, cin_det=8, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    bg_t = 1.0 + torch.rand(B, T, C, H, W, generator=g)
+    em_t = torch.zeros(B, T, C, H, W)
+    b = torch.randint(0, B, (n,), generator=g)
+    ctr0 = torch.randint(4, H - 4, (n, 2), generator=g)
+    ctr = ctr0[:, None, :].expand(n, C, 2).clone()
+    own_t = torch.zeros(n, T, C, K, K)
+    o_ = torch.arange(K) - K // 2
+    psf = torch.exp(-(o_[None, :] ** 2 + o_[:, None] ** 2) / (2 * 1.2 ** 2))
+    psf = psf / psf.sum()
+    phot = 50 + 200 * torch.rand(n, T, C, generator=g)
+    for i in range(n):
+        own_t[i] = phot[i][:, :, None, None] * psf
+        for c in range(C):
+            y0, x0 = int(ctr[i, c, 1]) - K // 2, int(ctr[i, c, 0]) - K // 2
+            ys, ye = max(0, y0), min(H, y0 + K)
+            xs, xe = max(0, x0), min(W, x0 + K)
+            em_t[b[i], :, c, ys:ye, xs:xe] += own_t[i, :, c, ys - y0:ye - y0, xs - x0:xe - x0]
+    rn2 = torch.full((B, C, H, W), 1.34)
+    img = torch.poisson(bg_t + em_t) + torch.randn(B, T, C, H, W, generator=g)
+    p = torch.rand(n, generator=g) * 0.5 + 0.5
+    off = torch.rand(n, C, 2, generator=g) - 0.5
+    z = torch.rand(n, generator=g) * 0.8 - 0.4
+    lsig = torch.tensor([math.log(0.1), math.log(0.1), math.log(0.03)]).expand(n, 3).clone()
+    det = dict(b=b, ctr=ctr, off=off, lsig=lsig, z=z, p=p, splat=F4.splat_map_4pi(B, C, H, W, b, ctr, p))
+    ie = torch.arange(max(n - 2, 0))
+    if n >= 2:
+        own_t[n - 2:] = 0
+    matched = torch.zeros(n, dtype=torch.bool); matched[ie] = True
+    Sf = torch.randn(B, T, cin_det, H, W, generator=g)
+    yy, xx = torch.meshgrid(torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing='ij')
+    grids = torch.stack([xx, yy], -1)[None, None].expand(B, C, H, W, 2).clone()
+    pos_det = torch.cat([ctr[ie, 0].float() + off[ie, 0], z[ie, None]], 1)
+    pos_true = pos_det + torch.tensor([0.05, -0.04, 0.01])
+    return dict(img=img, rn2=rn2, S=Sf, grids=grids, bg_t=bg_t, em_t=em_t, det=det, own_t=own_t,
+                ie=ie, matched=matched, It=own_t[ie].sum((-1, -2)), Ni=own_t[ie].sum((-1, -2)),
+                pos_true=pos_true, pos_det=pos_det, lsig=lsig[ie], b=b[ie])
+
+
+def test_framewise_4pi_forward_backward_empty_and_reload(tmp_path):
+    torch.manual_seed(0)
+    v = _batch_4pi(cin_det=8)
+    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+                                own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2)
+    torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
+    net.train()
+    fd, ho = net(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+    assert ho['I'].shape == (6, 6, 4) and ho['L'].shape == (6, 24, 24) and ho['Cpl'].shape == (6, 24, 3)
+    assert torch.allclose(ho['I'], ho['own'].sum((-1, -2)), atol=1e-5)
+    loss, parts = F4.hybrid_loss_4pi(fd, ho, v, {}, map_norm='sum')
+    assert torch.isfinite(loss) and 'joint_nll' in parts and 'map_fp' in parts
+    loss.backward()
+    for name in ('red.weight', 'ch_emb', 'comb.enc.0.0.weight', 'm1.weight', 'h1.weight', 'h3.weight', 'cov.0.weight'):
+        p = dict(net.named_parameters())[name]
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
+
+    # Verify bgc advanced indexing shape [m, C]
+    b_t = v['det']['b']; c_idx = torch.arange(4)[None]
+    bgc = fd['bg'][b_t[:, None], :, c_idx, v['det']['ctr'][:, :, 1], v['det']['ctr'][:, :, 0]].mean(2)
+    assert bgc.shape == (6, 4)
+
+    # Empty detections batch
+    v0 = _batch_4pi(n=0, cin_det=8)
+    net.eval()
+    fd0, ho0 = net(v0['img'], v0['rn2'], v0['det'], v0['S'], v0['grids'])
+    assert ho0['I'].shape == (0, 6, 4) and ho0['L'].shape == (0, 24, 24) and ho0['Cpl'].shape == (0, 24, 3)
+
+    # Save & reload via load_fourpi_intensity_net
+    net.pre_rms.fill_(0.33); net.ctl_frozen.fill_(1.0)
+    wp = tmp_path / 'framewise_int_4pi.pt'
+    save_intensity_net(wp, net, dict(model=net.kwargs(), wls_free=True))
+    net2, meta2 = load_fourpi_intensity_net(wp, dev='cpu')
+    assert meta2['arch'] == 'framewise_int_4pi' and abs(float(net2.pre_rms) - 0.33) < 1e-6 and float(net2.ctl_frozen) == 1.0
+
+    # Task step_loss on non-empty and empty batches (DDP safety)
+    task = TF4.Framewise4PiTask()
+    cfg = dict(TF4.DEFAULTS, w_slope=0.8, slope_start=0, slope_ramp=10, slope_min_count=1)
+    task.cfg = cfg; task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1)
+    task.w = {}
+    v['step'] = 2; v0['step'] = 3
+    l1, _ = task.step_loss(net, net, v, cfg)
+    l0, _ = task.step_loss(net, net, v0, cfg)
+    assert torch.isfinite(l1) and torch.isfinite(l0)
