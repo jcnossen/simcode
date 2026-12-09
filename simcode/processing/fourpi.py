@@ -750,6 +750,53 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                 pass
 
 
+class _FilePrefetcher:
+    """Single-thread sequential chunk reader with bounded RAM queue for cross-file HDD overlap."""
+
+    def __init__(self, rd, nfr, chunk, max_chunks=8):
+        self.plan = [(a0, min(a0 + chunk, nfr)) for a0 in range(0, nfr, chunk)]
+        self.q = queue.Queue(maxsize=max(int(max_chunks), 1))
+        self._stop = threading.Event()
+        self._rd = rd
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+
+    def _run(self):
+        try:
+            for cid, (a0, a1) in enumerate(self.plan):
+                if self._stop.is_set():
+                    return
+                raw = np.ascontiguousarray(self._rd.read(a0, a1))
+                while not self._stop.is_set():
+                    try:
+                        self.q.put(('chunk', cid, a0, raw), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+            if not self._stop.is_set():
+                self.q.put(('done',))
+        except Exception:
+            self.q.put(('error', traceback.format_exc()))
+
+    def iter_chunks(self):
+        while True:
+            item = self.q.get()
+            if item[0] == 'done':
+                return
+            if item[0] == 'error':
+                raise RuntimeError(item[1])
+            yield item[1], item[2], item[3]
+
+    def close(self):
+        self._stop.set()
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        self._th.join(timeout=5)
+
+
 class MultiGPUFourPiPool:
     """Single-sequential-reader, multi-GPU worker pool for 4Pi processing.
 
@@ -841,8 +888,11 @@ class MultiGPUFourPiPool:
     def _sub_dict(self, R, j, keys):
         return {k: np.ascontiguousarray(R[k][j]) for k in keys if k in R}
 
-    def process_file(self, rd, a, fi, nfr):
-        """Process one file with 1 sequential reader thread + N GPU workers (exact single-GPU parity)."""
+    def process_file(self, rd, a, fi, nfr, prefetcher=None, on_read_done=None):
+        """Process one file with 1 sequential reader thread + N GPU workers (exact single-GPU parity).
+        If `prefetcher` (_FilePrefetcher) is given, Stage A consumes its prefetched chunks;
+        `on_read_done` (optional callback) is invoked immediately after the last chunk of this file is read
+        so the caller can begin sequentially prefetching the next file during Stages B-E."""
         t0 = time.time()
         T = int(a.window)
         wls_free = self.meta['wls_free']
@@ -862,13 +912,16 @@ class MultiGPUFourPiPool:
         H, W = HW
 
         # Stage A: ONE sequential disk reader thread -> shared-memory slots -> N GPU workers
-        plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
+        plan = prefetcher.plan if prefetcher is not None else [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
         reader_err = []
 
         def _reader_thread():
             try:
-                for cid, (a0, a1) in enumerate(plan):
-                    raw = np.ascontiguousarray(rd.read(a0, a1))
+                if prefetcher is not None:
+                    src = prefetcher.iter_chunks()
+                else:
+                    src = ((cid, a0, np.ascontiguousarray(rd.read(a0, a1))) for cid, (a0, a1) in enumerate(plan))
+                for cid, a0, raw in src:
                     if cid == 0 or (self.shms and raw.nbytes > self.shms[0].size):
                         # First chunk initializes the ring; subsequent chunks are always <= first chunk size
                         self._ensure_shms(raw.nbytes)
@@ -891,6 +944,8 @@ class MultiGPUFourPiPool:
         rth.join()
         if reader_err:
             raise RuntimeError(f'Disk reader failed on file {fi}:\n{reader_err[0]}')
+        if on_read_done is not None:
+            on_read_done()
 
         is_fw4 = bool(self.meta.get('is_fw4', False))
         keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
@@ -1026,21 +1081,47 @@ def main(argv=None):
     if gpus is not None and len(gpus) >= 2:
         todo = list(U.todo(files, order=c['fourpi']['order']))
         if todo:
+            prefetch_chunks = int(c['fourpi'].get('prefetch_chunks', 8))
             with MultiGPUFourPiPool(c, gpus) as pool:
-                for fi in todo:
-                    rd = S.reader(c, S.movie_file(c, fi))
-                    nfr = c['fourpi']['nframes'] or rd.n
-                    out, fld, summ = pool.process_file(rd, st, fi, nfr)
-                    try:
-                        import resource
-                        summ.update(cpu_maxrss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6)
-                    except ImportError:
-                        pass
-                    fo = U.save(fi, **out, **fld)
-                    U.record(fi, summ); merge_summary(U, files, fs)
-                    print(f'{st.cell} {fi}: good {summ["good_frac"]:.3f}, kinetics {summ["kin_frac"]:.3f}, chi2/dof median {summ["chi2_dof_median"]:.2f}, '
-                          f'sigma 2-4k e {np.round(summ["sig_med_nm_2_4k"], 2).tolist()} nm, total {summ["t_total"]:.0f}s -> {fo}', flush=True)
-                    del out, rd
+                cur_pf = None
+                cur_rd = None
+                cur_nfr = None
+                try:
+                    for idx_f, fi in enumerate(todo):
+                        if cur_pf is not None:
+                            rd, nfr, pf = cur_rd, cur_nfr, cur_pf
+                            cur_pf = cur_rd = cur_nfr = None
+                        else:
+                            rd = S.reader(c, S.movie_file(c, fi))
+                            nfr = c['fourpi']['nframes'] or rd.n
+                            pf = None
+
+                        next_box = [None, None, None]  # [rd_next, nfr_next, pf_next]
+
+                        def _start_next(i_next=idx_f + 1):
+                            if prefetch_chunks > 0 and i_next < len(todo):
+                                f_next = todo[i_next]
+                                rd_n = S.reader(c, S.movie_file(c, f_next))
+                                nfr_n = c['fourpi']['nframes'] or rd_n.n
+                                next_box[0] = rd_n
+                                next_box[1] = nfr_n
+                                next_box[2] = _FilePrefetcher(rd_n, nfr_n, st.chunk, max_chunks=prefetch_chunks)
+
+                        out, fld, summ = pool.process_file(rd, st, fi, nfr, prefetcher=pf, on_read_done=_start_next)
+                        cur_rd, cur_nfr, cur_pf = next_box
+                        try:
+                            import resource
+                            summ.update(cpu_maxrss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6)
+                        except ImportError:
+                            pass
+                        fo = U.save(fi, **out, **fld)
+                        U.record(fi, summ); merge_summary(U, files, fs)
+                        print(f'{st.cell} {fi}: good {summ["good_frac"]:.3f}, kinetics {summ["kin_frac"]:.3f}, chi2/dof median {summ["chi2_dof_median"]:.2f}, '
+                              f'sigma 2-4k e {np.round(summ["sig_med_nm_2_4k"], 2).tolist()} nm, total {summ["t_total"]:.0f}s -> {fo}', flush=True)
+                        del out, rd, pf
+                finally:
+                    if cur_pf is not None:
+                        cur_pf.close()
             merge_summary(U, files, fs)
         return
 
