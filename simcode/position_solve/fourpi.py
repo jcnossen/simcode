@@ -333,8 +333,8 @@ class FourPiSolve:
             for a in range(nA):
                 tab_a = tabs_bank[0 if len(tabs_bank) == 1 else a]                                                     # [4, n_psf*12*K, nz, ny, nx]
                 o = torch.nn.functional.grid_sample(tab_a, grid, mode='bilinear', align_corners=True, padding_mode='border')
-                # [4, n_psf, 4, 3, K, n] -> gather (lut_i, ar) -> [4, n, 4, 3, K] -> [n, 4, 4, 3, K]
-                Kt = o[:, :, :, 0, 0].reshape(4, n_psf, 4, 3, K, n)[:, lut_i, :, :, :, ar].permute(1, 0, 2, 3, 4).to(x.dtype)
+                # [4, n_psf, 4, 3, K, n] -> non-adjacent fancy index (lut_i, ar) moves n to dim 0 -> [n, 4, 4, 3, K]
+                Kt = o[:, :, :, 0, 0].reshape(4, n_psf, 4, 3, K, n)[:, lut_i, :, :, :, ar].to(x.dtype)
                 da = (delta_n if (delta_n is not None and a > 0) else self.delta[a])
                 ph = Phi + da
                 cP, sP = torch.cos(ph)[:, None, None, None], torch.sin(ph)[:, None, None, None]
