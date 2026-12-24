@@ -27,10 +27,10 @@ VREAD = 1.14 ** 2 + 0.2 ** 2
 BG_STARTS = ('auto', 'window')
 
 
-def lut_of(psf, work=None, dev='cuda'):
+def lut_of(psf, work=None, dev='cuda', backend=None):
     """Load a 4Pi PSF JSON/state as a 15x15 FourPiSplinePSF LUT on dev."""
     from simcode.psf import fourpi_spline, fourpi_state
-    return fourpi_spline(fourpi_state(psf, work), 15, z_range=(-0.6, 0.6), device=dev)
+    return fourpi_spline(fourpi_state(psf, work), 15, z_range=(-0.6, 0.6), device=dev, backend=backend)
 
 
 def psf_use(psf):
@@ -209,7 +209,8 @@ class FourPiJointIntensitySolve(nn.Module):
 
     def __init__(self, T=6, C=4, P=15, basis=BASIS, export_flat=True, nb_basis=('inc', 'cr', 'ci'), M=6, nb_r=11.5,
                  n_irls0=3, ridge=1e-6, eps=1e-3, vread=VREAD, solve='field',
-                 residual_sigma=1.5, lam_max=20.0, huber_tau=3.5, ang=None, pattern_frames=None):
+                 residual_sigma=1.5, lam_max=20.0, huber_tau=3.5, ang=None, pattern_frames=None,
+                 lut=None, luts_angle=None, vread_map=None):
         super().__init__()
         if solve not in ('local', 'field'):
             raise ValueError(f"solve {solve!r}: 'local' or 'field'")
@@ -232,8 +233,9 @@ class FourPiJointIntensitySolve(nn.Module):
         if self.huber_tau < 0:
             raise ValueError('huber_tau must be >= 0')
         self.nw = 1                                    # strictly frame-shared weights per channel
-        self.lut = None                                # 4Pi LUT (simcode.psf.fourpi_spline), set by caller
-        self.luts_angle = None                         # optional per-angle LUTs [angle0, angle1]
+        self.lut = lut                                 # 4Pi LUT (simcode.psf.fourpi_spline)
+        self.luts_angle = list(luts_angle) if luts_angle is not None else None
+        self.vread_map = vread_map
         if ang is not None:
             self.ang = tuple(int(a) for a in ang)
         elif pattern_frames is not None:

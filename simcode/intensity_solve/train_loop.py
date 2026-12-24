@@ -3,7 +3,9 @@
 Provides:
   - ``setup_distributed()``: NCCL DDP init (or single-GPU no-op when WORLD_SIZE == 1)
   - ``cosine_lr(step, cfg)``: linear warmup + cosine annealing schedule
-  - ``ema_update(ema_net, raw_net, decay)``: EMA parameter & buffer update
+  - ``ema_update(ema_net, raw_net, decay, lists=None)``: EMA parameter & buffer update (``ema_lists``: the cached tensor lists)
+  - ``make_optimizer`` / ``load_optimizer_state``: AdamW (fused on CUDA) and a resume that works across fused / non-fused checkpoints
+  - ``mean_scalar(vals)``: mean of logged step values (floats or 0-dim tensors) with one device read
   - ``ols_slope(est, tgt)``: differentiable OLS slope anchor helper
   - ``run_intensity_training(task, cfg)``: shared training loop with TF32, DDP, EMA,
     atomic checkpointing (last.ckpt), periodic weight export, JSON train.log, and optional TensorBoard.
@@ -57,12 +59,50 @@ def ols_slope(est, tgt):
     return (tc * ec).sum() / tc.square().sum().clamp(min=1e-6)
 
 
+def ema_lists(ema_net, raw_net):
+    """(EMA parameters, raw parameters, EMA buffers, raw buffers) as lists, to be built once and passed to ema_update."""
+    return list(ema_net.parameters()), list(raw_net.parameters()), list(ema_net.buffers()), list(raw_net.buffers())
+
+
 @torch.no_grad()
-def ema_update(ema_net, raw_net, decay):
-    for p_e, p_r in zip(ema_net.parameters(), raw_net.parameters()):
-        p_e.mul_(decay).add_(p_r, alpha=1.0 - decay)
-    for b_e, b_r in zip(ema_net.buffers(), raw_net.buffers()):
-        b_e.copy_(b_r)
+def ema_update(ema_net, raw_net, decay, lists=None):
+    """p_ema <- decay p_ema + (1 - decay) p_raw for every parameter (one multi-tensor call each); buffers are copied."""
+    p_e, p_r, b_e, b_r = ema_lists(ema_net, raw_net) if lists is None else lists
+    if p_e:
+        torch._foreach_mul_(p_e, decay)
+        torch._foreach_add_(p_e, p_r, alpha=1.0 - decay)
+    for e, r in zip(b_e, b_r):
+        e.copy_(r)
+
+
+def make_optimizer(params, cfg, fused):
+    """AdamW of the intensity trainers; fused: the single-kernel update (for parameters on CUDA)."""
+    kw = dict(fused=True) if fused else {}
+    return torch.optim.AdamW(params, lr=cfg['lr'], weight_decay=cfg.get('weight_decay', 1e-4), **kw)
+
+
+def load_optimizer_state(opt, state, fused):
+    """opt.load_state_dict(state) for a checkpoint written with or without the fused update: the stored param-group flags replace the
+    optimizer's on load, and the fused update needs every step counter as float32 on the parameter's device."""
+    opt.load_state_dict(state)
+    for pg in opt.param_groups:
+        pg['fused'] = True if fused else None
+        if fused:
+            pg['foreach'] = None
+    if fused:
+        for p, st in opt.state.items():
+            if torch.is_tensor(st.get('step')):
+                st['step'] = st['step'].to(device=p.device, dtype=torch.float32)
+
+
+def mean_scalar(vals):
+    """Mean of a list of Python floats and / or 0-dim tensors (the per-step values of step_loss's info dict), in float64. The tensors
+    are read from their device here, in one transfer, so that the training steps themselves never wait for the GPU."""
+    if not len(vals):
+        return float('nan')
+    ts = [v.detach().double().reshape(()) for v in vals if torch.is_tensor(v)]
+    total = float(torch.stack(ts).sum()) if ts else 0.0
+    return (total + sum(float(v) for v in vals if not torch.is_tensor(v))) / len(vals)
 
 
 def run_intensity_training(task, cfg):
@@ -72,7 +112,8 @@ def run_intensity_training(task, cfg):
       - ``setup(cfg, dist_info)`` -> ``(raw_net, meta)``
       - ``build_val_data(cfg, dist_info)`` -> opaque validation payload (called on rank 0 only)
       - ``train_stream(cfg, dist_info, start_step, steps)`` -> iterable yielding ``(step_idx, batch)``
-      - ``step_loss(net, raw_net, batch, cfg)`` -> ``(loss, info_dict)`` (info_dict has key ``'nll'``)
+      - ``step_loss(net, raw_net, batch, cfg)`` -> ``(loss, info_dict)`` (info_dict has key ``'nll'``: a float or, better, a
+        detached 0-dim tensor; it is only read at log / TensorBoard time, see ``mean_scalar``)
       - ``evaluate(net, val_data)`` -> dict with key ``'val_nll'``
       - ``save_weights(path, net, meta)`` -> None
       - ``weight_stem`` (str, e.g. ``'emitter_int'`` or ``'fourpi_int'``)
@@ -106,7 +147,7 @@ def run_intensity_training(task, cfg):
     raw_net, meta = task.setup(cfg, di)
     if use_cl and torch.cuda.is_available():
         raw_net = raw_net.to(memory_format=torch.channels_last)
-    if pad_n_mult > 0:
+    if pad_n_mult > 0 and hasattr(raw_net, 'pad_n_mult'):
         raw_net.pad_n_mult = pad_n_mult
     ema_decay = float(cfg.get('ema_decay', 0.995))
     use_ema_tracking = ema_decay > 0.0
@@ -118,7 +159,8 @@ def run_intensity_training(task, cfg):
         print(f'[{meta.get("arch", raw_net.arch)}] world_size={world_size} params={n_params:,} '
               f'model={cfg["model"]} eff_batch={cfg["batch"] * world_size}', flush=True)
 
-    opt = torch.optim.AdamW(raw_net.parameters(), lr=cfg['lr'], weight_decay=cfg.get('weight_decay', 1e-4))
+    fused = all(p.is_cuda for p in raw_net.parameters())
+    opt = make_optimizer(raw_net.parameters(), cfg, fused)
     start_step = 0
     best_val = float('inf')
     ckpt_path = out / 'last.ckpt'
@@ -127,7 +169,7 @@ def run_intensity_training(task, cfg):
         raw_net.load_state_dict(ck['model'])
         if is_main and ema_net is not None and 'ema' in ck:
             ema_net.load_state_dict(ck['ema'])
-        opt.load_state_dict(ck['opt'])
+        load_optimizer_state(opt, ck['opt'], fused)
         start_step = int(ck['step'])
         best_val = float(ck.get('best_val', float('inf')))
         if is_main:
@@ -168,6 +210,7 @@ def run_intensity_training(task, cfg):
     stream = task.train_stream(cfg, di, start_step, steps)
     net.train()
     tr_nlls = []
+    ema = ema_lists(ema_net, raw_net) if ema_net is not None else None
     t_log = time.time()
 
     try:
@@ -184,15 +227,17 @@ def run_intensity_training(task, cfg):
             opt.step()
             if is_main and ema_net is not None:
                 d_eff = min(ema_decay, (1.0 + idx) / (10.0 + idx))
-                ema_update(ema_net, raw_net, d_eff)
-            tr_nlls.append(info['nll'])
+                ema_update(ema_net, raw_net, d_eff, ema)
+            if is_main:
+                tr_nlls.append(info['nll'])
 
             if tb is not None and idx % 100 == 0:
-                tb.add_scalar('train/nll', float(np.mean(tr_nlls[-100:])), idx)
+                tb.add_scalar('train/nll', mean_scalar(tr_nlls[-100:]), idx)
                 tb.add_scalar('train/lr', lr, idx)
 
             if idx % log_every == 0 or idx == steps:
                 if is_main:
+                    tr_mean = mean_scalar(tr_nlls)      # reads the step values from the GPU: all queued steps are finished before dt
                     dt = (time.time() - t_log) / max(len(tr_nlls), 1)
                     ev_raw = task.evaluate(raw_net, val_data)
                     if ema_net is not None:
@@ -203,7 +248,6 @@ def run_intensity_training(task, cfg):
                         ev_ema = ev_raw
                         use_ema = False
                         ev_best = ev_raw
-                    tr_mean = float(np.mean(tr_nlls))
                     rec = dict(step=idx, train_nll=tr_mean, lr=lr, s_per_step=dt,
                                raw_val_nll=ev_raw['val_nll'], ema_val_nll=ev_ema['val_nll'],
                                best_src='ema' if use_ema else 'raw', **ev_best)

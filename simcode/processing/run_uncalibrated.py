@@ -75,6 +75,7 @@ def build_parser():
     ap.add_argument('--cov_scale_fit', type=int, default=0, choices=(0, 1), help='pattern stage: fit covariance scale a together with brightness noise c')
     ap.add_argument('--batch', '--v1net_batch', dest='batch', type=int, default=16, help='windows per network batch')
     ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment per cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
+    ap.add_argument('--pitch_px', default='', help='pattern pitch search range lo,hi in pixels (default: 1.6,2.8)')
     ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [T,K] with spatial split-half EB shrinkage')
     ap.add_argument('--depth_vs_nn', type=int, default=0, choices=(0, 1), help='pattern stage: also compute depth-vs-isolation diagnostic')
     ap.add_argument('--allow_neg_trough', type=int, default=-1, help='1: allow negative trough frames in pattern estimation; 0: require all I > 0; -1: auto from intensity json')
@@ -205,7 +206,7 @@ def _run_stages(a, movie, log):
     if 'pattern' in stages:
         UP = Units(a.out, 'pattern', pattern='pattern_est.pt', claim=a.claim, redo=not a.claim, log=say)
         for _ in UP.todo(['']):
-            from simcode.processing.pattern_estimation import estimate_pattern, estimate_brightness_noise
+            from simcode.processing.pattern_estimation import DEFAULT_PITCH_PX, estimate_pattern, estimate_brightness_noise
             t0 = time.time()
             po = json.load(open(a.cal)).get('prior_off')
             R = load_pass1_rows(a.out, chunks, crop, po)
@@ -222,10 +223,12 @@ def _run_stages(a, movie, log):
                     allow_neg = True
             if allow_neg:
                 say('pattern: allow_neg_trough=True (unbiased per-angle sum > 0 selection)')
+            pitch_px = tuple(float(v) for v in a.pitch_px.split(',')) if a.pitch_px else DEFAULT_PITCH_PX
             P, info, clean = estimate_pattern(R, movie.shape, nn_min=a.nn_min, min_phot=a.min_phot * a.phot_scale, verbose=say, clean_rows=True,
                                               phot_scale=a.phot_scale, allow_neg_trough=allow_neg,
                                               per_step_drift=bool(a.per_step_drift),
-                                              pattern_frames=(a.pattern_frames or None), depth_vs_nn=bool(a.depth_vs_nn))
+                                              pattern_frames=(a.pattern_frames or None), depth_vs_nn=bool(a.depth_vs_nn),
+                                              pitch_px=pitch_px)
             t_pat = time.time() - t0; t0 = time.time()
             c, binfo = estimate_brightness_noise(a.out, R, clean, P, a.cal, verbose=say, fit_scale=bool(a.cov_scale_fit))
             P['cmult'] = float(c); info['brightness_noise'] = binfo

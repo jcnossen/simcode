@@ -75,6 +75,7 @@ PRESETS = {
 WIDE = dict(k_mix=(0.0, 1.0), spacing=(2.088, 2.118), depth_sd=(0.015, 0.03), relint0=(0.90, 1.10), angle_ratio=(0.96, 1.10),
             step_rel_sd=(0.02, 0.03), bg_ang0=(0.91, 1.09), ang_sd=(0.14, 0.20), struct_frac=(0.50, 0.85))
 PX_NM = 108.33
+_BANK_WARNED = False      # AcquisitionSim._get_packed_bank: the fallback warning was printed
 # Generic illumination-pattern draw of the pass-2 training (simulate/batches.TrainingBatches; AcquisitionSim._generic, AcquisitionSim.p_std): ranges of pitch (px),
 # orientations (deg from +x), angle separation (deg), frame -> slot order probabilities (cycle, perm, inter), per-angle depth,
 # per-slot / per-angle power factors (2026-11-13 out/p2generic, pgen_v1; the only pass-2 training draw since 2026-11-14)
@@ -121,7 +122,8 @@ def interp1(u, P, Z):
 
 
 class AcquisitionSim:
-    def __init__(self, preset='0.5nM', H=64, W=64, T=6, npsf=4, psf_jitter=True, seed=0, psf_roi=41, zmax=0.2, **over):
+    def __init__(self, preset='0.5nM', H=64, W=64, T=6, npsf=4, psf_jitter=True, seed=0, psf_roi=41, zmax=0.2,
+                 render_slice=None, fast_scatter=False, **over):
         self.p = dict(PRESETS['0.5nM' if preset == 'wide' else preset], **over); self.preset = preset
         # emitter heights from the calibration (2026-11-15): a calibration with fitted spot heights (emitter_z_quantiles_um) sets
         # the height distribution (height_quantiles / draw_z) and widens the render range to it; None = the presets' TIRF draw
@@ -146,6 +148,8 @@ class AcquisitionSim:
         # record_psf_sum (2026-11-24, V1Net 'detected' photon labels): scene() also returns gt['psf_sum'] [N, T], the mass of each frame's
         # rendered PSF on the R x R render support (= the share of gt['phot'] that is put into the image before the FOV crop)
         self.record_psf_sum = False
+        self.render_slice = render_slice
+        self.fast_scatter = bool(fast_scatter)
         self.zmin, self.zmax = self.sim.zmin, self.sim.zmax; self.focus = self.sim.focus
         # per-pixel read noise: the calibration's camera maps when it has them (2026-11-15, as its gain / offset), else the preset's
         self.rn_map = (self.sim.rn_map.float() if self.sim.rn_map is not None
@@ -563,8 +567,13 @@ class AcquisitionSim:
                 bank = (IndexedSplines(flat, axis='psf'), ang)
             else:
                 bank = None
-        except Exception:
+        except Exception as e:
             bank = None
+            global _BANK_WARNED
+            if not _BANK_WARNED:      # once per process: the fallback is the slower per-PSF render loop of scene()
+                _BANK_WARNED = True
+                print(f'AcquisitionSim: the packed spline bank could not be built ({type(e).__name__}: {e}); '
+                      f'rendering with the slower per-PSF path', flush=True)
         self._packed_bank = bank
         return bank
 
@@ -628,7 +637,7 @@ class AcquisitionSim:
         mk = lambda q: q[..., 4, None, None] * (1 + q[..., 3, None, None] * torch.cos(q[..., 0, None, None] * xx + q[..., 1, None, None] * yy - q[..., 2, None, None]))
 
         # Optional render_slice (e.g. centre 6-frame window of 18-frame blinking context): only render active emitters & needed frames!
-        fr_sl = getattr(self, 'render_slice', None)
+        fr_sl = self.render_slice
         steps_r = steps[:, fr_sl] if fr_sl is not None else steps
         phot_r = phot[:, fr_sl] if fr_sl is not None else phot
         onf_r = onf[:, fr_sl] if fr_sl is not None else onf
@@ -687,7 +696,7 @@ class AcquisitionSim:
                         psf_sum_out = ps_a.contiguous()
                 cx = torch.round(xa).long() + margin + 1; cy = torch.round(ya).long() + margin + 1
                 self._add_stamps(img, cx, cy, fova, phota, steps_r, psf, psf1 if ang else None,
-                                 fast_scatter=bool(getattr(self, 'fast_scatter', False)))
+                                 fast_scatter=bool(self.fast_scatter))
         off = margin + hr + 1
         img = img[:, :, off:off + H, off:off + W]
         bgt, bst = self.background(nb, steps_r, mode=bgmode, **bgkw)

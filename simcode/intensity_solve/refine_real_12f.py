@@ -325,7 +325,7 @@ def _forward_real_side(net, arch, side_d, wls=None, jf=None, tmpl=None):
             g, _, _ = WF.JI.stamps(jf.tmpl, det_hi['x'], det_hi['y'], det_hi['z'], None, side_d['frames'].shape[-2:])
         o = net(side_d['frames'], det_hi, o_wls, g)
         return o['I'][sel_in_hi], o['L'][sel_in_hi]
-    o = net(side_d['frames'], side_d['det'], side_d['p_map'], tmpl, cand=side_d['cand'])
+    o = net(side_d['frames'], side_d['det'], side_d['p_map'], tmpl, cand=side_d['cand'], rn2=side_d['rn2'])
     return o['I'], o['L']
 
 

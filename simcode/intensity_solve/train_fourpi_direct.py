@@ -119,10 +119,7 @@ def fourpi_24_loss(ro, v, ang, w_slope=5.0):
     loss_nll = (nll / (T * C)).mean()
     loss_sl, sim_sl, ch_sl = _slope_terms(I, Istar.detach(), w_slope)
     return loss_nll + w_slope * loss_sl, dict(
-        nll=float(loss_nll.detach()),
-        sim_sl=float(sim_sl.detach()),
-        ch_sl=float(ch_sl.detach()),
-        zstd=float(z.detach().std()),
+        nll=loss_nll.detach(), sim_sl=sim_sl.detach(), ch_sl=ch_sl.detach(), zstd=z.detach().std(),      # 0-dim tensors: no GPU wait
     )
 
 
@@ -150,10 +147,7 @@ def fourpi_direct_loss(ro, v, ang, w_slope=5.0):
     ns = _target_photons_3(Ystar, B_t).detach()                            # [m, T, C]
     loss_sl, sim_sl, ch_sl = _slope_terms(nh, ns, w_slope)
     return loss_nll + w_slope * loss_sl, dict(
-        nll=float(loss_nll.detach()),
-        sim_sl=float(sim_sl.detach()),
-        ch_sl=float(ch_sl.detach()),
-        zstd=float(z.detach().std()),
+        nll=loss_nll.detach(), sim_sl=sim_sl.detach(), ch_sl=ch_sl.detach(), zstd=z.detach().std(),      # 0-dim tensors: no GPU wait
     )
 
 
@@ -207,7 +201,7 @@ def evaluate(net, luts, val_data, coh=1.0, vread=1.35):
             crd_nll.append(nll_e[is_crd]); crd_z.append(z_np[is_crd].ravel()); crd_sq.append(sq_np[is_crd].ravel())
 
         _, info = fourpi_direct_loss(ro, v, ang, w_slope=0.0)
-        sim_all.append(info['sim_sl']); ch_all.append(info['ch_sl'])
+        sim_all.append(float(info['sim_sl'])); ch_all.append(float(info['ch_sl']))
 
         if is_iso.sum() > 8:
             iso_t = torch.as_tensor(is_iso, device=nh_all.device)
@@ -251,12 +245,9 @@ class FourPiIntensityTask:
         live_d = json.loads(Path(cfg['live']).read_text())
         psf = cfg.get('psf') or live_d['psf']
         psf1 = cfg.get('psf_angle1') or live_d.get('psf_angle1')
-        self.luts = [J4.lut_of(psf, live_d.get('work'), dev=dev)]
+        self.luts = [J4.lut_of(psf, live_d.get('work'), dev=dev, backend='sep')]
         if psf1:
-            self.luts.append(J4.lut_of(psf1, live_d.get('work'), dev=dev))
-        for lut in self.luts:
-            if hasattr(lut, 'spline') and hasattr(lut.spline, 'backend'):
-                lut.spline.backend = 'sep'
+            self.luts.append(J4.lut_of(psf1, live_d.get('work'), dev=dev, backend='sep'))
         self.coh = float(cfg.get('coh', 1.0))
         self.vread = float(cfg.get('vread', 1.14 ** 2 + 0.2 ** 2))
         self.use_tensorboard = bool(cfg.get('tensorboard', False))

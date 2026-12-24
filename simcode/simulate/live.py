@@ -105,11 +105,14 @@ class SimLive(Live):
     noise, photon scale), only simulated over 3 windows so that the context exists. The label rule is SIMCODE's, applied to the
     centre window: >= 1 frame on, >= min_phot (60) window photons, round(x), round(y) inside the supervised square.
     Frames and photons are in detected photoelectrons (SIMCODE units); z in um.
+    movie_frames (2026-12-07, default 0 = the 3 windows above): n > 0 simulates WINDOW + n + WINDOW frames per scene instead (one
+    window of blinking context on each side of an n-frame movie; detector.sim.SimWindow cuts the input windows from it). packet()
+    needs the 3-window scene.
     """
     WINDOW, NWIN = 6, 3
     label_min = 60.
 
-    def __init__(self, args_json, seed, batch=None, calib=None, size=None, halo=None, bg=None):
+    def __init__(self, args_json, seed, batch=None, calib=None, size=None, halo=None, bg=None, movie_frames=0):
         import torch
         from simcode import config
         from simcode.simulate.scenes import sim_scene_source
@@ -127,7 +130,11 @@ class SimLive(Live):
         # background range per frame: the override (bg, per window sum), else the stage's own --bgr, else the generator default
         bgr = ([v/self.WINDOW for v in bg] if bg is not None else
                tuple(map(float, a['bgr'].split(','))) if a.get('bgr') else None)
-        self.gen = TrainingBatches(side, side, self.WINDOW*self.NWIN, seed=int(a.get('seed', 0)), bgr=bgr,
+        movie_frames = int(movie_frames or 0)
+        if movie_frames and movie_frames < self.WINDOW:
+            raise ValueError(f'movie_frames {movie_frames}: 0 (one window per scene) or >= the window length {self.WINDOW}')
+        self.gen = TrainingBatches(side, side, 2*self.WINDOW + movie_frames if movie_frames else self.WINDOW*self.NWIN,
+                                   seed=int(a.get('seed', 0)), bgr=bgr,
                                    calib=[config.resolve(c) for c in str(calib).split(',')],
                                    bnoise=parse_bnoise(a.get('bnoise', '')), photon_scale=float(a.get('photon_scale', 1.)),
                                    bright_tail=not a.get('no_bright_tail', False), preset=a.get('preset'),

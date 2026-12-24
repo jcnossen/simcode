@@ -84,6 +84,8 @@ def build_parser():
                     'pattern estimation constants were set in (run_uncalibrated --phot_scale): 0 = auto (1, or '
                     'processing/v1net_front.V1_PHOT_RATIO for detected photon labels); e.g. the measured detected / model photon ratio of a data set')
     ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment per 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
+    ap.add_argument('--pitch_px', default='', help='pattern pitch search range lo,hi in pixels (default: 1.6,2.8)')
+    ap.add_argument('--title', default='', help='optional process title')
     ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: enable per-step piezo phase drift dphi [6,K] with spatial EB shrinkage')
     ap.add_argument('--cov_scale_fit', default='model', choices=('model', '0', '1'), help='pattern stage: fit the covariance scale a of the '
                     'network intensity covariance with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2)); model = the model.json '
@@ -92,7 +94,7 @@ def build_parser():
     return ap
 
 
-def resolve(ap, argv):
+def resolve(ap, argv, extra_models=None):
     """arguments -> (a, model dict, pass-1 solve calibration): the dataset, the model's files and the defaults filled in"""
     a = ap.parse_args(argv)
     if a.dataset:
@@ -103,10 +105,13 @@ def resolve(ap, argv):
         a.movie = a.movie or os.path.join(a.data_root, D['movie']); a.calib = a.calib or D['calib']; a.model = a.model or D['model']; a.crop = a.crop or D.get('crop', '')
     if not a.movie or not a.calib: ap.error('--movie and --calib are required (or --dataset)')
     if not a.model: ap.error('--model is required (a name of simcode/models.json or a model folder), or --dataset')
-    try:
-        N = config.model_set(a.model)
-    except (KeyError, ValueError, OSError) as e:
-        ap.error(str(e))
+    if extra_models and a.model in extra_models:
+        N = dict(extra_models[a.model], name=a.model)
+    else:
+        try:
+            N = config.model_set(a.model)
+        except (KeyError, ValueError, OSError) as e:
+            ap.error(str(e))
     a.detector = N.get('detector') or N.get('v1net', '')
     a.detector_meta = N.get('detector_json') or N.get('v1net_json', '')
     raw_rule = N.get('rule') if 'rule' in N else N.get('v1net_rule', '')
@@ -126,7 +131,8 @@ def settings_of(a, cal):
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
                 cal=r(cal), cal_pass2=r(a.cal_pass2), detector=r(a.detector), detector_meta=r(a.detector_meta),
                 sigma_scale=r(getattr(a, 'sigma_scale', '')), intensity=r(getattr(a, 'intensity', '')),
-                pattern_frames=getattr(a, 'pattern_frames', ''), per_step_drift=int(getattr(a, 'per_step_drift', 0)),
+                pattern_frames=getattr(a, 'pattern_frames', ''), pitch_px=getattr(a, 'pitch_px', ''),
+                per_step_drift=int(getattr(a, 'per_step_drift', 0)),
                 cov_scale_fit=a.cov_scale_fit, crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
@@ -145,7 +151,7 @@ def fixed_values():
                 brightness_noise_rows=PE.BN_NMAX,
                 compile=RU.COMPILE,
                 margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], batch=d['batch'],
-                solve_batch=d['solve_batch'], pattern_pitch_search_px=list(PE.estimate_k.__defaults__[0]),
+                solve_batch=d['solve_batch'], pattern_pitch_search_px=list(PE.DEFAULT_PITCH_PX),
                 crop_default='the whole frame (square sensors)',
                 tables={k: f'{v} (tag {SP.TABLES[k][0]}, {SP.TABLES[k][1]})' for k, v in SP.TABLE_DOC.items()}, default_table=SP.DEFAULT_TABLE,
                 table_format='torch_psf Dataset HDF5',
@@ -153,19 +159,27 @@ def fixed_values():
 
 
 def _from_config(path, rest):
-    """--config: (argv that reproduces the record + the arguments given after it, the record, its in-memory overrides)"""
+    """--config: (argv that reproduces the record + the arguments given after it, the record, legacy overrides, extra models)"""
     from simcode.util import runconfig as RC
     REC = RC.load(path)
     if not REC.get('settings'): raise SystemExit(f'--config {path}: no settings in this record (status {REC.get("status")!r})')
+    extra_models = {}
     M = REC.get('model') or {}
     if M.get('name') and M.get('definition') and M['name'] not in config.model_sets():
-        config.model_sets()[M['name']] = {k: v for k, v in M['definition'].items() if k not in ('name', 'folder')}
-    W = REC.get('overrides')
-    if W and not os.environ.get('AUTO_WRAP'):
-        from simcode.pipeline import run_with_overrides
-        run_with_overrides.apply({k: v for k, v in W.items() if k != 'title'})
-        print('simcode.run --config: applied the in-memory overrides of the record:', ', '.join(k for k in W if k != 'title'), flush=True)
-    return RC.rerun_argv(REC) + rest, REC, W
+        extra_models[M['name']] = {k: v for k, v in M['definition'].items() if k not in ('name', 'folder')}
+    argv = RC.rerun_argv(REC)
+    W = REC.get('overrides') or {}
+    if W.get('model') and isinstance(W['model'], dict):
+        for name, mdef in W['model'].items():
+            extra_models.setdefault(name, mdef)
+    if W.get('pitch_px') and '--pitch_px' not in argv:
+        argv += ['--pitch_px', ','.join(str(float(v)) for v in W['pitch_px'])]
+    if W.get('crop') and '--crop' not in argv:
+        argv += ['--crop', ','.join(str(float(v)) for v in W['crop'])]
+    if W.get('pattern_frames') and '--pattern_frames' not in argv:
+        pf = W['pattern_frames']
+        argv += ['--pattern_frames', json.dumps(pf) if isinstance(pf, list) else str(pf)]
+    return argv + rest, REC, (W or None), extra_models
 
 
 def model_files(settings):
@@ -190,14 +204,14 @@ def main(argv=None):
     ap = build_parser()
     pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False); pre.add_argument('--config', default='')
     c, rest = pre.parse_known_args(argv)
-    REC = None; W = json.load(open(os.environ['AUTO_WRAP'])) if os.environ.get('AUTO_WRAP') else None
+    REC = None; W = None; extra_models = None
     if c.config:
-        argv, REC, W0 = _from_config(c.config, rest); W = W or W0
-    a, N, cal = resolve(ap, argv)
+        argv, REC, W, extra_models = _from_config(c.config, rest)
+    a, N, cal = resolve(ap, argv, extra_models=extra_models)
     if a.intensity_map == 0:
         print('simcode.run: WARNING --intensity_map 0 is deprecated and ignored', file=sys.stderr, flush=True)
     a.model_name = N['name']
-    from simcode.util.proctitle import set_title; set_title('run')
+    from simcode.util.proctitle import set_title; set_title(a.title or 'run')
     from simcode.io.work import Units, atomic_json
     os.makedirs(a.out, exist_ok=True)
     if a.detector and not cal:
@@ -239,6 +253,7 @@ def _stages(a, N, cal, Units, atomic_json):
     if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
     if a.cov_scale_fit: common += ['--cov_scale_fit', '1']
     if getattr(a, 'pattern_frames', ''): common += ['--pattern_frames', str(a.pattern_frames)]
+    if getattr(a, 'pitch_px', ''): common += ['--pitch_px', str(a.pitch_px)]
     if getattr(a, 'per_step_drift', 0): common += ['--per_step_drift', '1']
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]

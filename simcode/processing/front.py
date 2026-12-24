@@ -35,7 +35,7 @@ def intensity_config(filename):
 
 
 class WidefieldFront:
-    """Single widefield pass-1 front-end combining DetectorNet and JointIntensitySolve (0-param WLS, ResidWLSNet, or FullEmitterIntNet)."""
+    """Single widefield pass-1 front-end combining DetectorNet and JointIntensitySolve (0-param WLS, IntensityUNet, or the experimental ResidWLSNet)."""
 
     def __init__(self, weights, int_cfg=None, meta=None, dev='cuda', px_nm=108.33, rule=None, sigma_scale=None,
                  window_step=None, calib=None):
@@ -54,8 +54,8 @@ class WidefieldFront:
         if int_cfg is not None:
             C = intensity_config(int_cfg) if isinstance(int_cfg, (str, os.PathLike)) else dict(int_cfg)
         mode = str(C.get('mode', 'physics'))
-        if mode not in ('physics', 'resid_wls', 'emitter_net', 'intensity_unet'):
-            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', 'emitter_net', or 'intensity_unet'")
+        if mode not in ('physics', 'resid_wls', 'intensity_unet'):
+            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', or 'intensity_unet'")
         self.cfg = dict(
             mode=mode,
             bg_poly=int(C.get('bg_poly', 1)),
@@ -89,16 +89,16 @@ class WidefieldFront:
                     huber_tau=self.cfg['huber_tau'],
                 ).to(dev).eval()
                 self.JFc = self.C.make_fitter(psf_path, S=self.C.S, bg_poly=self.C.K, n_irls0=self.C.n_irls0, device=dev)
-            if mode in ('resid_wls', 'emitter_net', 'intensity_unet'):
+            if mode in ('resid_wls', 'intensity_unet'):
                 from simcode.intensity_solve.emitter_net import load_intensity_net
                 self.int_net, self.int_meta = load_intensity_net(C['weights'], C.get('meta'), dev=dev)
-                if mode in ('emitter_net', 'intensity_unet'):
+                if mode == 'intensity_unet':
                     from simcode.intensity_solve import templates as PI
                     self.tmpl = PI.PSFTemplate(psf_path, P=self.int_net.P, device=dev)
 
     def _solve_intensities(self, frames, bgA, p_map, d, d_raw, rn2):
         n = len(d['b']); dev = frames.device; T = frames.shape[1]
-        if self.cfg['mode'] in ('emitter_net', 'intensity_unet'):
+        if self.cfg['mode'] == 'intensity_unet':
             det_all = {k: d_raw[k] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
             o = self.int_net(frames, det_all, p_map, self.tmpl, cand=det_all, rn2=rn2)
             return o['I'].float(), o['L'].float(), o['bg_t'].float()
@@ -126,20 +126,25 @@ class WidefieldFront:
         self.stats['n_lowp'] += int(len(il))
         return I, L, bg_t
 
+    @staticmethod
+    def _extract_bgA(out, frames):
+        bgA = out[:, 0, 4]
+        if bgA.shape[-2:] != frames.shape[-2:]:
+            s = bgA.shape[-1] // frames.shape[-1]
+            bgA = torch.nn.functional.avg_pool2d(bgA[:, None], s)[:, 0]
+        return bgA
+
     @torch.no_grad()
     def intensities(self, frames, d, d_raw, ctx):
-        """Per-frame intensity read-out (0-param WLS, ResidWLSNet, or FullEmitterIntNet)."""
+        """Per-frame intensity read-out (0-param WLS, IntensityUNet, or the experimental ResidWLSNet)."""
         if self.C is None and self.int_net is None:
             raise NotImplementedError('WidefieldFront requires calib (or int_cfg with psf) unless intensities() is overridden')
-        bgA = ctx.pop('_bgA', None) if isinstance(ctx, dict) else None
-        p_map = ctx.pop('_p_map', None) if isinstance(ctx, dict) else None
-        if bgA is None or (self.cfg['mode'] in ('emitter_net', 'intensity_unet') and p_map is None):
+        bgA = ctx.get('bgA') if isinstance(ctx, dict) else None
+        p_map = ctx.get('p_map') if isinstance(ctx, dict) else None
+        if bgA is None or (self.cfg['mode'] == 'intensity_unet' and p_map is None):
             out = self.net(frames)
             if bgA is None:
-                bgA = out[:, 0, 4]
-                if bgA.shape[-2:] != frames.shape[-2:]:
-                    s = bgA.shape[-1] // frames.shape[-1]
-                    bgA = torch.nn.functional.avg_pool2d(bgA[:, None], s)[:, 0]
+                bgA = self._extract_bgA(out, frames)
             if p_map is None:
                 p_map = out[:, 0, 0]
         self.stats['n'] += len(d['b'])
@@ -181,18 +186,13 @@ class WidefieldFront:
             st = starts[bi:bi + batch]
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
             out = self.net(x)
-            bgA = out[:, 0, 4]
-            if bgA.shape[-2:] != x.shape[-2:]:
-                s = bgA.shape[-1] // x.shape[-1]
-                bgA = torch.nn.functional.avg_pool2d(bgA[:, None], s)[:, 0]
-            ctx['_bgA'] = bgA
-            ctx['_p_map'] = out[:, 0, 0]
+            batch_ctx = dict(ctx, bgA=self._extract_bgA(out, x), p_map=out[:, 0, 0])
             d = self.infer.window_rows(out, DET_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d
             if self.sscale is not None:
                 d = self.SS.apply(self.sscale, d)
             if len(d['b']):
-                d = self.intensities(x, d, d_raw, ctx)
+                d = self.intensities(x, d, d_raw, batch_ctx)
             b = d['b']
             if len(b) == 0:
                 continue

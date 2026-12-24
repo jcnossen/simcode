@@ -21,13 +21,21 @@ when its settings, its output files, an earlier stage's outputs or its input fil
 --redo <stage> redoes it and every later stage regardless. Each summary has 'checks' = [{name, value, ok, warn_only}]; a failed check that is not warn_only
 stops the run unless --force."""
 import argparse, glob, json, os, re, shutil, subprocess, sys, time
-# as runs/psfmatch/env.sh: triton needs the env's bin/ (ptxas) on PATH; no native-JIT kernels (set before torch is imported)
-os.environ['PATH'] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get('PATH', '')
-os.environ.setdefault('TORCH_DISABLE_NATIVE_JIT', '1')
-os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 import numpy as np
 from simcode.pipeline import acquisition_config as C
 from simcode.io.work import atomic_json
+
+
+def _configure_runtime_env(env=None):
+    """Ensure Triton can find ptxas and disable native JIT kernels in `env` (default os.environ)."""
+    e = os.environ if env is None else env
+    bin_dir = os.path.dirname(sys.executable)
+    path_parts = e.get('PATH', '').split(os.pathsep) if e.get('PATH') else []
+    if bin_dir not in path_parts:
+        e['PATH'] = bin_dir + (os.pathsep + e['PATH'] if e.get('PATH') else '')
+    e.setdefault('TORCH_DISABLE_NATIVE_JIT', '1')
+    e.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+    return e
 
 # stage name (directory under <out>, command line) -> the public method, in run order (each set-up runs a subset: Setup.stages)
 METHODS = dict(camera='calibrate_camera', registration='register_channels', spots='find_spots',
@@ -164,36 +172,31 @@ class LocalizationPipeline:
 
     def torch_dev(self, need_gb=8):
         """device for the in-process GPU stages (spots, psf): CUDA_VISIBLE_DEVICES is set once, before CUDA is initialised"""
+        _configure_runtime_env()
         if 'CUDA_VISIBLE_DEVICES' not in os.environ:
             os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'; os.environ['CUDA_VISIBLE_DEVICES'] = str(self.gpu(need_gb))
         return 'cuda'
 
-    def env(self, gpu=None, wrap=None):
+    def env(self, gpu=None):
         e = dict(os.environ, PYTHONPATH=REPO + (os.pathsep + os.environ['PYTHONPATH'] if os.environ.get('PYTHONPATH') else ''))
-        e['PATH'] = os.path.dirname(sys.executable) + os.pathsep + e.get('PATH', '')
-        if gpu is not None: e['CUDA_VISIBLE_DEVICES'] = str(gpu)
-        if wrap is not None: e['AUTO_WRAP'] = wrap
+        _configure_runtime_env(e)
+        if gpu is not None:
+            e['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+            e['CUDA_VISIBLE_DEVICES'] = str(gpu)
         return e
 
-    def sh(self, args, log, gpu=None, wrap=None, check=True, env=None):
+    def sh(self, args, log, gpu=None, check=True, env=None):
         """run [python, ...args] with the repo on PYTHONPATH, output to log; returns the log text"""
         cmd = [sys.executable, '-u'] + [str(a) for a in args]
         self.log('$', ' '.join(cmd), '>', log)
         with open(log, 'w') as f:
             f.write('# ' + ' '.join(cmd) + '\n'); f.flush()
-            r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=dict(self.env(gpu, wrap), **(env or {})), cwd=REPO)
-        txt = open(log).read()
+            r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=dict(self.env(gpu), **(env or {})), cwd=REPO)
+        with open(log) as f:
+            txt = f.read()
         if check and r.returncode != 0:
             raise StageFailed(f'command failed ({r.returncode}), see {log}:\n' + txt[-2000:])
         return txt
-
-    def wrapfile(self, extra=None, name='wrap'):
-        """json of the in-memory overrides (run_with_overrides.py) for this dataset"""
-        c = self.c; W = {}
-        if tuple(c['pattern']['pitch_px']) != (1.6, 2.8): W['pitch_px'] = c['pattern']['pitch_px']
-        if extra: W.update(extra)
-        p = os.path.join(self.out, name + '.json'); atomic_json(p, W, indent=1)
-        return p
 
     # ---- driver
     @staticmethod

@@ -1,6 +1,6 @@
 """Standalone CRLB & intensity/modulation-slope diagnostic for per-frame intensity estimators.
 
-Evaluates one or more intensity models ('physics', 'resid_wls:<weights.pt>', 'emitter_net:<weights.pt>')
+Evaluates one or more intensity models ('physics', 'intensity_unet:<weights.pt>', 'resid_wls:<weights.pt>')
 on the exact same held-out simulated scenes from a frozen DetectorNet, separating:
   - Isolated spots (nearest other GT emitter > --iso_px, default 4.0 px)
   - All / crowded spots
@@ -14,7 +14,7 @@ Reports and plots:
 Example:
   python -m simcode.intensity_solve.eval_crlb \\
     --base /path/to/detector.pt --live /path/to/live_v3.args.json --calib /path/to/calib.psf.zip \\
-    --models "0-param WLS=physics" "ResidWLS=resid_wls:/path/rw.pt" "FullEmitter=emitter_net:/path/fe.pt" \\
+    --models "0-param WLS=physics" "IntensityUNet=intensity_unet:/path/iu.pt" "ResidWLS=resid_wls:/path/rw.pt" \\
     --out /path/to/crlb_diag
 """
 import argparse
@@ -46,19 +46,21 @@ def _bin_label(lo, hi):
 
 @torch.no_grad()
 def eval_one(spec, scenes, crlbs, isos, calib, dev='cuda'):
-    """spec: 'physics' | 'resid_wls:/path/to/weights.pt' | 'emitter_net:/path/to/weights.pt'."""
+    """spec: 'physics' | 'intensity_unet:/path/to/weights.pt' | 'resid_wls:/path/to/weights.pt'."""
     if spec == 'physics':
         mode, wpath = 'physics', None
     else:
         mode, wpath = spec.split(':', 1)
+    if mode not in ('physics', 'intensity_unet', 'resid_wls'):
+        raise ValueError(f"model spec {spec!r}: expected 'physics', 'intensity_unet:<weights.pt>' or 'resid_wls:<weights.pt>'")
 
     wls = jf = net = tmpl = None
     if mode in ('physics', 'resid_wls'):
         wls = WF.JointIntensitySolve(T=6).to(dev).eval()
         jf = wls.make_fitter(calib, S=wls.S, bg_poly=wls.K, n_irls0=wls.n_irls0, device=dev)
-    if mode in ('resid_wls', 'emitter_net', 'intensity_unet'):
+    if mode in ('resid_wls', 'intensity_unet'):
         net, _ = load_intensity_net(wpath, dev=dev)
-        if mode in ('emitter_net', 'intensity_unet'):
+        if mode == 'intensity_unet':
             tmpl = PI.PSFTemplate(calib, P=net.P, device=dev)
 
     ests, tgts, sigs, crs, iss = [], [], [], [], []

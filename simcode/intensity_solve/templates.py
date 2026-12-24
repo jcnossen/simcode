@@ -44,8 +44,13 @@ def calibrated_rows(out, model, p_min, calibration):
     from simcode.processing.front import DET_CAND_PMIN
     from simcode.detector.sigma_scale import apply
     rows = apply(calibration, a_rows(out, min(p_min, DET_CAND_PMIN), model=model))
-    keep = rows['p'] >= p_min
-    return {k: v[keep] if v is not None else None for k, v in rows.items()}
+    return select_rows(rows, rows['p'] >= p_min)
+
+
+def select_rows(rows, keep):
+    """the rows of a detection dict where keep [n] (bool) holds: one nonzero, then index_select per column (None columns stay None)."""
+    ki = torch.nonzero(keep)[:, 0]
+    return {k: v.index_select(0, ki) if v is not None else None for k, v in rows.items()}
 
 
 def match_rows(r, lab, dxy=1., dz=0.5):
@@ -77,13 +82,13 @@ class PSFTemplate:
     mode 'mean' (default): the mean over the pattern angles, one template per detection -> [n, P, P] (broadcast over the frames by the
     network). mode 'per_angle': one template per frame, the PSF of the frame's pattern angle (angle [n, T] = pattern step // 3, as the
     simulator's per-angle PSFs) -> [n, T, P, P]; a calibration without per-angle terms gives identical per-frame templates."""
-    def __init__(self, calib, P=PP, R=RENDER, z_range=(0., 0.7), device='cuda', mode='mean'):
+    def __init__(self, calib, P=PP, R=RENDER, z_range=(0., 0.7), device='cuda', mode='mean', backend=None):
         from simcode import psf as spsf
         if mode not in ('mean', 'per_angle'):
             raise ValueError(f"psf_template {mode!r}: 'mean' or 'per_angle'")
         self.mode, self.P, self.R, self.zr = mode, P, R, z_range
-        self.psf = spsf.calib_psf(calib, R, device=device, z_range=z_range)
-        self.psf_angle = ([spsf.calib_psf(calib, R, angle=a, device=device, z_range=z_range) for a in (0, 1)] if mode == 'per_angle' else None)
+        self.psf = spsf.calib_psf(calib, R, device=device, z_range=z_range, backend=backend)
+        self.psf_angle = ([spsf.calib_psf(calib, R, angle=a, device=device, z_range=z_range, backend=backend) for a in (0, 1)] if mode == 'per_angle' else None)
 
     def render(self, psf, pos, chunk=4096):
         g = torch.cat([psf.render(pos[i:i + chunk]).float() for i in range(0, len(pos), chunk)])

@@ -690,13 +690,13 @@ def main(argv=None):
     live_d = json.loads(Path(cfg['live']).read_text())
     psf_sim = cfg.get('psf') or live_d['psf']
     psf1_sim = cfg.get('psf_angle1') or live_d.get('psf_angle1')
+    lut_sim = J4.lut_of(psf_sim, live_d.get('work'), dev=dev)
+    luts_angle_sim = [lut_sim, J4.lut_of(psf1_sim, live_d.get('work'), dev=dev)] if psf1_sim else None
     J_sim = J4.FourPiJointIntensitySolve(
         T=net.T, P=net.P, solve=cfg['solve'],
         residual_sigma=float(cfg['residual_sigma']), lam_max=float(cfg['lam_max']), huber_tau=float(cfg['huber_tau']),
+        lut=lut_sim, luts_angle=luts_angle_sim,
     ).to(dev).eval()
-    J_sim.lut = J4.lut_of(psf_sim, live_d.get('work'), dev=dev)
-    if psf1_sim:
-        J_sim.luts_angle = [J_sim.lut, J4.lut_of(psf1_sim, live_d.get('work'), dev=dev)]
 
     A_sim, _ = load_base(cfg['base'], dev)
     cal_sim = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None

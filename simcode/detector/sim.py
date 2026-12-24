@@ -14,6 +14,9 @@ simulator puts into the image, gt['phot'] x the mass of the emitter's rendered P
 AcquisitionSim.record_psf_sum; the v4 PSFs hold ~0.93 of the model photons at z = 0 and ~0.49 at z = 0.7 um on 41 x 41). The label cut
 label_min then applies to the detected window photons (an image-visibility cut); the labels also carry N_model (the model-total N).
 The FOV crop is not counted (a label next to the FOV edge keeps its full on-support photons).
+Movie scenes (2026-12-07, movie_frames > 0; the epoch pools of intensity_solve.epoch_pool): one scene = T context frames, movie_frames
+rendered frames, T context frames; T-frame windows are cut from the rendered part (window_starts) and every window gets the labels of
+the rule above applied to its own T frames (labels(scene, start)).
 """
 import torch
 
@@ -22,29 +25,50 @@ from .model import build_targets
 
 class SimWindow:
     """Live SIM scenes as T-frame-window batches for DetectorNet and JointIntensitySolve (supports any number of pattern frames T)."""
-    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', label_min=None, photon_label='model'):
-        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected'"""
+    def __init__(self, args_json, seed, batch=16, size=40, halo=0, device='cuda', label_min=None, photon_label='model', movie_frames=0):
+        """label_min: window-photon cut of the labels (None: the SimLive rule, 60); photon_label 'model' | 'detected';
+        movie_frames: 0 = one input window per scene (the centre of 3 simulated windows); n >= T = movie scenes of T + n + T frames, the
+        middle n rendered (module doc)"""
         if photon_label not in ('model', 'detected'):
             raise ValueError(f"photon_label {photon_label!r}: 'model' or 'detected'")
         self.photon_label = photon_label
         from simcode.simulate.live import SimLive
-        self.live = SimLive(args_json, seed, batch, size=size, halo=halo)
+        self.live = SimLive(args_json, seed, batch, size=size, halo=halo, movie_frames=movie_frames)
         self.T = int(getattr(self.live.gen, 'n_frames', 6))
-        self.mid = 1          # index of the input window in the scene (3 windows: blinking context)
+        self.mid = 1          # index of the (first) input window in the scene, in windows: one window of blinking context before it
+        self.movie_frames = int(movie_frames or 0)
         self.halo, self.size, self.batch, self.seed, self.device = self.live.halo, self.live.size, self.live.batch, seed, device
         self.min_on, self.min_phot = self.live.min_on, self.live.label_min if label_min is None else float(label_min)
         self.label_min = self.min_phot
         for rs in self.live.gen.all_rs():
-            rs.render_slice = slice(self.mid * self.T, (self.mid + 1) * self.T)
-            rs.fast_scatter = True
+            rs.render_slice = slice(self.mid * self.T, self.mid * self.T + (self.movie_frames or self.T))
             if photon_label == 'detected':
                 rs.record_psf_sum = True
 
-    def window_frames(self, scene):
-        """Extract the centre T-frame window [B, T, H, W] (float32) from a simulated scene."""
+    def window_starts(self, step=None):
+        """Start frames (within the rendered part of a movie scene) of its T-frame windows: 0, step, 2 step, ... while start + T <=
+        movie_frames. step None = T // 2, the window step of inference (processing.front.WidefieldFront): the pattern cycle has T frames
+        and a scene starts at pattern step 0 or T / 2 (acquisition.pattern), so every window then starts at pattern step 0 or T / 2, the
+        step orders of the one-window scenes and of inference. Any other step (1 = every start) also gives step orders that inference
+        never produces."""
+        step = max(1, self.T // 2) if step is None else int(step)
+        if step < 1:
+            raise ValueError(f'window_step {step}: must be >= 1')
+        return list(range(0, self.movie_frames - self.T + 1, step))
+
+    def window_frames(self, scene, start=0):
+        """The T-frame input window [B, T, H, W] (float32) of a simulated scene: the centre window; of a movie scene the window that
+        begins `start` frames into the rendered part."""
         if scene.get('render_slice') is not None:
-            return scene['frames'].float()
-        return scene['frames'][:, self.mid * self.T:(self.mid + 1) * self.T].float()
+            return scene['frames'][:, start:start + self.T].float()
+        return scene['frames'][:, self.mid * self.T + start:(self.mid + 1) * self.T + start].float()
+
+    def seeded_scene(self, n, seed):
+        """One simulator call of n scenes on its own seeded CPU / CUDA stream (the caller's RNG state is restored)."""
+        with torch.random.fork_rng():
+            torch.manual_seed(seed)
+            with torch.no_grad():
+                return self.live.source.batch(n)
 
     def scenes(self, n, seed=None):
         with torch.random.fork_rng():
@@ -91,36 +115,41 @@ class SimWindow:
                     scene = self.live.source.batch(self.batch) if mix == 1 else self.mixed_scene(mix)
                 yield scene
 
-    def labels(self, scene):
+    def labels(self, scene, start=0):
         """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, T], bg, onf, bgi [n, T] (per-frame bg at the pixel),
-        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device)."""
-        g, h, mid, T = scene['gt'], self.halo, self.mid, self.T
-        sl = slice(mid * T, (mid + 1) * T)
-        sliced = scene.get('render_slice') is not None
-        frames = scene['frames'] if sliced else scene['frames'][:, sl]
-        bg_win = scene['bg'] if sliced else scene['bg'][:, sl]
-        side = frames.shape[-1]
+        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device).
+        start (movie scenes): the labels of the window that begins `start` frames into the rendered part, by the same rule on that
+        window's own T frames (photons, on-frames, psf_sum, background)."""
+        g, h, T = scene['gt'], self.halo, self.T
+        t0 = self.mid * T + start                           # first frame of the window in the simulated scene (gt['phot'], gt['onf'])
+        rs = scene.get('render_slice')
+        r0 = t0 if rs is None else t0 - rs.start            # ... and in the rendered arrays (frames, bg, gt['psf_sum'])
+        sl, rl = slice(t0, t0 + T), slice(r0, r0 + T)
+        bg_win = scene['bg'][:, rl]
+        side = scene['frames'].shape[-1]
         phot = g['phot'][:, sl]
         n_model = phot.sum(1)
         if self.photon_label == 'detected':
-            psf_win = g['psf_sum'] if sliced else g['psf_sum'][:, sl]
+            psf_win = g['psf_sum'][:, rl]
             phot = phot * psf_win
         n = phot.sum(1)
         onf = g['onf'][:, sl].sum(1)
         xr, yr = g['x'].round(), g['y'].round()
         keep = (xr >= h) & (xr < side - h) & (yr >= h) & (yr < side - h) & (n >= self.min_phot) & (onf >= self.min_on)
+        ki = torch.nonzero(keep)[:, 0]
+        def sel(v): return v.index_select(0, ki)
         bgmap = bg_win.sum(1)
-        fov = g['fov'][keep].long()
-        xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
-        out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
+        fov = sel(g['fov']).long()
+        xi, yi = sel(xr).long().clamp(0, side - 1), sel(yr).long().clamp(0, side - 1)
+        out = dict(fov=fov, x=sel(g['x']), y=sel(g['y']), z=sel(g['z']), N=sel(n), Ni=sel(phot), onf=sel(onf),
                    bg=bgmap[fov, yi, xi])
         # per-frame background at the emitter's pixel [n, 6] and the read-noise variance there [n] (the per-frame intensity CRLB of tb.py)
         out['bgi'] = bg_win[fov, :, yi, xi]
         if scene.get('rn') is not None:
             out['rn2'] = scene['rn'][fov, 0, yi, xi].float()**2
         if self.photon_label == 'detected':
-            out['N_model'] = n_model[keep]
-            out['psf_sum'] = psf_win[keep]          # [n, 6] detected / model photons per frame
+            out['N_model'] = sel(n_model)
+            out['psf_sum'] = sel(psf_win)          # [n, 6] detected / model photons per frame
         return out
 
     @staticmethod

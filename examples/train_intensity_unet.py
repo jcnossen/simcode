@@ -91,7 +91,8 @@ FOURPI_MODEL = dict(
 
 
 # =============================================================================
-# 3. SIMULATOR & FROZEN DETECTOR PATHS (edit to point to your local model/PSF files)
+# 3. SIMULATOR & FROZEN DETECTOR PATHS (edit to point to your local model/PSF files, or pass
+#    --base / --sigma-scale / --calib / --live; these defaults are not shipped with the repository)
 # =============================================================================
 # TIRF wide-density preset (0.5 nM - 2.5 nM DNA-PAINT, calibrated B-spline PSF)
 TIRF_PATHS = dict(
@@ -191,6 +192,26 @@ def build_config(mode, out_dir, batch=None, steps=None, ch=None, size=None, no_b
     raise ValueError(f'Unknown mode {mode!r}: expected "tirf", "fourpi_24", or "fourpi_3"')
 
 
+PATH_ARGS = dict(base='--base', sigma_scale='--sigma-scale', calib='--calib', live='--live')
+
+
+def check_paths(cfg):
+    """Stop with a clear message when a model / calibration file of the config does not exist."""
+    from simcode import config
+    missing = []
+    for key, flag in PATH_ARGS.items():
+        path = cfg.get(key)
+        if not path:
+            continue
+        found = config.resolve(path) if key == 'calib' else path      # a calibration may be a name in the models folder
+        if not Path(found).exists():
+            missing.append(f'  {key}: {path!r} does not exist (set it with {flag})')
+    if missing:
+        lines = ['train_intensity_unet.py: missing input file(s):', *missing,
+                 'The default paths in section 3 of this script are placeholders; point them at your own files.']
+        raise SystemExit('\n'.join(lines))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--mode', default=MODE, choices=('tirf', 'fourpi_24', 'fourpi_3'))
@@ -202,15 +223,23 @@ def main():
     ap.add_argument('--no-bf16', action='store_true', help='disable bfloat16 autocast (for pre-Ampere GPUs)')
     ap.add_argument('--no-resume', action='store_true', help='start fresh instead of resuming last.ckpt')
     ap.add_argument('--dump-config', action='store_true', help='print the resolved config dict and exit')
+    ap.add_argument('--base', default=None, help='frozen DetectorNet weights (.pt); default: the path in this script')
+    ap.add_argument('--sigma-scale', default=None, help='sigma_scale.json of the detector; default: the path in this script')
+    ap.add_argument('--calib', default=None, help='PSF calibration (tirf mode); default: the path in this script')
+    ap.add_argument('--live', default=None, help='live simulator args json; default: the path in this script')
     a = ap.parse_args()
 
     cfg = build_config(
         a.mode, a.out, batch=a.batch, steps=a.steps, ch=a.ch, size=a.size,
         no_bf16=a.no_bf16, resume=not a.no_resume,
     )
+    for key in PATH_ARGS:
+        if getattr(a, key) is not None:
+            cfg[key] = getattr(a, key)
     if a.dump_config:
         print(json.dumps(cfg, indent=2))
         return
+    check_paths(cfg)
 
     Path(cfg['out']).mkdir(parents=True, exist_ok=True)
     (Path(cfg['out']) / 'run.json').write_text(json.dumps(cfg, indent=2))

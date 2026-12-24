@@ -154,9 +154,11 @@ class FourPiIntensityUNet_WLS(IntensityUNetBase):
     arch = 'fourpi_intensity_unet_wls'
     wls_free = False
 
-    def __init__(self, T=6, C=4, K=7, P=15, ch=48, bf16=True):
+    def __init__(self, T=6, C=4, K=7, P=15, ch=48, bf16=True, linear_readout=False, dxy_sigma_scale=20.0):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), int(K), int(P)
+        self.linear_readout = bool(linear_readout)
+        self.dxy_sigma_scale = float(dxy_sigma_scale)
         in_ch = 3 * self.T * self.C
         nt_off = self.K * (self.K - 1) // 2
         n_y = self.T * self.C * self.K
@@ -246,11 +248,14 @@ class FourPiIntensityUNet(IntensityUNetBase):
     arch = 'fourpi_intensity_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, K=7, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6):
+    def __init__(self, T=6, C=4, K=7, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6,
+                 linear_readout=False, dxy_sigma_scale=20.0):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), int(K), int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau, self.ridge = float(tau), float(ridge)
+        self.linear_readout = bool(linear_readout)
+        self.dxy_sigma_scale = float(dxy_sigma_scale)
 
         # Input patch channels:
         #   norm_photons(pt) [T*C], norm_photons(pt.mean(1)) [C],
@@ -482,13 +487,16 @@ class FourPi24IntensityUNet(IntensityUNetBase):
     arch = 'fourpi_24_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, linear_only=False, simple_in=False):
+    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, linear_only=False, simple_in=False,
+                 linear_readout=False, dxy_sigma_scale=20.0):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), 1, int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau = float(tau)
         self.linear_only = bool(linear_only)
         self.simple_in = bool(simple_in)
+        self.linear_readout = bool(linear_readout)
+        self.dxy_sigma_scale = float(dxy_sigma_scale)
 
         M = self.T * self.C                                                    # 24 scalar channel intensities
         in_ch = (M + 3 * self.C + 6) if self.simple_in else (2 * M + 5 * self.C + 6)
@@ -709,13 +717,16 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
     arch = 'fourpi_3_unet'
     wls_free = True
 
-    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6, linear_only=False, simple_in=False):
+    def __init__(self, T=6, C=4, P=15, ch=64, bf16=True, ang=None, tau=0.003, ridge=1e-6, linear_only=False, simple_in=False,
+                 linear_readout=False, dxy_sigma_scale=20.0):
         super().__init__()
         self.T, self.C, self.K, self.P = int(T), int(C), 3, int(P)
         self.ang = tuple(ang) if ang is not None else ((0, 0, 0, 1, 1, 1) if self.T == 6 else (0,) * self.T)
         self.tau, self.ridge = float(tau), float(ridge)
         self.linear_only = bool(linear_only)
         self.simple_in = bool(simple_in)
+        self.linear_readout = bool(linear_readout)
+        self.dxy_sigma_scale = float(dxy_sigma_scale)
 
         in_ch = (self.T * self.C + 3 * self.C + 6) if self.simple_in else (2 * self.T * self.C + 5 * self.C + 6)
         nt_off = self.K * (self.K - 1) // 2                                    # 3
@@ -898,12 +909,16 @@ def save_fourpi_intensity_net(path, net, meta):
     p.with_suffix('.json').write_text(json.dumps(dict(meta, arch=net.arch, wls_free=bool(getattr(net, 'wls_free', False))), indent=1))
 
 
-def load_fourpi_intensity_net(weights, meta=None, dev='cuda'):
+def load_fourpi_intensity_net(weights, meta=None, dev='cuda', linear_readout=False, dxy_sigma_scale=20.0):
     p = Path(weights)
     mp = Path(meta) if meta else p.with_suffix('.json')
     info = json.loads(mp.read_text())
     # Backwards compat: legacy 'fourpi_intensity_unet' checkpoints without wls_free=True belong to FourPiIntensityUNet_WLS
     wls_free = bool(info.get('wls_free', False))
-    net = build_fourpi_intensity_net(info['arch'], wls_free=wls_free, **info['model']).to(dev).eval()
+    model_kw = dict(info['model'])
+    if info['arch'] != 'fourpi_resid_wls' and linear_readout:
+        model_kw['linear_readout'] = True
+        model_kw['dxy_sigma_scale'] = float(dxy_sigma_scale)
+    net = build_fourpi_intensity_net(info['arch'], wls_free=wls_free, **model_kw).to(dev).eval()
     net.load_state_dict(torch.load(p, map_location=dev, weights_only=True))
     return net, info

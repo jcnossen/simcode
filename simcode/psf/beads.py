@@ -48,15 +48,16 @@ def main(argv=None):
     camera = spsf.Camera(gain_e_per_adu=a.gain, offset_adu=a.offset)
     ho = a.holdout - 2 if a.holdout else None
     log = lambda stage, it, nll, t: (it % 25 == 0 or it == a.iters - 1) and print(f'{it:4d} nll {nll:.1f}  {t:.0f} s')
-    est = spsf.ZStackEstimator('vectorial', optics=optics, camera=camera, roisize=a.roi, sign=a.sign, nbeads=a.nbeads,
-                               iters=a.iters, holdout=ho, drift=True, fit_dz_scale=bool(a.fit_dz_scale),
-                               fit_height=bool(a.fit_height), intensity=a.intensity,
-                               bead_diameter_um=a.bead_diameter or None, zernike_indices=tuple(range(5, a.zmax + 1)),
-                               oversample_pupil=a.oversample, progress=log)
-    # the starting model with the midpoint pixel integration of these fits (torch-psf's default was 'box' = 'midpoint' up to
-    # its api-renames of 2026-11-20, now 'exact'): passed explicitly, so the bead fit is unchanged
-    est.start = spsf.VectorialPSF.from_optics(optics, a.roi, zernike_indices=tuple(range(5, a.zmax + 1)), npupil=est.npupil,
-                                              oversample=a.oversample, device=est.dev, pixel_integration='midpoint')
+    zidx = tuple(range(5, a.zmax + 1))
+    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+    npupil = 64
+    start_psf = spsf.VectorialPSF.from_optics(optics, a.roi, zernike_indices=zidx, npupil=npupil,
+                                              oversample=a.oversample, device=dev, pixel_integration='midpoint')
+    est = spsf.ZStackEstimator('vectorial', start=start_psf, optics=optics, camera=camera, roisize=a.roi, sign=a.sign,
+                               nbeads=a.nbeads, iters=a.iters, holdout=ho, drift=True,
+                               fit_dz_scale=bool(a.fit_dz_scale), fit_height=bool(a.fit_height), intensity=a.intensity,
+                               bead_diameter_um=a.bead_diameter or None, zernike_indices=zidx, npupil=npupil,
+                               oversample_pupil=a.oversample, device=dev, progress=log)
     m = est.estimate(stacks, a.dz)
     rep = dict(est.report)
     if ho is not None:

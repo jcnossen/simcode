@@ -102,10 +102,7 @@ def fourpi_loss(ro, o_wls, v, w_slope=5.0):
         if w_slope > 0.0:
             loss_sl = 0.5 * ((sim_sl - 1.0).square() + (ch_sl - 1.0).square())
     return loss_nll + w_slope * loss_sl, dict(
-        nll=float(loss_nll.detach()),
-        sim_sl=float(sim_sl.detach()),
-        ch_sl=float(ch_sl.detach()),
-        zstd=float(z.detach().std()),
+        nll=loss_nll.detach(), sim_sl=sim_sl.detach(), ch_sl=ch_sl.detach(), zstd=z.detach().std(),      # 0-dim tensors: no GPU wait
     )
 
 
@@ -129,8 +126,8 @@ def evaluate(net, J, val_data):
         zs.append(z.cpu().numpy().ravel())
         rmses.append(((Y[..., 0] - Ystar[..., 0]) ** 2).cpu().numpy().ravel())
         _, info = fourpi_loss(ro, o_wls, v, w_slope=0.0)
-        sim_sls.append(info['sim_sl'])
-        ch_sls.append(info['ch_sl'])
+        sim_sls.append(float(info['sim_sl']))
+        ch_sls.append(float(info['ch_sl']))
     if was_train:
         net.train()
     return dict(
@@ -161,6 +158,8 @@ class FourPiWLSIntensityTask:
         psf = cfg.get('psf') or live_d['psf']
         psf1 = cfg.get('psf_angle1') or live_d.get('psf_angle1')
 
+        lut = J4.lut_of(psf, live_d.get('work'), dev=dev, backend='sep')
+        luts_angle = [lut, J4.lut_of(psf1, live_d.get('work'), dev=dev, backend='sep')] if psf1 else None
         self.J = J4.FourPiJointIntensitySolve(
             T=cfg['model'].get('T', 6),
             P=cfg['model'].get('P', 15),
@@ -168,15 +167,9 @@ class FourPiWLSIntensityTask:
             residual_sigma=float(cfg.get('residual_sigma', 1.5)),
             lam_max=float(cfg.get('lam_max', 20.0)),
             huber_tau=float(cfg.get('huber_tau', 3.5)),
+            lut=lut,
+            luts_angle=luts_angle,
         ).to(dev).eval()
-        self.J.lut = J4.lut_of(psf, live_d.get('work'), dev=dev)
-        if hasattr(self.J.lut, 'spline') and hasattr(self.J.lut.spline, 'backend'):
-            self.J.lut.spline.backend = 'sep'
-        if psf1:
-            lut1 = J4.lut_of(psf1, live_d.get('work'), dev=dev)
-            if hasattr(lut1, 'spline') and hasattr(lut1.spline, 'backend'):
-                lut1.spline.backend = 'sep'
-            self.J.luts_angle = [self.J.lut, lut1]
         cfg['model'] = dict(cfg['model'], T=self.J.T, C=self.J.C, K=self.J.K, P=self.J.P)
 
         raw_net = build_fourpi_intensity_net(arch, wls_free=False, **cfg['model']).to(dev)

@@ -114,9 +114,10 @@ class IntensityUNetBase(nn.Module):
     stay identical to ``IntensityUNet``, ``FourPiIntensityUNet``, and ``FourPiIntensityUNet_WLS``.
     """
 
-    def _init_unet(self, in_ch, ch, dmap_out, nsc, out_dim, dmap_hid=32, bf16=True, with_wmap=False):
+    def _init_unet(self, in_ch, ch, dmap_out, nsc, out_dim, dmap_hid=32, bf16=True, with_wmap=False, pad_n_mult=0):
         self.ch = int(ch)
         self.bf16 = bool(bf16)
+        self.pad_n_mult = int(pad_n_mult)
         c1, c2, c3 = self.ch, self.ch * 2, self.ch * 3
         self.enc1 = nn.Sequential(nn.Conv2d(in_ch, c1, 3, padding=1), ResBlock(c1, 1))
         self.down1 = nn.Conv2d(c1, c2, 3, stride=2, padding=1)
@@ -149,7 +150,7 @@ class IntensityUNetBase(nn.Module):
         (``self.pad_n_mult > 0`` during training) so cuDNN benchmark caches fast TensorCore kernels."""
         n = inp.shape[0]
         pad_n = 0
-        mult = int(getattr(self, 'pad_n_mult', 0)) if self.training else 0
+        mult = int(self.pad_n_mult) if self.training else 0
         if mult > 0 and n > 0:
             rem = n % mult
             if rem:

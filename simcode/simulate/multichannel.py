@@ -128,17 +128,11 @@ class MultiChannelAcquisitionSim:
         self.g = torch.Generator(device=dev).manual_seed(seed)
         self._cpu_rng = np.random.default_rng(seed)
         rng = np.random.default_rng(seed)
-        self.luts = [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev) for s in perturbed_states(psf_state, n_psf, rng, gamma_rng)]
+        self.luts = [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev, backend='sep')
+                     for s in perturbed_states(psf_state, n_psf, rng, gamma_rng)]
         self.luts_a1 = None if psf_state_angle1 is None else \
-            [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev)
+            [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev, backend='sep')
              for s in perturbed_states(psf_state_angle1, n_psf, np.random.default_rng(seed), gamma_rng)]
-        for _lt in self.luts:
-            if hasattr(_lt, 'spline') and hasattr(_lt.spline, 'backend'):
-                _lt.spline.backend = 'sep'
-        if self.luts_a1 is not None:
-            for _lt in self.luts_a1:
-                if hasattr(_lt, 'spline') and hasattr(_lt.spline, 'backend'):
-                    _lt.spline.backend = 'sep'
         if cells is not None and all(isinstance(c, str) for c in cells):     # names: the work folder's cells of these names
             names = list(cells); cells = [c for c in fourpi_sf_cells(work) if c.name in names]
             if len(cells) != len(names): raise ValueError(f'MultiChannelAcquisitionSim: cells {names} not all in {work}')

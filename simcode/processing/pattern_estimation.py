@@ -168,7 +168,10 @@ def _dft_power(q, X, Y, Wt, blk, nblk):
     return (re ** 2 + im ** 2).sum()
 
 
-def estimate_k(D, shape, pitch_px=(1.6, 2.8), block=3000, verbose=print, pattern_frames=None):
+DEFAULT_PITCH_PX = (1.6, 2.8)
+
+
+def estimate_k(D, shape, pitch_px=DEFAULT_PITCH_PX, block=3000, verbose=print, pattern_frames=None):
     pf, aos = parse_pattern_frames(pattern_frames)
     T_win = len(aos); n_ang = len(pf)
     sel = D['on'] & (D['nn'] >= 2.0)
@@ -604,14 +607,14 @@ def denoise_eps_with_drift(eps_knots, se_blocks, drift_xy, kf=150, smooth=3, rid
 
 
 def estimate_pattern(R, shape, nn_min=3.0, min_phot=300.0, kf=150, n_iter=3, verbose=print, clean_rows=False, phot_scale=1.0, allow_neg_trough=False, per_step_drift=False, step_blk_frames=2000, drift_xy=None, pattern_frames=None,
-                     depth_vs_nn=False):
+                     depth_vs_nn=False, pitch_px=DEFAULT_PITCH_PX):
     """Full pattern estimation from pass-1 rows R for any pattern_frames layout."""
     pf, aos = parse_pattern_frames(pattern_frames)
     T_win = len(aos); n_ang = len(pf)
     D = select(R, nn_min=nn_min, min_phot=min_phot, allow_neg_trough=allow_neg_trough, pattern_frames=pf)
     verbose(f'pattern estimation: {len(D["w"])} localizations, on-through {D["on"].sum()}, clean (nn >= {nn_min}, '
             f'>= {min_phot:.0f} ph) {D["clean"].sum()}, pattern_frames={pf}')
-    K, kinfo = estimate_k(D, shape, verbose=verbose, pattern_frames=pf)
+    K, kinfo = estimate_k(D, shape, pitch_px=pitch_px, verbose=verbose, pattern_frames=pf)
     sel = D['clean']
     nk = int((D['w'].max() + T_win) // kf) + 2
     pb = tuple(b_ * phot_scale for b_ in (0, 1000, 2000, 4000)) + (1e9,)

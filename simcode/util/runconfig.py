@@ -40,7 +40,7 @@ FORMAT = 'simcode.run_config/2'
 NAME = 'run_config.json'
 REPO = str(config.REPO)
 RERUN_KEYS = ('movie', 'calib', 'model', 'crop', 'chunk', 'chunk_list', 'nframes', 'drift', 'min_free_gb',
-              'phot_scale', 'cov_scale_fit', 'pattern_frames', 'per_step_drift')
+              'phot_scale', 'cov_scale_fit', 'pattern_frames', 'pitch_px', 'per_step_drift')
 
 
 def now():

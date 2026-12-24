@@ -1,6 +1,7 @@
-"""Unit tests for ResidWLSNet (exact step-0 WLS parity + gradient flow) and FullEmitterIntNet (unit gain + empty batch)."""
+"""Unit tests for ResidWLSNet (exact step-0 WLS parity + gradient flow), IntensityUNet (unit gain + empty batch) and the 4Pi intensity nets."""
 import torch
-from simcode.intensity_solve.emitter_net import ResidWLSNet, FullEmitterIntNet, IntensityUNet
+from simcode.experimental.resid_wls import ResidWLSNet
+from simcode.intensity_solve.emitter_net import IntensityUNet
 
 
 class _GaussTmpl:
@@ -58,45 +59,6 @@ def test_resid_wls_step0_exact_and_backward():
     empty_det = {k: v[:0] for k, v in det.items()}
     empty_o = {k: (v[:0] if k in ('I', 'sig', 'bg_t', 'vif', 'overlap') else v) for k, v in o_wls.items()}
     oe = net(frames, empty_det, empty_o, g[:0])
-    assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
-
-
-def test_full_emitter_net_unit_gain_and_backward():
-    torch.manual_seed(1)
-    B, T, H, W, P = 1, 6, 32, 32, 21
-    tmpl = _GaussTmpl(P=P)
-    off = torch.tensor([[0.2, -0.3]])
-    z = torch.tensor([0.1])
-    g = tmpl(off, z)[0]  # [P, P], sums to 1
-    I_true = torch.tensor([[100.0, 400.0, 900.0, 200.0, 700.0, 300.0]])
-    bg_true = 3.0
-    frames = torch.full((B, T, H, W), bg_true)
-    cx, cy = 16, 16
-    h = P // 2
-    frames[0, :, cy - h:cy + h + 1, cx - h:cx + h + 1] += I_true[0, :, None, None] * g[None]
-
-    det = dict(
-        b=torch.tensor([0]),
-        x=torch.tensor([cx + off[0, 0]]),
-        y=torch.tensor([cy + off[0, 1]]),
-        z=z,
-        p=torch.tensor([0.95]),
-    )
-    p_map = torch.zeros(B, H, W)
-    p_map[0, cy, cx] = 0.95
-
-    net = FullEmitterIntNet(T=T, P=P, ch=32, nblk=2, bf16=False)
-    out = net(frames, det, p_map, tmpl)
-    # Zero-initialized net uses exact unit-gain matched filter w0 = g / <g,g>, so Ilin == I_true on noiseless spot!
-    assert torch.allclose(out['I'], I_true, atol=1e-2), f"Expected exact unit gain {I_true}, got {out['I']}"
-
-    loss = (out['I'] - I_true).square().mean() + out['L'].square().mean()
-    loss.backward()
-    assert net.out.weight.grad is not None and net.out.weight.grad.abs().sum() > 0
-
-    # Empty batch
-    empty_det = {k: v[:0] for k, v in det.items()}
-    oe = net(frames, empty_det, p_map, tmpl)
     assert oe['I'].shape == (0, T) and oe['L'].shape == (0, T, T)
 
 

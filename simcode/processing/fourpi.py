@@ -42,17 +42,20 @@ def setup_of(c):
     return get(c['setup'])
 
 
+def _configure_cuda_backend():
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision('high')
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = False
+
+
 def context(c, device=None):
     """Load DetectorNet + FourPiJointIntensitySolve / FourPiIntensityUNet + sigma_scale + FourPiSolve on `device`."""
     from simcode.intensity_solve.fourpi import FourPiJointIntensitySolve, lut_of, psf_use
     from simcode.detector.infer import load_base
     from simcode.detector.sigma_scale import load as load_scale
     d = dev if device is None else device
-    if torch.cuda.is_available():
-        torch.set_float32_matmul_precision('high')
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = False
     f = c['fourpi']
     det_path = f.get('detector') or f.get('detection_network')
     if not det_path:
@@ -63,34 +66,32 @@ def context(c, device=None):
     T = int(f['window'])
     if A.window not in (T, 4 * T):
         raise ValueError(f"{c['name']}: DetectorNet window {A.window} incompatible with fourpi.window={T}")
+    vread_scalar = float(c['camera']['readnoise_e']) ** 2 + 0.2 ** 2
     vread_map = None
     if c['camera'].get('readnoise_map'):
-        rf = np.load(c['camera']['readnoise_map'])
-        rn_arr = (rf['readnoise_e'] if 'readnoise_e' in rf else rf['rn']).astype(np.float32)
+        with np.load(c['camera']['readnoise_map']) as rf:
+            rn_arr = (rf['readnoise_e'] if 'readnoise_e' in rf else rf['rn']).astype(np.float32)
         vread_map = torch.as_tensor(rn_arr ** 2 + 0.2 ** 2, device=d, dtype=torch.float32)
+    lut = lut_of(f['psf'], dev=d, backend='sep')
+    luts_angle = [lut, lut_of(f['psf_angle1'], dev=d, backend='sep')] if f.get('psf_angle1') else None
     J = FourPiJointIntensitySolve(
         T=T, P=int(f['patch']),
         solve=f.get('solve', 'field'),
         residual_sigma=float(f.get('residual_sigma', 1.5)),
         lam_max=float(f.get('lam_max', 20.0)),
         huber_tau=float(f.get('huber_tau', 3.5)),
-        vread=float(c['camera']['readnoise_e']) ** 2 + 0.2 ** 2,
+        vread=vread_scalar,
+        lut=lut,
+        luts_angle=luts_angle,
+        vread_map=vread_map,
     ).to(d).eval()
-    J.vread_map = vread_map
-    J.lut = lut_of(f['psf'], dev=d)
-    if hasattr(J.lut, 'spline') and hasattr(J.lut.spline, 'backend'):
-        J.lut.spline.backend = 'sep'
-    if f.get('psf_angle1'):
-        lut1 = lut_of(f['psf_angle1'], dev=d)
-        if hasattr(lut1, 'spline') and hasattr(lut1.spline, 'backend'):
-            lut1.spline.backend = 'sep'
-        J.luts_angle = [J.lut, lut1]
     cal = f.get('sigma_scale')
-    pat0 = json.load(open(f['pattern_ref'])) if f.get('pattern') and f.get('pattern_ref') else None
-    sv = FourPiSolve(J.lut, (('inc', 0.0),) * J.K, **setup_of(c).solve_kw(c, None))
-    sv.tab_lim = None
-    sv.coh_scale = f['coh']
-    sv.luts_angle = J.luts_angle
+    pat0 = None
+    if f.get('pattern') and f.get('pattern_ref'):
+        with open(f['pattern_ref']) as fp:
+            pat0 = json.load(fp)
+    sv = FourPiSolve(lut, (('inc', 0.0),) * J.K, coh_scale=f['coh'], luts_angle=luts_angle,
+                     **setup_of(c).solve_kw(c, None))
     use = psf_use(f['psf']) or {}
     for k in ('delta_deg', 'coh'):
         if k in use and abs(float(f.get(k, use[k])) - float(use[k])) > 1e-3:
@@ -98,29 +99,23 @@ def context(c, device=None):
     int_net = None
     if f.get('intensity_net'):
         from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
-        int_net, int_meta = load_fourpi_intensity_net(f['intensity_net'], dev=d)
-        if f.get('linear_readout', False):
-            int_net.linear_readout = True
-            int_net.dxy_sigma_scale = float(f.get('dxy_sigma_scale', 20.0))
+        lin_ro = bool(f.get('linear_readout', False))
+        dxy_sc = float(f.get('dxy_sigma_scale', 20.0))
+        int_net, int_meta = load_fourpi_intensity_net(
+            f['intensity_net'], dev=d, linear_readout=lin_ro, dxy_sigma_scale=dxy_sc,
+        )
         if torch.cuda.is_available() and str(d).startswith('cuda'):
             int_net = int_net.to(memory_format=torch.channels_last)
         mode_tag = 'WLS-free' if getattr(int_net, 'wls_free', False) else 'WLS'
         if getattr(int_net, 'linear_readout', False):
             mode_tag += f'+lin(dxy*{getattr(int_net, "dxy_sigma_scale", 20.0):g})'
         print(f"{c['name']} [{d}]: loaded 4Pi intensity net {int_meta['arch']} ({mode_tag}) from {f['intensity_net']}", flush=True)
-        if getattr(int_net, 'arch', '') == 'fourpi_24_unet':
-            sv.K = 1
-            sv.wins = (('mf', getattr(int_net, 'tau', 0.003)),)
-            sv.build_mf_tables(tau=getattr(int_net, 'tau', 0.003))
-        elif getattr(int_net, 'arch', '') == 'fourpi_3_unet':
-            sv.K = 3
-            sv.wins = (('inc', 0.0),) * 3
-            sv.build_k3_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))
-        elif getattr(int_net, 'wls_free', False) and f.get('use_wcan_lut', False):
-            sv.build_wcan_tables(tau=getattr(int_net, 'tau', 0.003), ridge=getattr(int_net, 'ridge', 1e-6))
+        sv.configure_for_net(int_net, use_wcan_lut=bool(f.get('use_wcan_lut', False)))
     M = dict(bg_start='auto', psf=f['psf'], psf_use=use, intensity_net=f.get('intensity_net'))
     return dict(A=A, J=J, int_net=int_net, meta=M, calib=load_scale(cal) if cal else None, stacked=(A.window == 4 * T),
-                pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000, dev=d)
+                pat0=pat0, sv=sv, px_nm=c['optics']['pixel_um'] * 1000, dev=d,
+                luts_use=[lut] if luts_angle is None else list(luts_angle),
+                vread_arg=vread_map if vread_map is not None else vread_scalar)
 
 
 class _DiskStream:
@@ -198,7 +193,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
         jb = max(jb, 8)
     keys = _stage_a_keys(wls_free, field)
     acc = {k: [] for k in keys}
-    luts_use = [J.lut] if getattr(J, 'luts_angle', None) is None else list(J.luts_angle)
+    luts_use = ctx.get('luts_use') or ([J.lut] if getattr(J, 'luts_angle', None) is None else list(J.luts_angle))
     with torch.no_grad():
         E = fr.to_e(raw)
         if on_host_consumed is not None:
@@ -227,7 +222,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
                 if not len(kp_idx):
                     continue
                 det_t = {kk: vv[kp_idx] for kk, vv in det.items()}
-                vread_arg = J.vread_map if getattr(J, 'vread_map', None) is not None else J.vread
+                vread_arg = ctx.get('vread_arg', J.vread_map if getattr(J, 'vread_map', None) is not None else J.vread)
                 o = int_net(Eb, det_t, out[:, 0, 0], luts_use, cand=det, coh=1.0, ang=sv.ang, vread=vread_arg)
                 valid = o['valid'].reshape(len(kp_idx), -1).all(1)
                 kp2 = valid & (o['Y'][..., 0].sum((1, 2)) >= a.min_photons)
@@ -325,7 +320,7 @@ def _run_solver(sv, int_net, a, wls_free, oo, *args, **kw):
     return sv.solve(oo, *args, **kw)
 
 
-def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free):
+def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free, k2=None):
     """Run on-through + kinetic 4Pi position solve on one batch of candidates -> dict of numpy arrays."""
     sv = ctx['sv']
     int_net = ctx.get('int_net')
@@ -333,10 +328,10 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free):
     T = int(a.window)
     n_j = len(Phi0_j)
     arg = (Phi0_j, tdoff_j, m_j, psi_j)
-    ron = _run_solver(sv, int_net, a, wls_free, oo, *arg, mode='on', iters=a.iters, Lam=a.z_period_um, zstarts=tuple(a.zstarts))
+    ron = _run_solver(sv, int_net, a, wls_free, oo, *arg, mode='on', iters=a.iters, Lam=a.z_period_um, zstarts=tuple(a.zstarts), k2=k2)
     if T > 1:
         o2 = dict(oo, z0=ron['th'][:, 2], xy0=ron['th'][:, :2])
-        k1, _ = kin_starts({'th': torch.cat([ron['th'][:, :3], oo['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)}, m_j, psi_j, sv)
+        k1, _ = kin_starts({'th': torch.cat([ron['th'][:, :3], oo['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)}, m_j, psi_j, sv, k2=k2)
         ton_def = torch.full((n_j, 1), -0.5, device=d)
         toff_def = torch.full((n_j, 1), float(T) + 0.5, device=d)
         rk = dict(
@@ -349,7 +344,7 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free):
         if len(need_k) > 0:
             o2_k = {kk: (vv[need_k] if torch.is_tensor(vv) else vv) for kk, vv in o2.items()}
             arg_k = (Phi0_j[need_k], tdoff_j[need_k], m_j[need_k], psi_j[need_k])
-            rk_sub = _run_solver(sv, int_net, a, wls_free, o2_k, *arg_k, mode='kin', kin0=k1[need_k], iters=a.iters, zstarts=(0.0,))
+            rk_sub = _run_solver(sv, int_net, a, wls_free, o2_k, *arg_k, mode='kin', kin0=k1[need_k], iters=a.iters, zstarts=(0.0,), k2=k2)
             better = rk_sub['obj'] < rk['obj'][need_k]
             if bool(better.any()):
                 idx_b = need_k[better]
@@ -480,14 +475,12 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None, wls_free=False
     I = R['I']; Tsum = I.sum(1)
     Xp = np.stack([cx + R['dxy'][:, 0], cy + R['dxy'][:, 1]], 1)
     psi, m, patf, k2, selp = _estimate_pattern(R, Xp, cx, cy, pat0, a, fi, d)
-    if k2 is not None:
-        sv.k2 = k2
     tdoff = torch.tensor(R['doff'], device=d)
 
     def _resolve_at(j, z0):
         oo, o = chunk_out(j); jt = torch.tensor(j, device=d)
         r = _run_solver(sv, int_net, a, wls_free, dict(oo, z0=torch.tensor(z0, device=d, dtype=torch.float32)),
-                        Phi0[jt], tdoff[jt], m[jt], psi[jt], mode='on', iters=a.iters, zstarts=(0.0,))
+                        Phi0[jt], tdoff[jt], m[jt], psi[jt], mode='on', iters=a.iters, zstarts=(0.0,), k2=k2)
         return {k: v.cpu().numpy() for k, v in r.items()}, o['bgc'].cpu().numpy()
 
     cand = np.nonzero((Tsum > 800) & (R['nn'] > 4))[0]
@@ -497,7 +490,7 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None, wls_free=False
     for i in range(0, len(cand), a.batch):
         j = cand[i:i + a.batch]; oo, _ = chunk_out(j); jt = torch.tensor(j, device=d)
         rp = _run_solver(sv, int_net, a, wls_free, oo, torch.zeros(len(j), device=d), tdoff[jt], m[jt], psi[jt],
-                         mode='free', fit_phi=True, iters=a.iters, Lam=a.z_period_um)
+                         mode='free', fit_phi=True, iters=a.iters, Lam=a.z_period_um, k2=k2)
         phi[i:i + len(j)] = rp['th'][:, -5].cpu().numpy(); sphi[i:i + len(j)] = rp['sig'][:, -5].cpu().numpy()
     gphi = sphi < 0.8
     f, diag = PP.phase_field(Xp[cand, 0], Xp[cand, 1], R['w'][cand], phi, gphi / np.maximum(sphi, 0.05) ** 2, tile=a.tile, tblk=a.tblk, H=H, Wd=W)
@@ -522,7 +515,7 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None, wls_free=False
     cols = {k: [] for k in ('th', 'sig', 'chi2', 'kin', 'chi2_on', 'chi2_kin', 'N', 'ton', 'toff', 'bg', 'cs')}
     for i in range(0, n, a.batch):
         j = np.arange(i, min(i + a.batch, n)); oo, o = chunk_out(j); jt = torch.tensor(j, device=d)
-        bc = _solve_pos_batch(oo, o, Phi0[jt], tdoff[jt], m[jt], psi[jt], ctx, a, wls_free)
+        bc = _solve_pos_batch(oo, o, Phi0[jt], tdoff[jt], m[jt], psi[jt], ctx, a, wls_free, k2=k2)
         for k, v in bc.items():
             cols[k].append(v)
         if (i // a.batch) % 10 == 0:
@@ -586,6 +579,7 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
     shms = {}
     try:
         torch.cuda.set_device(gpu_id)
+        _configure_cuda_backend()
         d = f'cuda:{gpu_id}'
         ctx = context(c, device=d)
         st = settings(c)
@@ -641,8 +635,6 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                 res_q.put(('stage_a_done', cid, chunk_r))
             elif kind == 'phase':
                 _, bid, sub_R, m_np, psi_np, k2 = item
-                if k2 is not None:
-                    ctx['sv'].k2 = k2
                 chunk_out = _build_chunk_out(sub_R, st, ctx, wls_free, field)
                 idx = np.arange(len(sub_R['doff']))
                 oo, _ = chunk_out(idx)
@@ -650,12 +642,10 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                 mt = torch.tensor(m_np, device=d)
                 psit = torch.tensor(psi_np, device=d)
                 rp = _run_solver(ctx['sv'], int_net, st, wls_free, oo, torch.zeros(len(idx), device=d), tdoff, mt, psit,
-                                 mode='free', fit_phi=True, iters=st.iters, Lam=st.z_period_um)
+                                 mode='free', fit_phi=True, iters=st.iters, Lam=st.z_period_um, k2=k2)
                 res_q.put(('phase_done', bid, rp['th'][:, -5].cpu().numpy(), rp['sig'][:, -5].cpu().numpy()))
             elif kind == 'solve':
                 _, bid, sub_R, phi0_np, m_np, psi_np, k2 = item
-                if k2 is not None:
-                    ctx['sv'].k2 = k2
                 chunk_out = _build_chunk_out(sub_R, st, ctx, wls_free, field)
                 idx = np.arange(len(sub_R['doff']))
                 oo, o = chunk_out(idx)
@@ -665,13 +655,11 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                     torch.tensor(sub_R['doff'], device=d),
                     torch.tensor(m_np, device=d),
                     torch.tensor(psi_np, device=d),
-                    ctx, st, wls_free,
+                    ctx, st, wls_free, k2=k2,
                 )
                 res_q.put(('solve_done', bid, bc))
             elif kind == 'resolve':
                 _, bid, sub_R, z0_np, phi0_np, m_np, psi_np, k2 = item
-                if k2 is not None:
-                    ctx['sv'].k2 = k2
                 chunk_out = _build_chunk_out(sub_R, st, ctx, wls_free, field)
                 idx = np.arange(len(sub_R['doff']))
                 oo, o = chunk_out(idx)
@@ -682,7 +670,7 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                     torch.tensor(sub_R['doff'], device=d),
                     torch.tensor(m_np, device=d),
                     torch.tensor(psi_np, device=d),
-                    mode='on', iters=st.iters, zstarts=(0.0,),
+                    mode='on', iters=st.iters, zstarts=(0.0,), k2=k2,
                 )
                 res_q.put(('resolve_done', bid, {k: v.cpu().numpy() for k, v in r.items()}, o['bgc'].cpu().numpy()))
     except Exception:
@@ -989,6 +977,7 @@ def main(argv=None):
         return
 
     dev_use = f'cuda:{gpus[0]}' if (gpus is not None and len(gpus) == 1) else dev
+    _configure_cuda_backend()
     ctx = None
     for fi in U.todo(files, order=c['fourpi']['order']):
         if ctx is None: ctx = context(c, device=dev_use)

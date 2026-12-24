@@ -95,7 +95,9 @@ def _unfold_nb(t, R, fill=0.0):
     return F.unfold(tp, kernel_size=K).view(B, K * K, H, W)
 
 
-def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
+def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min, stop_every=1):
+    """stop_every: the greedy loop tests for 'no candidate left' every stop_every iterations after the first (an iteration without a
+    candidate left changes nothing, so the output does not depend on it; 1 = leave as soon as possible)."""
     p = G['p']
     B, H, W = p.shape
     K = 2 * R + 1
@@ -133,7 +135,7 @@ def _merge(G, cand_th, r0, k, rz, R, weight, iters, p_min):
     seeds = torch.zeros_like(cand)
     neg1_f = torch.tensor(-1.0, device=p.device, dtype=p.dtype)
     for it in range(iters):
-        if it > 0 and (it % 4 == 0) and not bool(U.any()):
+        if it > 0 and (it % stop_every == 0) and not bool(U.any()):
             break
         U_nb = _unfold_nb(U.float(), R, 0.0)[:, nb_t] > 0.5
         higher = (link & U_nb & key_gt).any(1)

@@ -1,6 +1,6 @@
 """Unified single-GPU / DDP trainer for widefield (TIRF) per-emitter intensity networks on a frozen DetectorNet:
-  - arch='resid_wls'      : ResidWLSNet (thin residual-over-WLS CNN, ~65k params; step 0 = exact 0-param WLS)
-  - arch='emitter_net'    : FullEmitterIntNet (full per-emitter CNN, ~1.1M params, no WLS pass)
+  - arch='resid_wls'      : ResidWLSNet (experimental, simcode.experimental.resid_wls: joint WLS + zero-initialised correction
+                            CNN, 139,593 params by default; step 0 = exact 0-param WLS)
   - arch='intensity_unet' : IntensityUNet (multiscale patch U-Net + neighbor map, ~2.8M params)
 
 Usage (single GPU or multi-GPU DDP via torchrun):
@@ -12,8 +12,21 @@ Logs live to train.log and tb/:
   - isolated-spot and all-spot RMSE / CRLB per photon bin (NI_BINS) via tb.gt_ni_crlb
   - OLS intensity slope dI_hat / dI_true and modulation fraction_slope
   - atomic last.ckpt every ckpt_every steps + periodic emitter_int.pt / emitter_int_best.pt
+
+Training data (run.json keys, all optional; details and the seed / resume rules in epoch_pool.py):
+  movie_frames  42   frames of a simulated movie; every movie is cut into sliding T-frame windows and a rank prepares a pool of them
+                     (detector, candidates, match) once per epoch, in big batches, keeps it in CPU memory and trains from it.
+                     0 = the earlier stream: one freshly simulated scene (one window) per sample, prepared at every step
+  window_step   T // 2 (3)   frames between window starts in a movie (the step of inference; 1 = every start)
+  epoch_steps   log_every    training steps per epoch (a pool holds epoch_steps x batch windows per rank)
+  pool_passes   1    shuffled passes over a pool before it is regenerated (1: every window is used once)
+  sim_movies    32   movies per simulator call;  det_windows  256   windows per frozen-detector call (sized for a 24 GB GPU that
+                     also holds the training model)
+  prefetch_workers   worker processes of the per-step stream; only used with movie_frames 0
+Validation scenes (build_val_data) are one-window scenes in every case.
 """
 import argparse
+import copy
 import functools
 import json
 from pathlib import Path
@@ -26,10 +39,11 @@ from simcode.detector.tb import NI_BINS, gt_ni_crlb
 from simcode.detector.infer import load_base
 from simcode.detector.sigma_scale import load as load_scale
 from simcode.detector import prefetch
+from . import epoch_pool as EP
 from . import templates as PI
 from . import widefield as WF
 from .emitter_net import build_intensity_net, save_intensity_net, NBR_PMIN
-from .train_loop import ols_slope, run_intensity_training
+from .train_loop import run_intensity_training
 
 
 def fraction_slope(e, t):
@@ -70,13 +84,15 @@ def isolated_mask(lab, ig, min_dist_px=4.0):
     return iso
 
 
-def prepare_scene(S, A, sc, p_joint, calibration=None, arch='resid_wls'):
-    """Frozen DetectorNet A -> detections, candidates (p >= 0.2), bgA, p_map, and Hungarian GT matches."""
-    lab = S.labels(sc)
-    frames = S.window_frames(sc)
+def prepare_windows(A, frames, lab, rn2, p_joint, calibration=None, channels_last=False):
+    """One batch of windows: frames [B, T, H, W] (photoelectrons), their labels lab (SimWindow.labels, fov = the window's index in the
+    batch) and read-noise variance rn2 ([B, H, W] e^2, or a 0-dim 0) -> frozen DetectorNet A (bf16 on CUDA) -> detections det (p >=
+    p_joint), candidates cand (p >= 0.2), bgA and p_map [B, H, W], and the Hungarian matches of det to lab: ie (rows of det), ig (rows
+    of lab, numpy), Ni [n_match, T] (the matched labels' photons per frame). channels_last: A's weights are in channels_last format."""
     with torch.no_grad():
+        x = frames.contiguous(memory_format=torch.channels_last) if channels_last else frames
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=frames.is_cuda):
-            out = A(frames)
+            out = A(x)
         out = out.float()
         bgA = out[:, 0, 4]
         p_map = out[:, 0, 0]
@@ -85,13 +101,11 @@ def prepare_scene(S, A, sc, p_joint, calibration=None, arch='resid_wls'):
             bgA = torch.nn.functional.avg_pool2d(bgA[:, None], s)[:, 0]
             p_map = torch.nn.functional.max_pool2d(p_map[:, None], s)[:, 0]
         r_all = PI.calibrated_rows(out, A, NBR_PMIN, calibration)
-        keep = r_all['p'] >= p_joint
-        r = {k: v[keep] if v is not None else None for k, v in r_all.items()}
+        r = PI.select_rows(r_all, r_all['p'] >= p_joint)
     det = WF.det_dict(r)
     cand = WF.det_dict(r_all)
     ie, ig = PI.match_rows(r, lab)
     dev = frames.device
-    rn2 = (sc['rn'][:, 0].float() ** 2) if sc.get('rn') is not None else torch.tensor(0.0, device=dev)
     return dict(
         frames=frames, bgA=bgA, p_map=p_map, det=det, cand=cand,
         ie=torch.as_tensor(ie, device=dev, dtype=torch.long),
@@ -102,11 +116,22 @@ def prepare_scene(S, A, sc, p_joint, calibration=None, arch='resid_wls'):
     )
 
 
-def make_sim(cfg, seed, batch):
+def scene_rn2(sc):
+    """read-noise variance maps of a scene's FOVs [B, H, W] (e^2); a 0-dim 0 for a scene without a read-noise map"""
+    return (sc['rn'][:, 0].float() ** 2) if sc.get('rn') is not None else torch.tensor(0.0, device=sc['frames'].device)
+
+
+def prepare_scene(S, A, sc, p_joint, calibration=None, arch='resid_wls'):
+    """Frozen DetectorNet A -> detections, candidates (p >= 0.2), bgA, p_map, and Hungarian GT matches (the input window of a scene)."""
+    lab = S.labels(sc)
+    return prepare_windows(A, S.window_frames(sc), lab, scene_rn2(sc), p_joint, calibration)
+
+
+def make_sim(cfg, seed, batch, movie_frames=0):
     return SimWindow(
         cfg['live'], seed, batch,
         size=cfg['size'], halo=cfg['halo'],
-        label_min=cfg['label_min'], photon_label=cfg['photon_label'],
+        label_min=cfg['label_min'], photon_label=cfg['photon_label'], movie_frames=movie_frames,
     )
 
 
@@ -119,7 +144,7 @@ def prefetch_source(cfg, seed, batch, steps):
 
 
 def forward_batch(net, arch, v, wls=None, jf=None, tmpl=None):
-    """Run ResidWLSNet, FullEmitterIntNet, or IntensityUNet on a prepared batch dict v."""
+    """Run IntensityUNet or ResidWLSNet on a prepared batch dict v."""
     if arch == 'resid_wls':
         with torch.no_grad():
             o_wls = wls(v['frames'], v['bgA'], v['det'], jf, v['rn2'], extra=True)
@@ -128,23 +153,35 @@ def forward_batch(net, arch, v, wls=None, jf=None, tmpl=None):
     return net(v['frames'], v['det'], v['p_map'], tmpl, cand=v['cand'], rn2=v.get('rn2'))
 
 
+def fraction_slope_loss(I, Ig, min_good=16):
+    """(slope - 1)^2 of the OLS slope of the estimated per-frame fractions I_t / sum(I) against the true ones, over the emitters with
+    sum(I) > 0.2 sum(Ig) and sum(Ig) > 50 photons; exactly 0 (value and gradient) unless more than min_good emitters qualify.
+    I, Ig [n, T]. Computed for every batch as a weighted OLS over the qualifying emitters, without reading a count from the GPU."""
+    sI, sG = I.sum(1, keepdim=True), Ig.sum(1, keepdim=True)
+    good = (sI > 0.2 * sG) & (sG > 50.0)                    # [n, 1]
+    w = good.to(I.dtype)
+    zero = I.new_zeros(())
+    fe = torch.where(good, I / sI.clamp(min=1e-6), zero)
+    ft = torch.where(good, Ig / sG.clamp(min=1e-6), zero)
+    n = w.sum()
+    cnt = (n * I.shape[1]).clamp(min=1.0)                   # elements in the fit
+    ec = (fe - fe.sum() / cnt) * w
+    tc = (ft - ft.sum() / cnt) * w
+    sl = (tc * ec).sum() / tc.square().sum().clamp(min=1e-6)
+    return (n > min_good).to(I.dtype) * (sl - 1.0).square()
+
+
 def loss_fn(o, v, w_slope=0.0):
-    """Matched-emitter full-covariance Gaussian NLL + optional fraction-slope anchor."""
+    """Matched-emitter full-covariance Gaussian NLL + optional fraction-slope anchor. -> loss, info (nll, slope_loss: detached 0-dim
+    tensors, floats for an empty batch; nothing here waits for the GPU)."""
     ie = v['ie']
     if len(ie) == 0:
         return o['I'].sum() * 0.0, dict(nll=0.0, slope_loss=0.0)
     I, L, Ig = o['I'][ie], o['L'][ie], v['Ni']
     nll, _ = PI.nll_full(Ig, I, L)
     loss_nll = nll.mean()
-    loss_sl = I.new_zeros(())
-    if w_slope > 0.0:
-        good = (I.sum(1) > 0.2 * Ig.sum(1)) & (Ig.sum(1) > 50.0)
-        if good.sum() > 16:
-            fe = I[good] / I[good].sum(1, keepdim=True).clamp(min=1e-6)
-            ft = Ig[good] / Ig[good].sum(1, keepdim=True).clamp(min=1e-6)
-            sl = ols_slope(fe.reshape(-1), ft.reshape(-1))
-            loss_sl = (sl - 1.0).square()
-    return loss_nll + w_slope * loss_sl, dict(nll=float(loss_nll.detach()), slope_loss=float(loss_sl.detach()))
+    loss_sl = fraction_slope_loss(I, Ig) if w_slope > 0.0 else I.new_zeros(())
+    return loss_nll + w_slope * loss_sl, dict(nll=loss_nll.detach(), slope_loss=loss_sl.detach())
 
 
 @torch.no_grad()
@@ -208,6 +245,7 @@ class WidefieldIntensityTask:
     def __init__(self):
         self.arch = None
         self.A = None
+        self.A_pool = None          # the detector that prepares the epoch pools (channels_last copy of A on CUDA, else A itself)
         self.cal = None
         self.calib = None
         self.wls = None
@@ -219,6 +257,10 @@ class WidefieldIntensityTask:
         self.arch = cfg['arch']
         self.calib = cfg['calib']
         self.A, _ = load_base(cfg['base'], dev)
+        # Pools: channels_last detector weights (a copy; validation and the per-step stream keep A as it is, bit for bit).
+        self.A_pool = self.A
+        if int(cfg.get('movie_frames', EP.MOVIE_FRAMES)) > 0 and bool(cfg.get('channels_last', True)) and str(dev).startswith('cuda'):
+            self.A_pool = copy.deepcopy(self.A).to(memory_format=torch.channels_last)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
         raw_net = build_intensity_net(self.arch, **cfg['model']).to(dev)
 
@@ -233,9 +275,7 @@ class WidefieldIntensityTask:
             ).to(dev).eval()
             self.jf = self.wls.make_fitter(self.calib, S=self.wls.S, bg_poly=self.wls.K, n_irls0=self.wls.n_irls0, device=dev)
         else:
-            self.tmpl = PI.PSFTemplate(self.calib, P=cfg['model'].get('P', 21), device=dev)
-            if hasattr(self.tmpl.psf, 'backend'):
-                self.tmpl.psf.backend = 'sep'
+            self.tmpl = PI.PSFTemplate(self.calib, P=cfg['model'].get('P', 21), device=dev, backend='sep')
 
         meta = dict(
             arch=self.arch, model=cfg['model'], base=cfg['base'], calib=self.calib,
@@ -259,6 +299,13 @@ class WidefieldIntensityTask:
 
     def train_stream(self, cfg, di, start_step, steps):
         rank_seed = int(cfg['seed']) + di['rank'] * 100003
+        movie_frames = int(cfg.get('movie_frames', EP.MOVIE_FRAMES))
+        if movie_frames > 0:
+            if di['is_main'] and int(cfg.get('prefetch_workers', 0)) > 0:
+                print('prefetch_workers is not used with epoch pools (movie_frames > 0)', flush=True)
+            return EP.pool_stream(
+                cfg, functools.partial(make_sim, cfg, rank_seed, cfg['batch'], movie_frames), self.A_pool, self.cal,
+                start_step, steps, rank=di['rank'], device=di['dev'], log=di['is_main'], channels_last=self.A_pool is not self.A)
 
         def _local_stream():
             S_tr = make_sim(cfg, rank_seed, cfg['batch'])

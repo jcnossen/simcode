@@ -66,7 +66,7 @@ class Fit:
             if 'blur_px2' in S0.get('extras', {}): self.BL0 = torch.tensor(S0['extras']['blur_px2'][0], device=dev)
             if freeze_base:
                 m.zcoef.requires_grad_(False); G['focus'].requires_grad_(False)
-        self.GAM = self.ZETA = None
+        self.GAM = self.ZETA = self.fixed_dipole_M = None
         if photosel:
             assert photosel == 3 and kdir is not None
             kc = torch.tensor(kdir, device=dev, dtype=torch.float32)
@@ -78,28 +78,35 @@ class Fit:
 
     # ---- per-angle PSF terms (= fit_psf_tracks.dip_tensor / psf_of)
     def dip_tensor(self, k):
+        if self.fixed_dipole_M is not None:
+            return self.fixed_dipole_M[k]
         e = torch.zeros(3, device=self.dev); e[:2] = self.EDIR[k]
         Z = self.ZETA
         base = torch.diag(torch.stack([(1 - Z) / 2, (1 - Z) / 2, Z]))
         return (1 - self.GAM) * base + self.GAM * e[:, None] * e[None, :]
 
     def n_angles(self):
+        if self.fixed_dipole_M is not None:
+            return len(self.fixed_dipole_M)
         return 2 if self.GAM is not None else 1
 
     def angle_models(self):
         """one VectorialPSF per pattern angle at the fitted focus, with the fixed blur and the angle's dipole tensor set"""
         out = []
+        has_dip = self.fixed_dipole_M is not None or self.GAM is not None
         for k in range(self.n_angles()):
             v = self.model.resized(self.R); v.focus_um = float(self.G['focus'])
             v.blur = self.BL0
-            v.dipM = self.dip_tensor(k).detach() if self.GAM is not None else None
+            v.dipM = self.dip_tensor(k).detach() if has_dip else None
             out.append(v)
         return out
 
     def extras_json(self):
         r = {}
         if self.BL0 is not None: r['blur_px2'] = [self.BL0.cpu().tolist()]
-        if self.GAM is not None:
+        if self.fixed_dipole_M is not None:
+            r['dipole_M'] = [m.detach().cpu().tolist() for m in self.fixed_dipole_M]
+        elif self.GAM is not None:
             r['gamma'] = self.GAM.item(); r['dipole_M'] = [self.dip_tensor(k).detach().cpu().tolist() for k in range(2)]
             r['e_dir'] = self.EDIR.cpu().tolist(); r['zeta'] = self.ZETA.item()
         return r
@@ -198,7 +205,7 @@ def fit(tracks, out, optics, gain, nsamples=8000, iters=600, zmax=0.2, blur='non
     tr, groups, rnp = tracks_of(D, sel, gain, F.G['offset'], dev, maps)
     m, G = F.model, F.G
     m.blur = F.BL0                                                          # fixed blur of an init fit (None = none)
-    hook = (lambda k: dict(dipM=F.dip_tensor(k))) if F.GAM is not None else None
+    hook = (lambda k: dict(dipM=F.dip_tensor(k))) if F.n_angles() > 1 else None
     logf = lambda it, tot, t, zc: (it % 100 == 0 or it == iters - 1) and log(
         f'{it:5d} nll/px {tot:.4f}  |Z| {zc.norm().item():.3f}')
     torch.cuda.synchronize(); t0 = time.time()
@@ -246,9 +253,7 @@ def model_from_pt(pt, R, dev='cuda', pixel_integration=None):
     ex = S.get('extras', {})
     if 'blur_px2' in ex: F.BL0 = torch.tensor(ex['blur_px2'][0], device=dev)
     if 'dipole_M' in ex:
-        M = torch.tensor(ex['dipole_M'], device=dev)
-        F.GAM = torch.tensor(0.0, device=dev)       # marks per-angle; dip_tensor overridden below
-        F.dip_tensor = lambda k, M=M: M[k]
+        F.fixed_dipole_M = torch.tensor(ex['dipole_M'], device=dev)
     for p in [F.model.zcoef, F.G['focus']]: p.requires_grad_(False)
     return F, float(S['gain'])
 

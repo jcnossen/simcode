@@ -124,22 +124,6 @@ SPLINE = dict(z_range=(0.0, 0.4), roisize=41, xy_limit=2.0, oversample=4, dz_um=
 # B-spline of point samples of the PSF density, integrated exactly over each pixel (psf.zip type 'integrated_spline'). The
 # trained models (m1809, m25) use it: keep it until a retrain.
 SPLINE_KIND = dict(kernel='bspline', integrated=True, backend='sep')
-
-# The cc0ce45 pin accepts non-square pixels but only scalar TIFF preview spacing.
-# Newer torch-psf writes both axes itself.
-_zstack_tif_bytes = _pz.zstack_tif_bytes
-
-
-def _zstack_tif_bytes_pair(stack, z_um, sample_um=None, info=None):
-    try:
-        return _zstack_tif_bytes(stack, z_um, sample_um, info)
-    except TypeError:
-        if not isinstance(sample_um, (list, tuple)):
-            raise
-        return _zstack_tif_bytes(stack, z_um, float(sample_um[0]), info)
-
-
-_pz.zstack_tif_bytes = _zstack_tif_bytes_pair
 _SPLINES = {}                       # (file, mtime, size, device) -> the SplinePSF of calib_psf (built on load)
 
 
@@ -154,11 +138,12 @@ def vectorial_psf(calib, roisize=15, angle=None, device='cuda'):
     return PSF.load(c, roisize=roisize, device=device, angle=angle)          # the zip's vectorial keys (calib layout)
 
 
-def integrated_spline(calib, device='cuda', **grid):
+def integrated_spline(calib, device='cuda', backend=None, **grid):
     """the integrated cubic B-spline (torch_psf SplinePSF; all pattern angles: an 'angle' spline axis when the calibration has
     per-angle terms) of a calibration (path or calib dict) built from its vectorial model on the SPLINE grid with SPLINE_KIND
     (grid: overrides of SPLINE)"""
     g = dict(SPLINE, **grid)
+    kind = dict(SPLINE_KIND) if backend is None else dict(SPLINE_KIND, backend=backend)
     c = calib if isinstance(calib, dict) else read_calib(calib)
     vecs = ([vectorial_psf(calib, g['roisize'], k, device) for k in range(2)] if has_angle_psf(c)
             else vectorial_psf(calib, g['roisize'], None, device))
@@ -168,7 +153,7 @@ def integrated_spline(calib, device='cuda', **grid):
         warnings.warn(f"{'calibration dict' if isinstance(calib, dict) else os.path.basename(str(calib))}: fitted with pixel_integration "
                       f"{v0.pixel_integration!r}; its PSF spline is the exact pixel integral of the same parameters (up to ~1 % of "
                       f"the peak from the {v0.pixel_integration!r} rendering)", stacklevel=2)
-    return to_spline(vecs, **SPLINE_KIND, **g)
+    return to_spline(vecs, **kind, **g)
 
 
 def _zip_channel(path):
@@ -177,7 +162,7 @@ def _zip_channel(path):
         return json.loads(z.read('psf.json').decode('utf-8'))['channels'][0]
 
 
-def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
+def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None, backend=None):
     """THE PSF of a calibration (module doc): the integrated spline (SplinePSF) for roisize x roisize ROIs (default SPLINE roisize) of pattern
     angle `angle` (None = the mean of the angle images); from the psf.zip's integrated_spline channel, else built from the
     vectorial model (integrated_spline, cached per file / device); calib may also be a calib dict (built, not cached).
@@ -185,6 +170,13 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
     vectorial model on the union of both ranges (e.g. heights below the coverslip). A Gaussian calibration: its GaussianPSF.
     A psf.zip whose channel 0 is a measured spline table (type 'spline' / 'spline_table': the plain-SMLM PSFs of
     simcode/plain/psf.py, no vectorial model) is returned as stored (resized to roisize; z_range must lie inside its range)."""
+    def _with_backend(spl):
+        if backend is None or not hasattr(spl, 'backend') or spl.backend == backend:
+            return spl
+        out = spl.resized(spl.roisize)
+        out.backend = backend
+        return out
+
     P = SPLINE['roisize'] if roisize is None else int(roisize)
     channel = _zip_channel(str(calib)) if not isinstance(calib, dict) and is_psf_zip(str(calib)) else {}
     ctype = channel.get('type')
@@ -195,7 +187,7 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
             raise ValueError(f'{calib}: z_range {z_range} beyond the stored spline {spl.z_range} (no vectorial source)')
         if angle is not None and spl.n_angles:
             spl = spl.for_angle(angle)
-        return spl if spl.roisize == P else spl.resized(P)
+        return _with_backend(spl if spl.roisize == P else spl.resized(P))
     c = calib if isinstance(calib, dict) else read_calib(calib)
     if c.get('psf_gauss_sigma_um') is not None:
         return PSF.load(calib, roisize=P, device=device)
@@ -203,18 +195,20 @@ def calib_psf(calib, roisize=None, angle=None, device='cuda', z_range=None):
     covers = lambda r: r[0] <= zr[0] + 1e-9 and r[1] >= zr[1] - 1e-9
     grid = {} if covers(SPLINE['z_range']) else dict(z_range=(min(zr[0], SPLINE['z_range'][0]), max(zr[1], SPLINE['z_range'][1])))
     if isinstance(calib, dict):
-        spl = integrated_spline(c, device, **grid)
+        spl = integrated_spline(c, device, backend=backend, **grid)
     else:
         path = os.path.abspath(str(calib)); st = os.stat(path)
-        key = (path, st.st_mtime_ns, st.st_size, str(torch.device(device)), tuple(grid.get('z_range', ())))
+        key = (path, st.st_mtime_ns, st.st_size, str(torch.device(device)), tuple(grid.get('z_range', ())), backend)
         spl = _SPLINES.get(key)
         if spl is None:
             if ctype in spline_types:
                 spl = PSF.load(path, device=device)
                 if not covers(spl.z_range):
-                    spl = integrated_spline(path, device, z_range=(min(zr[0], spl.z_range[0]), max(zr[1], spl.z_range[1])))
+                    spl = integrated_spline(path, device, backend=backend, z_range=(min(zr[0], spl.z_range[0]), max(zr[1], spl.z_range[1])))
+                else:
+                    spl = _with_backend(spl)
             else:
-                spl = integrated_spline(path, device, **grid)
+                spl = integrated_spline(path, device, backend=backend, **grid)
             _SPLINES[key] = spl
     if spl.n_angles == 0 and has_angle_psf(c):
         raise ValueError('a calibration with per-angle PSF terms but a spline without per-angle coefficients')
@@ -388,16 +382,17 @@ def _rotate_beta(K, beta, z_range, dz_um, zpad):
 
 
 def fourpi_knots(state, roisize=15, z_range=(-0.6, 0.6), oversample=4, dz_um=0.01, zpad=3, device=None, chunk=128,
-                 xy_limit=None, spline=False):
+                 xy_limit=None, spline=False, backend=None):
     """knots [3 (inc, cr, ci), C, nz, n, n] of the 4Pi spline table of a state (FourPiPSF.to_spline of fourpi_psf(state)
     in the movie geometry zmode 'emitter'), with the state keys 'reg' (channel_offsets of the model) and 'beta' (module
     doc); spline=True: (knots, the FourPiSplinePSF of to_spline: the table itself when there is no 'beta')"""
+    kind = dict(FOURPI_KIND) if backend is None else dict(FOURPI_KIND, backend=backend)
     p = fourpi_psf({k: v for k, v in state.items() if k not in FOURPI_TABLE_KEYS}, device=device, zmode='emitter').eval()
     if state.get('reg') is not None:
         with torch.no_grad():
             p.channel_offsets.copy_(torch.as_tensor(state['reg'], dtype=torch.float32).reshape(p.channel_offsets.shape))
     with torch.no_grad():
-        T = p.to_spline(roisize, tuple(z_range), **FOURPI_KIND, oversample=oversample, dz_um=dz_um, zpad=zpad,
+        T = p.to_spline(roisize, tuple(z_range), **kind, oversample=oversample, dz_um=dz_um, zpad=zpad,
                         xy_limit=xy_limit, chunk=chunk)
     K = T.knots.reshape(*T.spline.spline_index.shape, *T.knots.shape[-3:])          # the knot bank [3 C, ...] -> [3, C, ...]
     if state.get('beta'):
@@ -406,18 +401,20 @@ def fourpi_knots(state, roisize=15, z_range=(-0.6, 0.6), oversample=4, dz_um=0.0
     return (K, T) if spline else K
 
 
-def fourpi_spline(state, roisize=15, z_range=(-0.6, 0.6), oversample=4, dz_um=0.01, zpad=3, device=None, chunk=128):
+def fourpi_spline(state, roisize=15, z_range=(-0.6, 0.6), oversample=4, dz_um=0.01, zpad=3, device=None, chunk=128,
+                  backend=None):
     """THE 4Pi PSF: the FourPiSplinePSF of a 4Pi PSF state on SIMCODE's grid (module doc; state keys reg / beta / spline)"""
     if state.get('spline'):
-        return _fourpi_refined(state, roisize, device, chunk)
-    K, T = fourpi_knots(state, roisize, z_range, oversample, dz_um, zpad, device, chunk, spline=True)
+        return _fourpi_refined(state, roisize, device, chunk, backend=backend)
+    K, T = fourpi_knots(state, roisize, z_range, oversample, dz_um, zpad, device, chunk, spline=True, backend=backend)
     if T is not None:
         return T
+    sp_kw = dict(_FOURPI_SPLINE) if backend is None else dict(_FOURPI_SPLINE, backend=backend)
     return FourPiSplinePSF(roisize, tuple(z_range), K, oversample=oversample, dz_um=dz_um, zpad=zpad, tau=state['tau'],
-                           device=device, pixel_um=state['meta']['px'], **_FOURPI_SPLINE)
+                           device=device, pixel_um=state['meta']['px'], **sp_kw)
 
 
-def _fourpi_refined(state, roisize, device, chunk):
+def _fourpi_refined(state, roisize, device, chunk, backend=None):
     """FourPiSplinePSF of a state with a refined knot table (state key 'spline'; module doc)"""
     f = torch.load(state['spline'], weights_only=False, map_location='cpu')
     S, hz, zpad, zr = int(f['S']), float(f['dz']), int(f['zpad']), (float(f['z_range'][0]), float(f['z_range'][1]))
@@ -431,8 +428,9 @@ def _fourpi_refined(state, roisize, device, chunk):
         if d.shape != K.shape:
             raise ValueError(f"{state['spline']}: knots {tuple(K.shape)}, the table of its grid {tuple(d.shape)}")
         K = K + d
+    sp_kw = dict(_FOURPI_SPLINE) if backend is None else dict(_FOURPI_SPLINE, backend=backend)
     return FourPiSplinePSF(roisize, zr, K, oversample=S, dz_um=hz, zpad=zpad, tau=state['tau'], device=K.device,
-                           pixel_um=state['meta']['px'], **_FOURPI_SPLINE)
+                           pixel_um=state['meta']['px'], **sp_kw)
 
 
 def fourpi_component(spline, k, c, pos, grad=False):
