@@ -6,7 +6,7 @@ Audit and cleanup of duplicated / overlapping implementations across `simcode/`,
 
 ## Summary of `torch_psf` Additions (`c:\dev\torch-spline-3d`)
 
-Three small, general, backwards-compatible updates were made to `torch_psf` to eliminate duplicate math in `simcode-dev` (note: update the `torch-psf` commit pin in `pyproject.toml` once pushed):
+Three small, general, backwards-compatible updates were made to `torch_psf` (committed and pushed to `github/master` at `db1a8d9a7f5e5814d1844f0f55dc67737e595395`, pinned in `pyproject.toml`):
 
 1. **`torch_psf.gaussian.elliptical_gaussian_model` & `fit_gaussian_free_sigma_xy`** (`torch_psf/gaussian.py`)
    - **Why:** `torch_psf.gaussian` already owned the pixel-integrated 1D `erf` Gaussian (`_axis`) and isotropic `fit_gaussian_free_sigma` (`x, y, I, bg, sigma`). `analysis/fourpi/mle.py` duplicated the exact same `_axis` math, Jacobian assembly, clamping, init, and LM solver solely to fit an elliptical 6-parameter Gaussian `(x, y, I, bg, sx, sy)` with optional sCMOS read-noise variance `var`. Putting `elliptical_gaussian_model` and `fit_gaussian_free_sigma_xy` next to `fit_gaussian_free_sigma` in `torch_psf.gaussian` removes all duplicate Gaussian/LM code from `analysis/fourpi/mle.py` and `analysis/fourpi/register.py`.

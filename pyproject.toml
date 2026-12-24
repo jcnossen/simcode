@@ -12,8 +12,8 @@ dependencies = [
     # DME v2 drift estimation (MIT), pinned to the commit the paper results were made with
     "dme @ git+https://github.com/jcnossen/drift-estimation.git@374300f12b893a934067703c34a0097c6659bdc1",
     # torch-psf (MIT): PSF models, PSF files (psf.zip, calibration json), bead / in-situ PSF fits, TIFF reader
-    # pin: torch-psf master with the polarized 4Pi extension hook and dense-movie fitting
-    "torch-psf @ git+https://github.com/jcnossen/torch-psf.git@970d0cf6ef18e9d50b51bf5bb56cb50da578e312",
+    # pin: torch-psf master with polarized 4Pi extension, dense-movie fitting, elliptical Gaussian MLE, and detect.blur padding/radius options
+    "torch-psf @ git+https://github.com/jcnossen/torch-psf.git@db1a8d9a7f5e5814d1844f0f55dc67737e595395",
 ]
 # Optional: h5py (hdf5 tables). DME is the installed dme package (no checkout setting); an editable install of a checkout at the
 # pinned commit is the same package: pip install -e <drift-estimation checkout>.
