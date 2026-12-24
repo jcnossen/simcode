@@ -14,22 +14,10 @@ from simcode import psf as spsf
 dev = 'cuda'
 
 
-def gauss(sig):
-    k = int(3 * sig) + 1; o = torch.arange(-k, k + 1, device=dev, dtype=torch.float32)
-    g = torch.exp(-0.5 * (o / sig) ** 2); return g / g.sum(), k
-
-
-def blur(x, sig):
-    g, k = gauss(sig)
-    x = F.conv2d(F.pad(x, (k, k, 0, 0), mode='reflect'), g.view(1, 1, 1, -1))
-    return F.conv2d(F.pad(x, (0, 0, k, k), mode='reflect'), g.view(1, 1, -1, 1))
-
-
 @torch.no_grad()
 def detect(fr, thr):
     """fr [n, H, W] photoelectrons -> (f, iy, ix) of the DoG maxima"""
-    x = fr[:, None]
-    d = (blur(x, 1.5) - blur(x, 5.0))[:, 0]
+    d = spsf.blur(fr, 1.5, padding='reflect', radius=int(3 * 1.5) + 1) - spsf.blur(fr, 5.0, padding='reflect', radius=int(3 * 5.0) + 1)
     noise = 1.4826 * (d - d.median()).abs().median()
     mx = F.max_pool2d(d[:, None], 7, 1, 3)[:, 0]
     pk = (d == mx) & (d > thr * noise)

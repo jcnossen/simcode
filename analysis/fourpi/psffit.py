@@ -14,7 +14,7 @@ import numpy as np
 import torch
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO not in sys.path: sys.path.insert(0, REPO)
-from simcode.psf import VectorialPSF
+from simcode.psf import VectorialPSF, poisson_nll
 
 ZIDX = tuple(range(5, 22))
 
@@ -68,9 +68,9 @@ def varpro_Nbg(g, d, v, iters=3):
 
 
 def nll(g, d, v, N, bg):
-    mu = N[:, None, None] * g + bg[:, None, None] + v
+    mu = N[:, None, None] * g + bg[:, None, None]
     dd = (d + v).clamp(min=1e-6)
-    return (mu - dd * torch.log(mu)).sum((1, 2)) - (dd - dd * torch.log(dd)).sum((1, 2))   # deviance / 2 >= 0
+    return poisson_nll(d, mu, var=v, mu_min=1e-6) - (dd - dd * torch.log(dd)).sum((1, 2))   # deviance / 2 >= 0
 
 
 def z_grid_init(model, d, xy, v, zs=np.arange(-0.8, 0.81, 0.04)):

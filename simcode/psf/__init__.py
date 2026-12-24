@@ -95,14 +95,15 @@ import torch
 from torch_psf import (PSF, VectorialPSF, SplinePSF, to_spline, ZMode, GaussianPSF, AstigmaticGaussianPSF, FourPiPSF,
                        FourPiSplinePSF, Optics, Camera, ZStackEstimator, Dataset, Drift)
 from torch_psf.movie import TiffMovie, ArrayMovie, open_movie
-from torch_psf.fit import solve_linear
+from torch_psf.fit import solve_linear, poisson_nll, model_and_jacobian, lm_poisson, localize, fisher, crlb, at_limit
 from torch_psf.spots import Tracks, extract_rois
-from torch_psf.detect import filter_frames
+from torch_psf.detect import gaussian_kernel, blur, filter_frames, detect_spots
+from torch_psf.mapping import ChannelMap, feature_powers, frame_norm
 from torch_psf.estimation import fit_tracks, spot_deviance, heldout_tracks, paired_nll, split_checkerboard
 from torch_psf import psfzip as _pz
 from torch_psf.psfzip import save_zip, is_psf_zip, convert_calibration
 from torch_psf.camera import maps_from_movie, white_photon_transfer
-from torch_psf.gaussian import fit_gaussian_free_sigma
+from torch_psf.gaussian import elliptical_gaussian_model, fit_gaussian_free_sigma, fit_gaussian_free_sigma_xy
 
 ANGLE_KEYS = ('psf_dipole_M_angle', 'psf_blur_angle_px2')
 ZIP_MAPS = '<psf.zip camera arrays>'        # camera.maps of a psf.zip calibration: the maps are arrays inside the zip

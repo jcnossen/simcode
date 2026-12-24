@@ -20,6 +20,7 @@ centre contrast).
 import math
 import torch
 from simcode.psf import fourpi_channel
+from simcode.simulate.common import sample_kinetics
 
 K_PAT = (3.839, 3.851)            # rad/px (MT; NPC 3.826 / 3.845)
 DELTA_A = (0.0, math.radians(-12.0))
@@ -43,16 +44,7 @@ class FourPiPatchSim:
 
     def kinetics(self, n, p_on=0.6):
         """q [n,T]: on fraction per frame; on-through with prob p_on, else a start or end inside the window"""
-        T = self.T
-        t = torch.arange(T, device=self.dev, dtype=torch.float32)
-        mode = self.u(n)
-        ton = torch.where(mode < p_on, torch.full((n,), -10.0, device=self.dev), self.u(n, -1, T))
-        toff = torch.where(mode < p_on, torch.full((n,), 20.0, device=self.dev), self.u(n, 0, T + 1))
-        sw = (mode >= p_on) & (mode < p_on + (1 - p_on) / 2)      # half of the rest: only starts / only ends
-        toff = torch.where(sw, torch.full((n,), 20.0, device=self.dev), toff)
-        ton = torch.where((mode >= p_on + (1 - p_on) / 2), torch.full((n,), -10.0, device=self.dev), ton)
-        q = (torch.minimum(t[None] + 1, toff[:, None]) - torch.maximum(t[None], ton[:, None])).clamp(0, 1)
-        return q
+        return sample_kinetics(n, self.T, p_on, self.dev, self.g)
 
     def pattern(self, x, y, m, eps):
         """[n,T] modulation factor 1 + m cos(k r - psi_s - eps_a) (plain 4Pi: 1)"""

@@ -17,10 +17,17 @@ from scipy import ndimage as ndi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dc import Dcimg, crops, bead_align_file
 from quickloc import affine_maps
-from mle import GaussAstig, lm_fit
 
 from simcode.pipeline.configs.fourpi import GAIN_E_PER_ADU as GAIN   # 4Pi camera gain (the same for MT and NPC)
-from simcode.channels.registration import PolyMap  # noqa (the registration map class lives in the package)
+from simcode.channels.registration import PolyMap, Norm              # noqa (the registration map class lives in the package)
+from simcode.psf import fit_gaussian_free_sigma_xy
+
+_DEFAULT_NORM = PolyMap.default_norm(360, 200)
+_NORM = Norm(*_DEFAULT_NORM)
+
+
+def feats(x, y, order):
+    return _NORM.feats(x, y, order)
 
 
 def fit_poly(src, dst, order, w=None):
@@ -37,9 +44,8 @@ def loo_resid(src, dst, order):
 
 
 def gauss_fit_rois(rois, v):
-    m = GaussAstig(rois.shape[-1])
     d = torch.as_tensor(rois, dtype=torch.float64)
-    th, ll, crlb, chi2, dev, mu = lm_fit(m, d, m.init(d), v, iters=60)
+    th, crlb, *_ = fit_gaussian_free_sigma_xy(d, var=v, iters=60, dtype=torch.float64)
     return th.numpy(), crlb.numpy()
 
 
@@ -98,7 +104,7 @@ def bead_register(cell, off, out_dir, work, data, order_use=2):
                       bead_pos_noise_px=float(np.median(np.hypot(pos[0][i0, 6], pos[c][ic, 6]))))
         cf[c] = fit_poly(src, dst, order_use); ci[c] = fit_poly(dst, src, order_use)
         rep[c]['src'] = src.tolist(); rep[c]['dst'] = dst.tolist()
-    pm = PolyMap(cf, ci, order_use)
+    pm = PolyMap(cf, ci, order_use, _DEFAULT_NORM)
     pm.save(f'{out_dir}/reg_beads_{cell}.json', source='bead-align', report={c: {k: v for k, v in rep[c].items() if k not in ('src', 'dst')} for c in rep})
     return pm, rep, pos
 
@@ -196,6 +202,6 @@ def insitu_register(P, pm0, order=2, out_json=None, source=''):
                       insitu_robust_sd=rs(r1), crlb_expected=exp_rms.round(4).tolist(),
                       excess=np.sqrt(np.clip(np.array(rs(r1)) ** 2 - exp_rms ** 2, 0, None)).round(4).tolist(),
                       kept=float(keep.mean()))
-    pm = PolyMap(cf, ci, order)
+    pm = PolyMap(cf, ci, order, _DEFAULT_NORM)
     if out_json: pm.save(out_json, source=source, report=rep)
     return pm, rep

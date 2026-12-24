@@ -167,13 +167,6 @@ class FourPiIntensityUNet_WLS(IntensityUNetBase):
                         dmap_hid=48, bf16=bf16)
         self.tril = torch.tril_indices(self.K, self.K, -1)
 
-    def _tril(self, dev):
-        c = getattr(self, '_tril_cache', None)
-        if c is None or c[0] != dev:
-            c = (dev, self.tril[0].to(dev), self.tril[1].to(dev))
-            self._tril_cache = c
-        return c[1], c[2]
-
     def forward(self, o, det):
         Y0 = o['Y'].float()                                                # [n, T, C, K]
         L0 = o['L0'].float()                                               # [n, T, C, K, K]
@@ -199,28 +192,12 @@ class FourPiIntensityUNet_WLS(IntensityUNetBase):
         dY_lin = (D * res.reshape(n, T, C, 1, P * P)).sum(-1)              # [n, T, C, K]
 
         q = self.out(hm.float())
-        n_y = T * C * K
-        sig0 = L0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-3)
-        dY_add = q[:, :n_y].reshape(n, T, C, K) * sig0
-        a_diag = q[:, n_y:2 * n_y].reshape(n, T, C, K)
-        nt_off = K * (K - 1) // 2
-        a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
         ti, tj = self._tril(Y0.device)
-        Y = Y0 + dY_lin + dY_add
-        if getattr(self, 'linear_readout', False):
-            # Strict unit-gain neighbor-subtracted linear readout (zero nonlinear dY_add shrinkage),
-            # CRLB covariance floor (a_diag >= 0), and downweighted dx/dy to avoid double-counting xprior.
-            Y = Y0 + dY_lin
-            a_diag = a_diag.clamp(min=0.0)
-            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
-            dxy_w = float(getattr(self, 'dxy_sigma_scale', 20.0))
-            if dxy_w != 1.0:
-                sc = Lb.new_ones(K)
-                sc[3] = dxy_w
-                sc[4] = dxy_w
-                Lb = Lb * sc[None, None, None, :, None]
-        else:
-            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+        Y, Lb = _decode_k_head(
+            q, Y0, dY_lin, L0, ti, tj,
+            linear_readout=getattr(self, 'linear_readout', False),
+            dxy_sigma_scale=float(getattr(self, 'dxy_sigma_scale', 20.0)),
+        )
         return dict(Y=Y, Lb=Lb)
 
     @torch.no_grad()
@@ -230,6 +207,134 @@ class FourPiIntensityUNet_WLS(IntensityUNetBase):
         out['Y'] = ro['Y']
         out['Lb'] = ro['Lb']
         return out
+
+
+def _prep_4pi_patches(frames, det, p_map, cand, P):
+    """Shared 4Pi WLS-free patch extraction, 3D neighbor splat, border median b0, and per-channel positions."""
+    B, T, C, H, W = frames.shape
+    dev = frames.device
+    b = det['b'].long()
+    n = len(b)
+    if p_map.dim() == 4:
+        p_map = p_map[:, 0]
+    if p_map.shape[-2:] != (H, W):
+        s = p_map.shape[-1] // W
+        p_map = F.max_pool2d(p_map[:, None].float(), s)[:, 0]
+
+    cd = det if cand is None else cand
+    cb = cd['b'].long()
+    cx_c = torch.round(cd['x'].float()).long().clamp(0, W - 1)
+    cy_c = torch.round(cd['y'].float()).long().clamp(0, H - 1)
+    cp = cd['p'].float() if 'p' in cd else torch.ones(len(cb), device=dev)
+    nmap = nbr_map_4pi(p_map, cb, cy_c, cx_c, cd['x'].float(), cd['y'].float(), cp, cd['z'].float())
+
+    x, y, z = det['x'].float(), det['y'].float(), det['z'].float()
+    cx = torch.round(x).long().clamp(0, W - 1)
+    cy = torch.round(y).long().clamp(0, H - 1)
+    dp = det['p'].float() if 'p' in det else torch.ones(n, device=dev)
+    nbrp = nbr_patches_4pi(nmap, b, cy, cx, x, y, dp, z, P=P)                  # [n, 4, P, P]
+
+    pt, valid = J4.gather_patches(frames.float(), b, det['ctr'].long(), P)     # [n, T, C, P, P]
+    border = torch.cat([pt[:, :, :, 0], pt[:, :, :, -1], pt[:, :, :, 1:-1, 0], pt[:, :, :, 1:-1, -1]], -1)
+    b0 = border.median(-1).values                                              # [n, T, C]
+
+    dxy = det['dxy'].float()
+    doff = det['doff'].float()
+    pos_c = torch.stack([dxy[:, 0:1] + doff[:, :, 0], dxy[:, 1:2] + doff[:, :, 1], z[:, None].expand(n, C)], -1)
+    return nbrp, pt, valid, b0, dxy, doff, z, pos_c
+
+
+def _vread_variance(mu0, vread, b, ctr, B, C, H, W, P):
+    """Per-pixel total variance V0 = mu0 + read_noise_var (scalar or [C,H,W] / [B,C,H,W] sCMOS map)."""
+    n = len(b)
+    Q = P * P
+    if torch.is_tensor(vread) and vread.dim() in (3, 4):
+        vr_in = vread[None, None].expand(B, 1, C, H, W) if vread.dim() == 3 else vread[:, None]
+        vr_pt, _ = J4.gather_patches(vr_in.float(), b, ctr.long(), P)
+        return mu0 + vr_pt.reshape(n, 1, C, Q).clamp(min=0.0)
+    return mu0 + float(vread)
+
+
+def _build_4pi_unet_inputs(pt, b0, B3_ang, dxy, doff, z, nbrp, Y0, P, simple_in=False):
+    """Shared U-Net patch tensor `inp` and scalar vector `sc` for all WLS-free 4Pi intensity U-Nets."""
+    n, T, C = pt.shape[:3]
+    M = T * C
+    dev = pt.device
+    B_mean = B3_ang.mean(1).reshape(n, C, 3, P, P)
+    b_peak = B_mean[:, :, 0:1].amax((-2, -1), keepdim=True).clamp(min=1e-6)
+    g_feat = (B_mean / b_peak).reshape(n, 3 * C, P, P)
+
+    o = torch.arange(P, device=dev, dtype=torch.float32) - P // 2
+    dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
+    dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
+
+    if simple_in:
+        inp = torch.cat([
+            norm_photons(pt - b0[..., None, None]).reshape(n, M, P, P),
+            dx_m[:, None], dy_m[:, None],
+            nbrp,
+            g_feat,
+        ], 1)
+    else:
+        lin = (pt - b0[..., None, None]) / 100.0
+        inp = torch.cat([
+            norm_photons(pt).reshape(n, M, P, P),
+            norm_photons(pt.mean(1)).reshape(n, C, P, P),
+            lin.reshape(n, M, P, P),
+            lin.mean(1).reshape(n, C, P, P),
+            dx_m[:, None], dy_m[:, None],
+            nbrp,
+            g_feat,
+        ], 1)
+    sc = torch.cat([
+        norm_photons(b0).reshape(n, M),
+        dxy, z[:, None], doff.reshape(n, 2 * C),
+        norm_photons(Y0).reshape(n, -1),
+    ], 1)
+    return inp, sc
+
+
+def _eval_b3_raw(luts, pos_c):
+    """Evaluate raw 4Pi PSF components (inc, cr, ci) with compute_grad=False -> [n, nA, 4, 3, Q]."""
+    n = pos_c.shape[0]
+    nA = len(luts)
+    Q = luts[0].spline.roisize ** 2
+    pos_cl = torch.stack([pos_c[..., 0], pos_c[..., 1], pos_c[..., 2].clamp(-0.58, 0.58)], -1).float()
+    if hasattr(luts[0].spline, 'knots'):
+        ps, sidx_inc, sidx_c = J4._packed_canonical_spline(luts)
+        sidx_all = torch.cat([sidx_inc, sidx_c], dim=-1)                       # [nA, 4, 3]
+        v = ps.evaluate_splines(pos_cl[:, None, :, None, :], sidx_all[None], False)
+        return v.reshape(n, nA, 4, 3, Q)
+    pos_q = pos_cl[:, :, None, :]
+    vs = [lut.spline.evaluate_splines(pos_q, lut.spline.spline_index.T[None], False) for lut in luts]
+    return torch.stack(vs, 1).reshape(n, nA, 4, 3, Q)
+
+
+def _decode_k_head(q, Y0, dY_lin, L0, ti, tj, linear_only=False, linear_readout=False, dxy_sigma_scale=1.0):
+    """Decode MLP output `q` into (Y, Lb) for K-component 4Pi intensity networks (K=3 or K=7)."""
+    n, T, C, K = Y0.shape
+    n_y = T * C * K
+    nt_off = K * (K - 1) // 2
+    if linear_only:
+        Y = Y0 + dY_lin
+        a_diag = q[:, :n_y].reshape(n, T, C, K).clamp(min=0.0)
+        a_off = q[:, n_y:].reshape(n, T, C, nt_off)
+        return Y, _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+    sig0 = L0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-3)
+    dY_add = q[:, :n_y].reshape(n, T, C, K) * sig0
+    a_diag = q[:, n_y:2 * n_y].reshape(n, T, C, K)
+    a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
+    if linear_readout:
+        Y = Y0 + dY_lin
+        a_diag = a_diag.clamp(min=0.0)
+        Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+        if K >= 5 and dxy_sigma_scale != 1.0:
+            sc = Lb.new_ones(K)
+            sc[3] = dxy_sigma_scale
+            sc[4] = dxy_sigma_scale
+            Lb = Lb * sc[None, None, None, :, None]
+        return Y, Lb
+    return Y0 + dY_lin + dY_add, _apply_chol_refine(L0, a_diag, a_off, ti, tj)
 
 
 class FourPiIntensityUNet(IntensityUNetBase):
@@ -271,13 +376,6 @@ class FourPiIntensityUNet(IntensityUNetBase):
                         dmap_hid=max(int(ch), 48), bf16=bf16)
         self.tril = torch.tril_indices(self.K, self.K, -1)
 
-    def _tril(self, dev):
-        c = getattr(self, '_tril_cache', None)
-        if c is None or c[0] != dev:
-            c = (dev, self.tril[0].to(dev), self.tril[1].to(dev))
-            self._tril_cache = c
-        return c[1], c[2]
-
     def forward(self, frames, det, p_map, luts, cand=None, coh=1.0, ang=None, vread=1.35):
         """frames [B, T, C, H, W], det dict (b, x, y, dxy, z, ctr, doff, p), p_map [B, (1,) sH, sW],
         luts: FourPiSplinePSF or [lut_a0, lut_a1], cand: optional full candidate dict for neighbor splatting."""
@@ -303,34 +401,9 @@ class FourPiIntensityUNet(IntensityUNetBase):
                 valid=torch.zeros(0, C, P, P, dtype=torch.bool, device=dev),
             )
 
-        if p_map.dim() == 4:
-            p_map = p_map[:, 0]
-        if p_map.shape[-2:] != (H, W):
-            s = p_map.shape[-1] // W
-            p_map = F.max_pool2d(p_map[:, None].float(), s)[:, 0]
-
-        cd = det if cand is None else cand
-        cb = cd['b'].long()
-        cx_c = torch.round(cd['x'].float()).long().clamp(0, W - 1)
-        cy_c = torch.round(cd['y'].float()).long().clamp(0, H - 1)
-        cp = cd['p'].float() if 'p' in cd else torch.ones(len(cb), device=dev)
-        nmap = nbr_map_4pi(p_map, cb, cy_c, cx_c, cd['x'].float(), cd['y'].float(), cp, cd['z'].float())
-
-        x, y, z = det['x'].float(), det['y'].float(), det['z'].float()
-        cx = torch.round(x).long().clamp(0, W - 1)
-        cy = torch.round(y).long().clamp(0, H - 1)
-        dp = det['p'].float() if 'p' in det else torch.ones(n, device=dev)
-        nbrp = nbr_patches_4pi(nmap, b, cy, cx, x, y, dp, z, P=P)          # [n, 4, P, P]
-
-        # Native 4-channel patch extraction
-        pt, valid = J4.gather_patches(frames.float(), b, det['ctr'].long(), P)   # [n, T, C, P, P]
-        border = torch.cat([pt[:, :, :, 0], pt[:, :, :, -1], pt[:, :, :, 1:-1, 0], pt[:, :, :, 1:-1, -1]], -1)
-        b0 = border.median(-1).values                                      # [n, T, C]
+        nbrp, pt, valid, b0, dxy, doff, z, pos_c = _prep_4pi_patches(frames, det, p_map, cand, P)
 
         # Canonical single-spot K=7 basis B and biorthogonal readout W_can (7x7 solve, zero WLS)
-        dxy = det['dxy'].float()
-        doff = det['doff'].float()
-        pos_c = torch.stack([dxy[:, 0:1] + doff[:, :, 0], dxy[:, 1:2] + doff[:, :, 1], z[:, None].expand(n, C)], -1)
         with torch.no_grad():
             B_ang, W_ang = J4.canonical_basis_and_W(luts_list, pos_c, coh=coh, tau=self.tau, ridge=self.ridge)
 
@@ -343,50 +416,14 @@ class FourPiIntensityUNet(IntensityUNetBase):
         Y0 = (W_t * y_sub[:, :, :, None, :]).sum(-1)                       # [n, T, C, K]
         with torch.no_grad():
             mu0 = (b0[..., None] + (Y0[..., :3, None] * B_t[..., :3, :]).sum(3) + Y0[..., 6:7]).clamp(min=0.0)
-            if torch.is_tensor(vread) and vread.dim() in (3, 4):
-                vr_in = vread[None, None].expand(B, 1, C, H, W) if vread.dim() == 3 else vread[:, None]
-                vr_pt, _ = J4.gather_patches(vr_in.float(), b, det['ctr'].long(), P)
-                V0 = mu0 + vr_pt.reshape(n, 1, C, Q).clamp(min=0.0)
-            else:
-                V0 = mu0 + float(vread)
+            V0 = _vread_variance(mu0, vread, b, det['ctr'], B, C, H, W, P)
             S0 = (W_t * V0[:, :, :, None, :]) @ W_t.transpose(-1, -2)
             S0 = 0.5 * (S0 + S0.transpose(-1, -2))
             S0 = S0 + 1e-6 * torch.diag_embed(S0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12))
             L0 = J4.chol_robust(S0, sync=False)
 
-        # Own normalized 4Pi PSF basis templates (inc, cr, ci) per channel -> [n, 3*C, P, P]
-        B_mean = B_ang.mean(1)[:, :, :3].reshape(n, C, 3, P, P)
-        b_peak = B_mean[:, :, 0:1].amax((-2, -1), keepdim=True).clamp(min=1e-6)
-        g_feat = (B_mean / b_peak).reshape(n, 3 * C, P, P)
-
-        # Relative subpixel coordinate grid [-1, 1]
-        o = torch.arange(P, device=dev, dtype=torch.float32) - P // 2
-        dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
-        dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
-
-        if getattr(self, 'simple_in', False):
-            inp = torch.cat([
-                norm_photons(pt - b0[..., None, None]).reshape(n, T * C, P, P),
-                dx_m[:, None], dy_m[:, None],
-                nbrp,
-                g_feat,
-            ], 1)
-        else:
-            lin = (pt - b0[..., None, None]) / 100.0
-            inp = torch.cat([
-                norm_photons(pt).reshape(n, T * C, P, P),
-                norm_photons(pt.mean(1)).reshape(n, C, P, P),
-                lin.reshape(n, T * C, P, P),
-                lin.mean(1).reshape(n, C, P, P),
-                dx_m[:, None], dy_m[:, None],
-                nbrp,
-                g_feat,
-            ], 1)
-        sc = torch.cat([
-            norm_photons(b0).reshape(n, T * C),
-            dxy, z[:, None], doff.reshape(n, 2 * C),
-            norm_photons(Y0).reshape(n, -1),
-        ], 1)
+        inp, sc = _build_4pi_unet_inputs(pt, b0, B_ang[:, :, :, :3], dxy, doff, z, nbrp, Y0, P,
+                                         simple_in=getattr(self, 'simple_in', False))
 
         _, df1, hm = self._run_unet(inp, sc, P)
 
@@ -399,28 +436,12 @@ class FourPiIntensityUNet(IntensityUNetBase):
         dY_lin = (D_orth * y_sub[:, :, :, None, :]).sum(-1)
 
         q = self.out(hm.float())
-        n_y = T * C * K
-        sig0 = L0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-3)
-        dY_add = q[:, :n_y].reshape(n, T, C, K) * sig0
-        a_diag = q[:, n_y:2 * n_y].reshape(n, T, C, K)
-        nt_off = K * (K - 1) // 2
-        a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
         ti, tj = self._tril(dev)
-        Y = Y0 + dY_lin + dY_add
-        if getattr(self, 'linear_readout', False):
-            # Strict unit-gain neighbor-subtracted linear readout (zero nonlinear dY_add shrinkage),
-            # CRLB covariance floor (a_diag >= 0), and downweighted dx/dy to avoid double-counting xprior.
-            Y = Y0 + dY_lin
-            a_diag = a_diag.clamp(min=0.0)
-            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
-            dxy_w = float(getattr(self, 'dxy_sigma_scale', 20.0))
-            if dxy_w != 1.0:
-                sc = Lb.new_ones(K)
-                sc[3] = dxy_w
-                sc[4] = dxy_w
-                Lb = Lb * sc[None, None, None, :, None]
-        else:
-            Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+        Y, Lb = _decode_k_head(
+            q, Y0, dY_lin, L0, ti, tj,
+            linear_readout=getattr(self, 'linear_readout', False),
+            dxy_sigma_scale=float(getattr(self, 'dxy_sigma_scale', 20.0)),
+        )
         return dict(
             Y=Y, Lb=Lb, Y0=Y0, L0=L0,
             B_ang=B_ang, W_ang=W_ang, Wsum=W_ang.sum(-1),
@@ -437,21 +458,8 @@ def _mf_w0_and_orth4(luts, pos_c, tau=0.003, ridge=1e-6):
       - U_ang [n, nA, C, 4, Q], P_ang [n, nA, C, 4, Q]: precomputed Gram projector onto span(inc, cr, ci, 1)
         so D_orth = D - ((D @ U^T) @ P) is strictly orthogonal to inc, cr, ci, and flat background 1.
     """
-    n = pos_c.shape[0]
     dev = pos_c.device
-    nA = len(luts)
-    P = luts[0].spline.roisize
-    Q = P * P
-    pos_cl = torch.stack([pos_c[..., 0], pos_c[..., 1], pos_c[..., 2].clamp(-0.58, 0.58)], -1).float()
-    if hasattr(luts[0].spline, 'knots'):
-        ps, sidx_inc, sidx_c = J4._packed_canonical_spline(luts)
-        sidx_all = torch.cat([sidx_inc, sidx_c], dim=-1)                       # [nA, 4, 3]
-        v = ps.evaluate_splines(pos_cl[:, None, :, None, :], sidx_all[None], False)  # [n, nA, 4, 3, P, P]
-        B3 = v.reshape(n, nA, 4, 3, Q)
-    else:
-        pos_q = pos_cl[:, :, None, :]
-        vs = [lut.spline.evaluate_splines(pos_q, lut.spline.spline_index.T[None], False) for lut in luts]
-        B3 = torch.stack(vs, 1).reshape(n, nA, 4, 3, Q)
+    B3 = _eval_b3_raw(luts, pos_c)
 
     inc_raw = B3[:, :, :, 0]                                                   # [n, nA, 4, Q]
     inc_pos = inc_raw.clamp(min=0.0)
@@ -507,13 +515,6 @@ class FourPi24IntensityUNet(IntensityUNetBase):
                         dmap_hid=max(int(ch), 48), bf16=bf16)
         self.tril = torch.tril_indices(M, M, -1)
 
-    def _tril(self, dev):
-        c = getattr(self, '_tril_cache', None)
-        if c is None or c[0] != dev:
-            c = (dev, self.tril[0].to(dev), self.tril[1].to(dev))
-            self._tril_cache = c
-        return c[1], c[2]
-
     def forward(self, frames, det, p_map, luts, cand=None, coh=1.0, ang=None, vread=1.35):
         B, T, C, H, W = frames.shape
         dev = frames.device
@@ -534,32 +535,7 @@ class FourPi24IntensityUNet(IntensityUNetBase):
                 valid=torch.zeros(0, C, P, P, dtype=torch.bool, device=dev),
             )
 
-        if p_map.dim() == 4:
-            p_map = p_map[:, 0]
-        if p_map.shape[-2:] != (H, W):
-            s = p_map.shape[-1] // W
-            p_map = F.max_pool2d(p_map[:, None].float(), s)[:, 0]
-
-        cd = det if cand is None else cand
-        cb = cd['b'].long()
-        cx_c = torch.round(cd['x'].float()).long().clamp(0, W - 1)
-        cy_c = torch.round(cd['y'].float()).long().clamp(0, H - 1)
-        cp = cd['p'].float() if 'p' in cd else torch.ones(len(cb), device=dev)
-        nmap = nbr_map_4pi(p_map, cb, cy_c, cx_c, cd['x'].float(), cd['y'].float(), cp, cd['z'].float())
-
-        x, y, z = det['x'].float(), det['y'].float(), det['z'].float()
-        cx = torch.round(x).long().clamp(0, W - 1)
-        cy = torch.round(y).long().clamp(0, H - 1)
-        dp = det['p'].float() if 'p' in det else torch.ones(n, device=dev)
-        nbrp = nbr_patches_4pi(nmap, b, cy, cx, x, y, dp, z, P=P)              # [n, 4, P, P]
-
-        pt, valid = J4.gather_patches(frames.float(), b, det['ctr'].long(), P) # [n, T, C, P, P]
-        border = torch.cat([pt[:, :, :, 0], pt[:, :, :, -1], pt[:, :, :, 1:-1, 0], pt[:, :, :, 1:-1, -1]], -1)
-        b0 = border.median(-1).values                                          # [n, T, C]
-
-        dxy = det['dxy'].float()
-        doff = det['doff'].float()
-        pos_c = torch.stack([dxy[:, 0:1] + doff[:, :, 0], dxy[:, 1:2] + doff[:, :, 1], z[:, None].expand(n, C)], -1)
+        nbrp, pt, valid, b0, dxy, doff, z, pos_c = _prep_4pi_patches(frames, det, p_map, cand, P)
         with torch.no_grad():
             w0_ang, inc_ang, B3_ang, U_ang, P_ang = _mf_w0_and_orth4(luts_list, pos_c, tau=self.tau)
 
@@ -575,45 +551,11 @@ class FourPi24IntensityUNet(IntensityUNetBase):
         with torch.no_grad():
             s_inc = inc_t.sum(-1, keepdim=True).clamp(min=1e-6)
             mu0 = (b0[..., None] + I0.clamp(min=0.0)[..., None] * (inc_t / s_inc)).clamp(min=0.0)
-            if torch.is_tensor(vread) and vread.dim() in (3, 4):
-                vr_in = vread[None, None].expand(B, 1, C, H, W) if vread.dim() == 3 else vread[:, None]
-                vr_pt, _ = J4.gather_patches(vr_in.float(), b, det['ctr'].long(), P)
-                V0 = mu0 + vr_pt.reshape(n, 1, C, Q).clamp(min=0.0)
-            else:
-                V0 = mu0 + float(vread)
+            V0 = _vread_variance(mu0, vread, b, det['ctr'], B, C, H, W, P)
             sig0 = (w0_t.square() * V0).sum(-1).clamp(min=1e-6).sqrt()         # [n, T, C]
 
-        B_mean = B3_ang.mean(1).reshape(n, C, 3, P, P)
-        b_peak = B_mean[:, :, 0:1].amax((-2, -1), keepdim=True).clamp(min=1e-6)
-        g_feat = (B_mean / b_peak).reshape(n, 3 * C, P, P)
-
-        o = torch.arange(P, device=dev, dtype=torch.float32) - P // 2
-        dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
-        dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
-
-        if getattr(self, 'simple_in', False):
-            inp = torch.cat([
-                norm_photons(pt - b0[..., None, None]).reshape(n, M, P, P),
-                dx_m[:, None], dy_m[:, None],
-                nbrp,
-                g_feat,
-            ], 1)
-        else:
-            lin = (pt - b0[..., None, None]) / 100.0
-            inp = torch.cat([
-                norm_photons(pt).reshape(n, M, P, P),
-                norm_photons(pt.mean(1)).reshape(n, C, P, P),
-                lin.reshape(n, M, P, P),
-                lin.mean(1).reshape(n, C, P, P),
-                dx_m[:, None], dy_m[:, None],
-                nbrp,
-                g_feat,
-            ], 1)
-        sc = torch.cat([
-            norm_photons(b0).reshape(n, M),
-            dxy, z[:, None], doff.reshape(n, 2 * C),
-            norm_photons(I0).reshape(n, M),
-        ], 1)
+        inp, sc = _build_4pi_unet_inputs(pt, b0, B3_ang, dxy, doff, z, nbrp, I0, P,
+                                         simple_in=getattr(self, 'simple_in', False))
 
         _, df1, hm = self._run_unet(inp, sc, P)
 
@@ -661,22 +603,9 @@ def canonical_basis3_and_W3(luts, pos_c, coh=1.0, tau=0.003, ridge=1e-6):
       - W3 [n, nA, 4, 3, Q]: top 3 biorthogonal readout rows (W3 @ B3^T = I_3 AND W3 @ 1 = 0 identically)
       - B4 [n, nA, 4, 4, Q], W4 [n, nA, 4, 4, Q]: full 4-component projector for D_orth orthogonalization.
     """
-    n = pos_c.shape[0]
     dev = pos_c.device
-    nA = len(luts)
-    P = luts[0].spline.roisize
-    Q = P * P
     eye4 = torch.eye(4, device=dev, dtype=torch.float32)
-    pos_cl = torch.stack([pos_c[..., 0], pos_c[..., 1], pos_c[..., 2].clamp(-0.58, 0.58)], -1).float()
-    if hasattr(luts[0].spline, 'knots'):
-        ps, sidx_inc, sidx_c = J4._packed_canonical_spline(luts)
-        sidx_all = torch.cat([sidx_inc, sidx_c], dim=-1)                       # [nA, 4, 3]
-        v = ps.evaluate_splines(pos_cl[:, None, :, None, :], sidx_all[None], False)
-        B3_raw = v.reshape(n, nA, 4, 3, Q)
-    else:
-        pos_q = pos_cl[:, :, None, :]
-        vs = [lut.spline.evaluate_splines(pos_q, lut.spline.spline_index.T[None], False) for lut in luts]
-        B3_raw = torch.stack(vs, 1).reshape(n, nA, 4, 3, Q)
+    B3_raw = _eval_b3_raw(luts, pos_c)
 
     inc_raw = B3_raw[:, :, :, 0]
     s = inc_raw.sum(-1, keepdim=True).clamp(min=1e-6)
@@ -738,13 +667,6 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
                         dmap_hid=max(int(ch), 48), bf16=bf16)
         self.tril = torch.tril_indices(self.K, self.K, -1)
 
-    def _tril(self, dev):
-        c = getattr(self, '_tril_cache', None)
-        if c is None or c[0] != dev:
-            c = (dev, self.tril[0].to(dev), self.tril[1].to(dev))
-            self._tril_cache = c
-        return c[1], c[2]
-
     def forward(self, frames, det, p_map, luts, cand=None, coh=1.0, ang=None, vread=1.35):
         B, T, C, H, W = frames.shape
         dev = frames.device
@@ -768,32 +690,7 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
                 valid=torch.zeros(0, C, P, P, dtype=torch.bool, device=dev),
             )
 
-        if p_map.dim() == 4:
-            p_map = p_map[:, 0]
-        if p_map.shape[-2:] != (H, W):
-            s = p_map.shape[-1] // W
-            p_map = F.max_pool2d(p_map[:, None].float(), s)[:, 0]
-
-        cd = det if cand is None else cand
-        cb = cd['b'].long()
-        cx_c = torch.round(cd['x'].float()).long().clamp(0, W - 1)
-        cy_c = torch.round(cd['y'].float()).long().clamp(0, H - 1)
-        cp = cd['p'].float() if 'p' in cd else torch.ones(len(cb), device=dev)
-        nmap = nbr_map_4pi(p_map, cb, cy_c, cx_c, cd['x'].float(), cd['y'].float(), cp, cd['z'].float())
-
-        x, y, z = det['x'].float(), det['y'].float(), det['z'].float()
-        cx = torch.round(x).long().clamp(0, W - 1)
-        cy = torch.round(y).long().clamp(0, H - 1)
-        dp = det['p'].float() if 'p' in det else torch.ones(n, device=dev)
-        nbrp = nbr_patches_4pi(nmap, b, cy, cx, x, y, dp, z, P=P)
-
-        pt, valid = J4.gather_patches(frames.float(), b, det['ctr'].long(), P)
-        border = torch.cat([pt[:, :, :, 0], pt[:, :, :, -1], pt[:, :, :, 1:-1, 0], pt[:, :, :, 1:-1, -1]], -1)
-        b0 = border.median(-1).values
-
-        dxy = det['dxy'].float()
-        doff = det['doff'].float()
-        pos_c = torch.stack([dxy[:, 0:1] + doff[:, :, 0], dxy[:, 1:2] + doff[:, :, 1], z[:, None].expand(n, C)], -1)
+        nbrp, pt, valid, b0, dxy, doff, z, pos_c = _prep_4pi_patches(frames, det, p_map, cand, P)
         with torch.no_grad():
             B3_ang, W3_ang, B4_ang, W4_ang = canonical_basis3_and_W3(luts_list, pos_c, coh=coh, tau=self.tau, ridge=self.ridge)
 
@@ -808,48 +705,14 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
         Y0 = (W3_t * y_sub[:, :, :, None, :]).sum(-1)                          # [n, T, C, 3]
         with torch.no_grad():
             mu0 = (b0[..., None] + (Y0[..., None] * B3_t).sum(3)).clamp(min=0.0)
-            if torch.is_tensor(vread) and vread.dim() in (3, 4):
-                vr_in = vread[None, None].expand(B, 1, C, H, W) if vread.dim() == 3 else vread[:, None]
-                vr_pt, _ = J4.gather_patches(vr_in.float(), b, det['ctr'].long(), P)
-                V0 = mu0 + vr_pt.reshape(n, 1, C, Q).clamp(min=0.0)
-            else:
-                V0 = mu0 + float(vread)
+            V0 = _vread_variance(mu0, vread, b, det['ctr'], B, C, H, W, P)
             S0 = (W3_t * V0[:, :, :, None, :]) @ W3_t.transpose(-1, -2)
             S0 = 0.5 * (S0 + S0.transpose(-1, -2))
             S0 = S0 + 1e-6 * torch.diag_embed(S0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12))
             L0 = J4.chol_robust(S0, sync=False)
 
-        B_mean = B3_ang.mean(1).reshape(n, C, 3, P, P)
-        b_peak = B_mean[:, :, 0:1].amax((-2, -1), keepdim=True).clamp(min=1e-6)
-        g_feat = (B_mean / b_peak).reshape(n, 3 * C, P, P)
-
-        o = torch.arange(P, device=dev, dtype=torch.float32) - P // 2
-        dx_m = (o[None, None, :] - dxy[:, 0, None, None]).expand(n, P, P) / max(P // 2, 1)
-        dy_m = (o[None, :, None] - dxy[:, 1, None, None]).expand(n, P, P) / max(P // 2, 1)
-
-        if getattr(self, 'simple_in', False):
-            inp = torch.cat([
-                norm_photons(pt - b0[..., None, None]).reshape(n, T * C, P, P),
-                dx_m[:, None], dy_m[:, None],
-                nbrp,
-                g_feat,
-            ], 1)
-        else:
-            lin = (pt - b0[..., None, None]) / 100.0
-            inp = torch.cat([
-                norm_photons(pt).reshape(n, T * C, P, P),
-                norm_photons(pt.mean(1)).reshape(n, C, P, P),
-                lin.reshape(n, T * C, P, P),
-                lin.mean(1).reshape(n, C, P, P),
-                dx_m[:, None], dy_m[:, None],
-                nbrp,
-                g_feat,
-            ], 1)
-        sc = torch.cat([
-            norm_photons(b0).reshape(n, T * C),
-            dxy, z[:, None], doff.reshape(n, 2 * C),
-            norm_photons(Y0).reshape(n, -1),
-        ], 1)
+        inp, sc = _build_4pi_unet_inputs(pt, b0, B3_ang, dxy, doff, z, nbrp, Y0, P,
+                                         simple_in=getattr(self, 'simple_in', False))
 
         _, df1, hm = self._run_unet(inp, sc, P)
 
@@ -861,24 +724,12 @@ class FourPi3BasisIntensityUNet(IntensityUNetBase):
         dY_lin = (D_orth * y_sub[:, :, :, None, :]).sum(-1)
 
         q = self.out(hm.float())
-        n_y = T * C * K
-        nt_off = K * (K - 1) // 2
         ti, tj = self._tril(dev)
-        if getattr(self, 'linear_only', False):
-            Y = Y0 + dY_lin
-            a_diag = q[:, :n_y].reshape(n, T, C, K).clamp(min=0.0)
-            a_off = q[:, n_y:].reshape(n, T, C, nt_off)
-        else:
-            sig0 = L0.diagonal(dim1=-2, dim2=-1).clamp(min=1e-3)
-            dY_add = q[:, :n_y].reshape(n, T, C, K) * sig0
-            a_diag = q[:, n_y:2 * n_y].reshape(n, T, C, K)
-            a_off = q[:, 2 * n_y:].reshape(n, T, C, nt_off)
-            if getattr(self, 'linear_readout', False):
-                Y = Y0 + dY_lin
-                a_diag = a_diag.clamp(min=0.0)
-            else:
-                Y = Y0 + dY_lin + dY_add
-        Lb = _apply_chol_refine(L0, a_diag, a_off, ti, tj)
+        Y, Lb = _decode_k_head(
+            q, Y0, dY_lin, L0, ti, tj,
+            linear_only=getattr(self, 'linear_only', False),
+            linear_readout=getattr(self, 'linear_readout', False),
+        )
         return dict(
             Y=Y, Lb=Lb, Y0=Y0, L0=L0,
             B_ang=B3_ang, W_ang=W3_ang, Wsum=W3_ang.sum(-1),

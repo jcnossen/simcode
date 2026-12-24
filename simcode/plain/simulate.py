@@ -37,9 +37,13 @@ RANGES = dict(dens=(3e-4, 1.5e-2), tau=(0.7, 5.0), p_reblink=0.15, gap_mean=1.5,
 BLUR_LEVELS = 4                     # the blur jitter is applied in this many discrete levels over blur_px
 
 
+from simcode.psf import blur as _blur
+from simcode.simulate.common import lu as _lu, smooth_field as _smooth_field
+
+
 def lu(r, *n):
     lo, hi = r
-    return torch.exp(math.log(lo) + (math.log(hi) - math.log(lo)) * torch.rand(*n, device=dev))
+    return _lu(lo, hi, *n, device=dev)
 
 
 def uni(r, *n):
@@ -47,21 +51,12 @@ def uni(r, *n):
 
 
 def smooth_field(n, H, W, sig):
-    k = int(3 * sig); o = torch.arange(-k, k + 1, device=dev, dtype=torch.float32)
-    g = torch.exp(-0.5 * (o / sig) ** 2); g = g / g.sum()
-    x = torch.randn(n, 1, H + 2 * k, W + 2 * k, device=dev)
-    x = F.conv2d(F.conv2d(x, g.view(1, 1, 1, -1)), g.view(1, 1, -1, 1))[:, 0]
-    return (x - x.mean((1, 2), keepdim=True)) / x.std((1, 2), keepdim=True).clamp(min=1e-6)
+    return _smooth_field(n, H, W, sig, device=dev)
 
 
 def gauss_blur(img, s):
     """[N,R,R] blurred by a Gaussian of s px (s > 0), sum kept"""
-    k = max(1, int(math.ceil(3 * s))); o = torch.arange(-k, k + 1, device=img.device, dtype=torch.float32)
-    g = torch.exp(-0.5 * (o / s) ** 2); g = g / g.sum()
-    x = img[:, None]
-    x = F.conv2d(F.pad(x, (k, k, 0, 0), mode='replicate'), g.view(1, 1, 1, -1))
-    x = F.conv2d(F.pad(x, (0, 0, k, k), mode='replicate'), g.view(1, 1, -1, 1))
-    x = x[:, 0]
+    x = _blur(img, s, padding='replicate', truncate=3.0, ceil=True)
     return x * (img.sum((1, 2), keepdim=True) / x.sum((1, 2), keepdim=True).clamp(min=1e-12))
 
 

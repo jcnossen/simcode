@@ -37,5 +37,5 @@ for c in (1, 2, 3):
     xf, yf = pm.fwd(c, xs, ys)
     ci[c] = fit_poly(np.c_[xf + med[0], yf + med[1]], np.c_[xs, ys], pm.order)
     print(c, json.dumps(rep[c]), flush=True)
-PolyMap(cf, ci, pm.order).save(f'{out}/reg_insitu_{cell}.json', source='NPC bead polynomial + in-situ translation (file 10, frames 0-7200)', report=rep)
+PolyMap(cf, ci, pm.order, pm.norm).save(f'{out}/reg_insitu_{cell}.json', source='NPC bead polynomial + in-situ translation (file 10, frames 0-7200)', report=rep)
 print('n', len(P))

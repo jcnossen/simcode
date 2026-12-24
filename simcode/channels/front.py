@@ -22,15 +22,13 @@ import torch.nn.functional as F
 
 
 def gauss_kernel(s, dev):
-    r = int(np.ceil(3 * s)); x = torch.arange(-r, r + 1, device=dev, dtype=torch.float32)
-    k = torch.exp(-0.5 * (x / s) ** 2); return k / k.sum()
+    from simcode.psf import gaussian_kernel
+    return gaussian_kernel(s, dev, truncate=3.0, ceil=True)
 
 
 def blur(img, s):
-    k = gauss_kernel(s, img.device); r = len(k) // 2
-    x = F.conv2d(F.pad(img[:, None], (r, r, 0, 0), mode='replicate'), k[None, None, None, :])
-    x = F.conv2d(F.pad(x, (0, 0, r, r), mode='replicate'), k[None, None, :, None])
-    return x[:, 0]
+    from simcode.psf import blur as _blur
+    return _blur(img, s, padding='replicate', truncate=3.0, ceil=True)
 
 
 def nn_dist(w, cx, cy, far=99.0):

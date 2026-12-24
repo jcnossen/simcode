@@ -10,6 +10,13 @@ import json
 import numpy as np
 
 
+def _poly_feats(x, y, order, norm):
+    from simcode.psf import feature_powers
+    cx, cy, sx, sy = norm
+    u, v = (np.asarray(x, float) - cx) / sx, (np.asarray(y, float) - cy) / sy
+    return np.stack([u ** i * v ** j for i, j in feature_powers(order)], -1)
+
+
 class PolyMap:
     def __init__(self, coef_fwd, coef_inv, order, norm):
         """coef_fwd / coef_inv: {c: [nf, 2]} for the channels c >= 1; norm = (cx, cy, sx, sy)"""
@@ -17,13 +24,17 @@ class PolyMap:
 
     @staticmethod
     def default_norm(W, H):
-        return (W / 2, H / 2, W / 2, H / 2)
+        from simcode.psf import frame_norm
+        return frame_norm(W, H)
 
     def feats(self, x, y, order=None):
-        cx, cy, sx, sy = self.norm
-        o = self.order if order is None else order
-        u, v = (np.asarray(x) - cx) / sx, (np.asarray(y) - cy) / sy
-        return np.stack([u ** i * v ** j for i in range(o + 1) for j in range(o + 1 - i)], -1)
+        return _poly_feats(x, y, self.order if order is None else order, self.norm)
+
+    def to_channel_maps(self, device=None):
+        """Convert channels c >= 1 to {c: torch_psf.mapping.ChannelMap} on `device`."""
+        from simcode.psf import ChannelMap
+        return {int(c): ChannelMap(self.order, self.norm, inv=self.ci[c], fwd=self.cf[c], index=int(c), device=device)
+                for c in self.ci}
 
     def fwd(self, c, x, y):
         if c == 0: return np.asarray(x, float), np.asarray(y, float)
@@ -104,28 +115,10 @@ def _tp():
 
 
 def detect_spots(frames, threshold=6.0, sigma=(2.0, 6.0), nms=9, border=0, isolation=None):
-    """torch_psf.detect.detect_spots with noise='mad_frame' (the threshold in units of 1.4826 x the median absolute
-    deviation of each filtered frame; the pinned torch_psf has only the per-chunk 'mad'): local maxima of the DoG
-    filtered frames [T, H, W] -> dict(frame, y, x, score)"""
-    import torch
-    import torch.nn.functional as Fn
-    filter_frames = _tp()[0]
-    with torch.no_grad():
-        T, H, W = frames.shape
-        f = filter_frames(frames, sigma, False)
-        ff = f.flatten(1)
-        sig = 1.4826 * (ff - ff.median(1, keepdim=True).values).abs().median(1).values[:, None, None]
-        mx = Fn.max_pool2d(f[:, None], nms, 1, nms // 2)[:, 0]
-        pk = (f == mx) & (f > threshold * sig)
-        t, y, x = torch.nonzero(pk, as_tuple=True)
-        ok = (x >= border) & (x < W - border) & (y >= border) & (y < H - border)
-        if isolation is not None:
-            r = int(isolation)
-            cnt = Fn.conv2d(pk[:, None].float(), torch.ones(1, 1, 2 * r + 1, 2 * r + 1, device=f.device), padding=r)[:, 0]
-            ok = ok & (cnt[t, y, x] < 1.5)
-        t, y, x = t[ok], y[ok], x[ok]
-        s = sig.expand(T, 1, 1)[t, 0, 0]
-        return dict(frame=t, y=y, x=x, score=f[t, y, x] / s)
+    """Delegate to torch_psf.detect.detect_spots with per-frame MAD thresholding (noise='mad_frame')."""
+    from simcode.psf import detect_spots as _detect_spots
+    return _detect_spots(frames, threshold=threshold, sigma=sigma, nms=nms, noise='mad_frame',
+                         border=border, isolation=isolation, median=False)
 
 
 def make_psf(R, p, d_um, z_range, pixel_um, dev):
@@ -389,9 +382,7 @@ class Norm:
     def __init__(self, cx, cy, sx, sy): self.c = (cx, cy, sx, sy)
 
     def feats(self, x, y, order):
-        cx, cy, sx, sy = self.c
-        u, v = (np.asarray(x, float) - cx) / sx, (np.asarray(y, float) - cy) / sy
-        return np.stack([u ** i * v ** j for i in range(order + 1) for j in range(order + 1 - i)], -1)
+        return _poly_feats(x, y, order, self.c)
 
 
 def wfit(A, dst, w):

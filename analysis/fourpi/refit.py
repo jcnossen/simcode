@@ -15,21 +15,27 @@ import os, sys, time, argparse
 import numpy as np
 import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, f'{REPO}/analysis/baselines'); sys.path.insert(0, REPO)
-from zpsf import knot_spline
+from simcode.psf import SplinePSF
+from simcode.channels.registration import PolyMap
 from mle import PSFModel, lm_fit, loglik
-from register import PolyMap
 
 RN2 = 1.3
 
 
 class LUTPSF:
+    """Thin loader wrapping a saved zstack knot npz as torch_psf.SplinePSF instances per ROI size."""
     def __init__(self, fn, P_list=(15, 11)):
-        d = np.load(fn)
-        self.z0, self.hz = float(d['z0']), float(d['hz'])
-        self.zmax = self.z0 + self.hz * (d['zstack'].shape[0] - 1)
-        ks = torch.as_tensor(d['zstack'], dtype=torch.float32)
-        self.L = {P: knot_spline(ks, int(d['S']), float(d['u0']), self.z0, self.hz, P) for P in P_list}
+        with np.load(fn) as d:
+            self.z0, self.hz = float(d['z0']), float(d['hz'])
+            self.zmax = self.z0 + self.hz * (d['zstack'].shape[0] - 1)
+            ks = torch.as_tensor(d['zstack'], dtype=torch.float32)
+            S, u0 = int(d['S']), float(d['u0'])
+        self.L = {
+            P: SplinePSF(P, (self.z0, self.zmax), oversample=S, dz_um=self.hz, zpad=0,
+                         xy_limit=P / 2 + 1, knots=ks, knot_u0_px=u0, knot_z0_um=self.z0,
+                         kernel='catmull', integrated=False, device='cpu')
+            for P in P_list
+        }
 
     def eval3(self, x, y, z, P):
         pos = torch.stack([x, y, z], 1).float()

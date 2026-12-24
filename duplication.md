@@ -1,10 +1,19 @@
-# Code Duplication Audit (`simcode-dev`)
+# Code Duplication Audit & Cleanup (`simcode-dev`)
 
-Audit of duplicated or overlapping implementations across `simcode/` and `analysis/`, grouped into:
-1. Code duplicating `torch_psf`
-2. Internal duplication within `simcode/` and `analysis/`
+Audit and cleanup of duplicated / overlapping implementations across `simcode/`, `analysis/`, and `torch_psf`.
 
-Note: The `simcode/` package itself funnels PSF calls through [`simcode/psf/__init__.py`](simcode/psf/__init__.py) into `torch_psf`. Most full PSF/MLE re-implementations live in older `analysis/` scripts, while `simcode/` still has overlaps around channel registration/mapping, Gaussian blur/spot detection, simulation helpers, and intensity network variants.
+---
+
+## Summary of `torch_psf` Additions (`c:\dev\torch-spline-3d`)
+
+Three small, general, backwards-compatible updates were made to `torch_psf` to eliminate duplicate math in `simcode-dev` (note: update the `torch-psf` commit pin in `pyproject.toml` once pushed):
+
+1. **`torch_psf.gaussian.elliptical_gaussian_model` & `fit_gaussian_free_sigma_xy`** (`torch_psf/gaussian.py`)
+   - **Why:** `torch_psf.gaussian` already owned the pixel-integrated 1D `erf` Gaussian (`_axis`) and isotropic `fit_gaussian_free_sigma` (`x, y, I, bg, sigma`). `analysis/fourpi/mle.py` duplicated the exact same `_axis` math, Jacobian assembly, clamping, init, and LM solver solely to fit an elliptical 6-parameter Gaussian `(x, y, I, bg, sx, sy)` with optional sCMOS read-noise variance `var`. Putting `elliptical_gaussian_model` and `fit_gaussian_free_sigma_xy` next to `fit_gaussian_free_sigma` in `torch_psf.gaussian` removes all duplicate Gaussian/LM code from `analysis/fourpi/mle.py` and `analysis/fourpi/register.py`.
+2. **`torch_psf.detect.blur(..., padding='zero'|'replicate'|'reflect', truncate=4.0, ceil=False, radius=None)`** and **`gaussian_kernel(..., ceil=False, radius=None, dtype=torch.float32)`** (`torch_psf/detect.py`)
+   - **Why:** `simcode/channels/front.py`, `simcode/plain/simulate.py`, `simcode/pipeline/spots.py`, and `analysis/plain_smlm/mle_bench.py` each re-implemented separable 1D Gaussian convolution solely for `'replicate'` / `'reflect'` padding or custom kernel radii. Generalizing `torch_psf.detect.blur` with defaults identical to the prior behavior (`padding='zero', truncate=4.0, ceil=False, radius=None`) and float promotion on integer inputs removes all four duplicate implementations cleanly.
+3. **`torch_psf.fit.lm_poisson` shifted-observation consistency** (`torch_psf/fit.py`)
+   - **Why:** `poisson_nll` clamped `(d + var).clamp_min(0)` while `lm_poisson` computed its gradient with unclamped `(d + v)`, creating an inconsistent objective/gradient whenever `d + v < 0`. Clamping `dv = (d + v).clamp_min(0)` in `lm_poisson` makes the gradient match `poisson_nll` exactly.
 
 ---
 
@@ -12,50 +21,47 @@ Note: The `simcode/` package itself funnels PSF calls through [`simcode/psf/__in
 
 ### A. PSF Models & Wrappers
 
-| Location | What it implements | `torch_psf` equivalent | Notes / callers |
-|---|---|---|---|
-| [`analysis/fourpi/mle.py`](analysis/fourpi/mle.py#L15-L84) | `GaussAstig` (pixel-integrated `erf` elliptical Gaussian + analytic Jacobian) and `PSFModel` (`(x, y, z, N, bg)` Jacobian wrapper) | `torch_psf.gaussian` (`AstigmaticGaussianPSF`, `fit_gaussian_free_sigma`) & `torch_psf.fit.model_and_jacobian` | Called by legacy `analysis/fourpi/{process,register,refit,zcal}.py` |
-| [`analysis/fourpi/refit.py`](analysis/fourpi/refit.py#L26-L41) | `LUTPSF` (spline LUT wrapper calling `zpsf.knot_spline`) | `torch_psf.SplinePSF` (`render(pos, grad=True)`) | Legacy (`analysis/baselines/zpsf.py` no longer exists) |
-| [`analysis/fourpi/psffit.py`](analysis/fourpi/psffit.py#L22-L74) | `SumPSF` (1- or 2-arm incoherent `VectorialPSF` sum), `varpro_Nbg`, `nll` | `torch_psf.fit` (`solve_linear`, `poisson_nll`), `torch_psf.estimation.fit_tracks`, `torch_psf.FourPiPSF` | Only called by `analysis/fourpi/run_psf.py` |
-| [`analysis/plain_smlm/insitu.py`](analysis/plain_smlm/insitu.py#L174-L183), [`analysis/plain_smlm/psf_v3.py`](analysis/plain_smlm/psf_v3.py#L635-L643) | `ZShift`, `FixedZ` ad-hoc PSF wrappers | `torch_psf.ZMode` / `fixed=` in `torch_psf.fit` | Plain-SMLM analysis scripts |
+| Location | Status | Cleanup |
+|---|---|---|
+| [`analysis/fourpi/mle.py`](analysis/fourpi/mle.py) | Cleaned | `GaussAstig` delegates 1D pixel-integrated Gaussian math to `torch_psf.gaussian._axis`; `PSFModel` delegates to `torch_psf.fit.model_and_jacobian`; `loglik` and `lm_fit` delegate to `torch_psf.fit.poisson_nll` and `torch_psf.fit.lm_poisson`. |
+| [`analysis/fourpi/refit.py`](analysis/fourpi/refit.py) | Cleaned | Replaced broken `from zpsf import knot_spline` with `simcode.psf.SplinePSF` and `simcode.channels.registration.PolyMap`. |
+| [`analysis/fourpi/psffit.py`](analysis/fourpi/psffit.py) | Cleaned | Delegated `nll` to `simcode.psf.poisson_nll`. (`SumPSF` remains a lightweight 2-arm incoherent diagnostic wrapper over `VectorialPSF`.) |
+| [`analysis/plain_smlm/insitu.py`](analysis/plain_smlm/insitu.py#L174-L183), [`analysis/plain_smlm/psf_v3.py`](analysis/plain_smlm/psf_v3.py#L635-L643) | Kept | Thin 8-line study-specific stage-z adapters (`ZShift`, `FixedZ`). |
 
 ### B. Batched Poisson Levenberg–Marquardt MLE & Fisher / CRLB
 
-| Location | What it implements | `torch_psf` equivalent | Notes |
-|---|---|---|---|
-| [`analysis/fourpi/mle.py`](analysis/fourpi/mle.py#L87-L126) | `loglik`, `lm_fit` (batched sCMOS-shifted Poisson LM + Fisher/CRLB) | `torch_psf.fit` (`poisson_nll`, `lm_poisson`, `localize`, `fisher`, `crlb`) | Legacy 4Pi scripts |
-| [`analysis/fourpi_classical/pixel_lm.py`](analysis/fourpi_classical/pixel_lm.py#L11-L83) | Second independent copy: `loglik`, `lm_poisson`, `lm_poisson_j`, `fisher`, `fisher_j`, `crlb` | `torch_psf.fit` (`lm_poisson`, `fisher`, `crlb`) | Header notes it parallels `torch_psf.fit.lm_poisson` with slightly different damping defaults, kept for classical baseline parity |
+| Location | Status | Cleanup |
+|---|---|---|
+| [`analysis/fourpi/mle.py`](analysis/fourpi/mle.py) | Cleaned | `loglik` and `lm_fit` now delegate to `torch_psf.fit.poisson_nll` and `torch_psf.fit.lm_poisson`. |
+| [`analysis/fourpi_classical/pixel_lm.py`](analysis/fourpi_classical/pixel_lm.py) | Cleaned | `loglik` delegates to `-simcode.psf.poisson_nll`; collapsed duplicated `lm_poisson` / `lm_poisson_j` loops into one `_lm_core` and `fisher` onto `fisher_j`, preserving exact damping/clamping parity for classical paper tables. |
 
-### C. Multi-Channel Polynomial Registration & Warping (4 parallel implementations)
+### C. Multi-Channel Polynomial Registration & Warping
 
-`torch_psf.mapping` already provides `ChannelMap` (differentiable PyTorch polynomial maps `to_ref` / `from_ref`), `match_pairs`, `register_points`, and `channel_rois`.
+| Location | Status | Cleanup |
+|---|---|---|
+| [`simcode/channels/registration.py`](simcode/channels/registration.py) | Cleaned | `PolyMap` and `Norm` now share `_poly_feats` powered by `torch_psf.mapping.feature_powers` and `frame_norm`; added `PolyMap.to_channel_maps(device)`. |
+| [`simcode/simulate/multichannel.py`](simcode/simulate/multichannel.py) | Cleaned | `TorchMap` now wraps `PolyMap.to_channel_maps(dev)` (`torch_psf.mapping.ChannelMap`), removing duplicate PyTorch polynomial feature code. |
+| [`analysis/fourpi/register.py`](analysis/fourpi/register.py), [`analysis/fourpi/reg_npc_shift.py`](analysis/fourpi/reg_npc_shift.py) | Cleaned | Fixed missing `feats` / `PolyMap(..., norm)` using `simcode.channels.registration.Norm` / `pm.norm` and delegated `gauss_fit_rois` to `simcode.psf.fit_gaussian_free_sigma_xy`. |
+| [`analysis/fourpi/quickloc.py`](analysis/fourpi/quickloc.py#L22-L39) | Kept | Lightweight CPU SciPy `map_coordinates` warper used by multiprocessing CPU workers in `analysis/fourpi/process.py` and `zcal.py`. |
 
-- [`simcode/channels/registration.py`](simcode/channels/registration.py#L13-L58) & [`L387-L414`](simcode/channels/registration.py#L387-L414) — `PolyMap`, `Norm`, `coarse_align`, `match_frames`, `wfit` (NumPy polynomial channel registration inside `simcode/`).
-- [`simcode/simulate/multichannel.py`](simcode/simulate/multichannel.py#L68-L94) — `TorchMap` (re-implements `PolyMap`'s inverse polynomial features in PyTorch).
-- [`analysis/fourpi/quickloc.py`](analysis/fourpi/quickloc.py#L22-L39) — `Warp` / `affine_warp` (SciPy `map_coordinates` channel warper; also overlaps with [`simcode/channels/front.py`](simcode/channels/front.py)).
-- [`analysis/fourpi/register.py`](analysis/fourpi/register.py#L26-L103) — legacy `fit_poly` / `gauss_fit_rois` / `bead_register`.
+### D. Separable Gaussian Blur & DoG / Local-Max Spot Detection
 
-### D. Separable Gaussian Blur & DoG / Local-Max Spot Detection (5+ copies)
-
-`torch_psf.detect` already provides `gaussian_kernel`, `blur`, `filter_frames`, and `detect_spots`.
-
-- [`simcode/channels/front.py`](simcode/channels/front.py#L24-L34) — `gauss_kernel`, `blur`, and `ChannelFront.detect` (DoG 1.5/5 + 7x7 `max_pool2d` + MAD).
-- [`simcode/channels/registration.py`](simcode/channels/registration.py#L106-L129) — custom `detect_spots` (calls `torch_psf.detect.filter_frames`, re-implements NMS/isolation to use per-frame MAD instead of per-chunk MAD).
-- [`simcode/pipeline/spots.py`](simcode/pipeline/spots.py#L26-L36) — inline 1D Gaussian blur + temporal median + 7x7 `max_pool2d` + MAD (same pattern as `torch_psf.detect.detect_spots(..., median=True)`).
-- [`simcode/plain/simulate.py`](simcode/plain/simulate.py#L57-L66) — `gauss_blur` (separable replicate-padded Gaussian blur, nearly identical to `channels/front.py:blur` and `torch_psf.detect.blur`).
-- [`analysis/plain_smlm/mle_bench.py`](analysis/plain_smlm/mle_bench.py#L17-L36) — `gauss`, `blur`, `detect` (same DoG 1.5/5 + 7x7 `max_pool2d` + MAD).
-- [`analysis/fourpi/quickloc.py`](analysis/fourpi/quickloc.py#L52-L56) & [`analysis/fourpi/process.py`](analysis/fourpi/process.py) — SciPy/Torch DoG + local-max spot detectors.
-
-### E. Camera / sCMOS Calibration
-
-- [`analysis/fourpi/camera.py`](analysis/fourpi/camera.py) & [`analysis/fourpi/camera_ptc.py`](analysis/fourpi/camera_ptc.py) — legacy 4Pi dark-strip / pattern-matched PTC scripts, overlapping with `torch_psf.camera` (`white_photon_transfer`, `maps_from_movie`, used by [`simcode/pipeline/camera.py`](simcode/pipeline/camera.py) and [`simcode/calibration/camera_maps.py`](simcode/calibration/camera_maps.py)) and [`simcode/calibration/insitu_scmos.py`](simcode/calibration/insitu_scmos.py).
+| Location | Status | Cleanup |
+|---|---|---|
+| [`simcode/channels/registration.py`](simcode/channels/registration.py) | Cleaned | `detect_spots` now delegates directly to `simcode.psf.detect_spots(..., noise='mad_frame')`. |
+| [`simcode/channels/front.py`](simcode/channels/front.py) | Cleaned | `gauss_kernel` and `blur` delegate to `simcode.psf.gaussian_kernel` / `simcode.psf.blur(..., padding='replicate', truncate=3.0, ceil=True)`. |
+| [`simcode/pipeline/spots.py`](simcode/pipeline/spots.py) | Cleaned | Replaced manual Gaussian kernel + `conv2d` with `simcode.psf.blur(d, 1.5, padding='zero', truncate=3.0)`. |
+| [`simcode/plain/simulate.py`](simcode/plain/simulate.py) | Cleaned | `gauss_blur` delegates to `simcode.psf.blur(..., padding='replicate', truncate=3.0, ceil=True)`. |
+| [`analysis/plain_smlm/mle_bench.py`](analysis/plain_smlm/mle_bench.py) | Cleaned | Removed local `gauss` / `blur`; `detect` delegates to `simcode.psf.blur(..., padding='reflect', truncate=3.0, ceil=True)`. |
 
 ---
 
-## 2. Internal Duplication (`simcode/` & `analysis/` duplicating `simcode/` itself)
+## 2. Internal Duplication (`simcode/` & `analysis/`)
 
-- **Simulation utilities:** `lu` and `smooth_field` are copy-pasted nearly verbatim between [`simcode/simulate/acquisition.py`](simcode/simulate/acquisition.py#L86-L96) and [`simcode/plain/simulate.py`](simcode/plain/simulate.py#L40-L55) (and `u` / `lu` are also re-defined as methods in [`simcode/simulate/fourpi_patches.py`](simcode/simulate/fourpi_patches.py) and [`simcode/simulate/multichannel.py`](simcode/simulate/multichannel.py)).
-- **4Pi channel cropping & DCIMG helpers:** [`analysis/fourpi/dc.py`](analysis/fourpi/dc.py) hard-codes `X0`, `CW`, `MIRROR`, and `crops()` on top of `DcimgMovie`, duplicating [`simcode/channels/layout.py`](simcode/channels/layout.py) (`ChannelLayout` / `ChannelReader`) and [`simcode/setups/fourpi.py`](simcode/setups/fourpi.py).
-- **HDF5 localization writing:** [`simcode/pipeline/spots.py`](simcode/pipeline/spots.py#L65-L69) defines a standalone `write_hdf5` alongside [`simcode/dataset.py`](simcode/dataset.py#L187) (`Dataset.save_hdf5`).
-- **4Pi intensity network variants:** [`simcode/intensity_solve/fourpi_emitter_net.py`](simcode/intensity_solve/fourpi_emitter_net.py) holds 5 separate classes (`FourPiResidWLSNet`, `FourPiIntensityUNet_WLS`, `FourPiIntensityUNet`, `FourPi24IntensityUNet`, `FourPi3BasisIntensityUNet`) with substantial repeated patch-prep and readout boilerplate across the 3 WLS-free variants and [`simcode/intensity_solve/emitter_net.py`](simcode/intensity_solve/emitter_net.py) (`IntensityUNet`). Also note [`simcode/experimental/resid_wls.py`](simcode/experimental/resid_wls.py) (`ResidWLSNet`) was moved out of `intensity_solve/` while its 4Pi WLS counterparts remained in `intensity_solve/fourpi_emitter_net.py`.
-- **Axial drift helpers:** [`analysis/fourpi/select_curve_npc.py`](analysis/fourpi/select_curve_npc.py#L109) (`pore_zdrift`) and [`analysis/fourpi/showcase_real_mt.py`](analysis/fourpi/showcase_real_mt.py#L68) (`zdrift_curve`) sit alongside [`simcode/util/drift.py`](simcode/util/drift.py#L91) (`zdrift_struct`).
+| Location | Status | Cleanup |
+|---|---|---|
+| [`simcode/simulate/common.py`](simcode/simulate/common.py), [`acquisition.py`](simcode/simulate/acquisition.py), [`plain/simulate.py`](simcode/plain/simulate.py), [`fourpi_patches.py`](simcode/simulate/fourpi_patches.py), [`multichannel.py`](simcode/simulate/multichannel.py) | Cleaned | Extracted shared `lu`, `smooth_field`, and `sample_kinetics` into `simcode/simulate/common.py`. |
+| [`simcode/intensity_solve/unet_base.py`](simcode/intensity_solve/unet_base.py), [`fourpi_emitter_net.py`](simcode/intensity_solve/fourpi_emitter_net.py) | Cleaned | Moved `_tril` onto `IntensityUNetBase` (removing 4 duplicate copies) and factored shared WLS-free 4Pi U-Net prep/readout helpers (`_prep_4pi_patches`, `_vread_variance`, `_build_4pi_unet_inputs`, `_eval_b3_raw`, `_decode_k_head`), cutting ~150 lines with identical math and checkpoint `state_dict` keys. |
+| [`simcode/intensity_solve/refine_fourpi_real_12f.py`](simcode/intensity_solve/refine_fourpi_real_12f.py#L36) | Fixed | Fixed broken `_ols_slope` import (now imports `ols_slope as _ols_slope` from `simcode.intensity_solve.train_loop`). |
+| [`simcode/pipeline/spots.py`](simcode/pipeline/spots.py#L65-L69) (`write_hdf5`) | Not a duplicate | Writes Picasso-format `/locs` structured arrays, distinct from `Dataset.save_hdf5` (`torch_psf` `/localizations/<field>` format). |
+| [`analysis/fourpi/dc.py`](analysis/fourpi/dc.py) | Already clean | Already delegates to `simcode.io.movie.DcimgMovie`, `simcode.channels.layout.ChannelLayout`, and `simcode.setups.fourpi`. |

@@ -83,17 +83,15 @@ GENERIC = dict(pitch=(1.8, 4.0), pitch_ang=0.03, ang0=(-40.0, 40.0), ang1=(50.0,
                order=(0.4, 0.4, 0.2), depth=(0.5, 1.0), rel=(0.8, 1.25), rel_ang=(0.8, 1.25))
 
 
+from simcode.simulate.common import lu as _lu, smooth_field as _smooth_field
+
+
 def lu(lo, hi, *n):
-    return torch.exp(math.log(lo) + (math.log(hi) - math.log(lo)) * torch.rand(*n, device=dev))
+    return _lu(lo, hi, *n, device=dev)
 
 
 def smooth_field(n, H, W, sig):
-    k = int(3 * sig); o = torch.arange(-k, k + 1, device=dev, dtype=torch.float32)
-    g = torch.exp(-0.5 * (o / sig) ** 2); g = g / g.sum()
-    x = torch.randn(n, 1, H + 2 * k, W + 2 * k, device=dev)
-    x = torch.nn.functional.conv2d(x, g.view(1, 1, 1, -1)); x = torch.nn.functional.conv2d(x, g.view(1, 1, -1, 1))
-    x = x[:, 0]
-    return (x - x.mean((1, 2), keepdim=True)) / x.std((1, 2), keepdim=True).clamp(min=1e-6)
+    return _smooth_field(n, H, W, sig, device=dev)
 
 
 def height_quantiles(c):

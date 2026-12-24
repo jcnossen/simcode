@@ -144,6 +144,13 @@ class IntensityUNetBase(nn.Module):
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
 
+    def _tril(self, dev):
+        c = getattr(self, '_tril_cache', None)
+        if c is None or c[0] != dev:
+            c = (dev, self.tril[0].to(dev), self.tril[1].to(dev))
+            self._tril_cache = c
+        return c[1], c[2]
+
     def _run_unet(self, inp, sc, P):
         """Run padded 2-level U-Net + bottleneck MLP under bf16 autocast -> (hmap, df1, hm).
         Supports channels_last (NHWC) conv execution and optional batch-size bucketing

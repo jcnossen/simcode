@@ -8,7 +8,7 @@ Coordinates: x = column, y = row, pixel centres at integers (as the pipeline and
 Chunks of 600 window starts are the units of simcode.io.work.Units (resumable); merged into a Picasso-style hdf5 'locs'."""
 import os
 import numpy as np, torch, torch.nn.functional as Fn
-from simcode.psf import fit_gaussian_free_sigma
+from simcode.psf import blur as _blur, fit_gaussian_free_sigma
 
 DT = [('frame', 'u4'), ('x', 'f4'), ('y', 'f4'), ('photons', 'f4'), ('bg', 'f4'), ('sx', 'f4'), ('lpx', 'f4'), ('lpy', 'f4'),
       ('chi2', 'f4'), ('snr', 'f4')]
@@ -23,10 +23,9 @@ def find_chunk(reader, c0, c1, gain, offset, nsum=6, thr=5.0, R=11, sigma0=1.3, 
     if nsum > 1:
         cs = torch.cat([torch.zeros_like(ph[:1]), ph.cumsum(0)]); ph = cs[nsum:] - cs[:-nsum]
     if len(ph) == 0: return np.zeros(0, DT)
-    g1 = torch.exp(-torch.arange(-4, 5, device=dev).float() ** 2 / (2 * 1.5 ** 2)); g1 /= g1.sum()
     med = ph[::6].median(0).values
     d = ph - med
-    sm = Fn.conv2d(Fn.conv2d(d[:, None], g1[None, None, :, None], padding=(4, 0)), g1[None, None, None, :], padding=(0, 4))[:, 0]
+    sm = _blur(d, 1.5, padding='zero', truncate=3.0)
     noise = 1.4826 * (sm - sm.median()).abs().median()
     mx = Fn.max_pool2d(sm[:, None], 7, 1, 3)[:, 0]
     pk = (sm == mx) & (sm > thr * noise)

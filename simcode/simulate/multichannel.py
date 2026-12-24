@@ -66,31 +66,41 @@ def fourpi_sf_cells(work):
 
 
 class TorchMap:
-    """the inverse of a registration map (PolyMap) in torch: ch0 crop coords -> channel c crop coords"""
+    """Thin torch wrapper over torch_psf.mapping.ChannelMap built from a PolyMap:
+    __call__(c, x, y): ch0 crop coords -> channel c crop coords (inv);
+    fwd(c, x, y): channel c crop coords -> ch0 crop coords (fwd)."""
     def __init__(self, pm, dev):
         self.order, self.norm = pm.order, pm.norm
-        self.ci = {int(c): torch.tensor(v, device=dev, dtype=torch.float32) for c, v in pm.ci.items()}
-        self.cf = {int(c): torch.tensor(v, device=dev, dtype=torch.float32) for c, v in pm.cf.items()}
+        self.maps = {c: m.requires_grad_(False) for c, m in pm.to_channel_maps(device=dev).items()}
+        self.ci = {c: m.inv.detach().float() for c, m in self.maps.items()}
+        self.cf = {c: m.fwd.float() for c, m in self.maps.items()}
+
+    def _stack_xy(self, x, y):
+        xy = torch.stack([x, y], -1)
+        return xy if xy.is_floating_point() else xy.float()
 
     def feats(self, x, y):
-        cx, cy, sx, sy = self.norm
-        u, v = (x - cx) / sx, (y - cy) / sy
-        if self.order == 2:
-            return torch.stack([torch.ones_like(u), v, v * v, u, u * v, u * u], -1)
-        if self.order == 1:
-            return torch.stack([torch.ones_like(u), v, u], -1)
-        return torch.stack([u ** i * v ** j for i in range(self.order + 1) for j in range(self.order + 1 - i)], -1)
+        m = next(iter(self.maps.values()))
+        xy = self._stack_xy(x, y)
+        nf = m.powers.shape[0]
+        return m._feats(xy.reshape(-1, 2).to(torch.float64)).to(xy.dtype).reshape(*xy.shape[:-1], nf)
 
     def __call__(self, c, x, y):
-        if c == 0: return x, y
-        Fm = self.feats(x, y) @ self.ci[c]
-        return Fm[..., 0], Fm[..., 1]
+        if c == 0:
+            xy = self._stack_xy(x, y)
+            return xy[..., 0], xy[..., 1]
+        out = self.maps[c].from_ref(self._stack_xy(x, y))
+        return out[..., 0], out[..., 1]
 
     def fwd(self, c, x, y):
-        """channel c crop coords -> ch0 crop coords (the forward map of the PolyMap)"""
-        if c == 0: return x, y
-        Fm = self.feats(x, y) @ self.cf[c]
-        return Fm[..., 0], Fm[..., 1]
+        """channel c crop coords -> ch0 crop coords (the forward polynomial of the PolyMap)"""
+        if c == 0:
+            xy = self._stack_xy(x, y)
+            return xy[..., 0], xy[..., 1]
+        m = self.maps[c]
+        xy = self._stack_xy(x, y)
+        out = (m._feats(xy.reshape(-1, 2).to(torch.float64)) @ m.fwd).to(xy.dtype).reshape(xy.shape)
+        return out[..., 0], out[..., 1]
 
 
 def cell_map(spec, dev):
@@ -334,15 +344,8 @@ class MultiChannelAcquisitionSim:
         return out
 
     def kinetics(self, n, p_through):
-        T = self.T
-        t = torch.arange(T, device=self.dev, dtype=torch.float32)
-        mode = self.u(n)
-        ton = torch.where(mode < p_through, torch.full((n,), -10.0, device=self.dev), self.u(n, -1, T))
-        toff = torch.where(mode < p_through, torch.full((n,), 20.0, device=self.dev), self.u(n, 0, T + 1))
-        half = (mode >= p_through) & (mode < p_through + (1 - p_through) / 2)
-        toff = torch.where(half, torch.full((n,), 20.0, device=self.dev), toff)
-        ton = torch.where(mode >= p_through + (1 - p_through) / 2, torch.full((n,), -10.0, device=self.dev), ton)
-        return (torch.minimum(t[None] + 1, toff[:, None]) - torch.maximum(t[None], ton[:, None])).clamp(0, 1)
+        from simcode.simulate.common import sample_kinetics
+        return sample_kinetics(n, self.T, p_through, self.dev, self.g)
 
     def sample(self, B=8, dens=(0.01, 2.0), zr=(-0.4, 0.4), F_med=450.0, F_rng=(60.0, 6000.0), p_through=0.5,
                rn=1.14, offerr=0.2, kind=None, delta_deg=None, ksum=1, F_sd=0.6, bg_rng=(0.5, 2.0), det=True, phase=None,

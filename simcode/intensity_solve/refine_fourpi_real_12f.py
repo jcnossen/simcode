@@ -33,7 +33,8 @@ from simcode.detector.train import torch_backend
 from simcode.intensity_solve import fourpi as J4
 from simcode.intensity_solve import templates as PI
 from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net, save_fourpi_intensity_net
-from simcode.intensity_solve.train_fourpi_emitter import prepare_4pi, prefetch_source, _ols_slope, _target_photons
+from simcode.intensity_solve.train_fourpi_emitter import prepare_4pi, prefetch_source, _target_photons
+from simcode.intensity_solve.train_loop import ols_slope as _ols_slope
 
 
 # ------------------------------------------------------------------------------------------------ differentiable 3D 4Pi IFT solve
