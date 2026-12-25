@@ -10,7 +10,7 @@ the exact 4Pi counterpart of framewise_int.FramewiseIntNet (PSF-free, 3-map deco
    bg_{t,c}/s^2, em_{t,c}/s^2, native splat of other detections, exact native sub-pixel offsets (dxy + doff_c), and in-FOV mask for ALL
    C = 4 channels simultaneously -> 3 dilated convs -> own [n, T, C, K, K] (own_mode 'free': softplus * s^2, masked by valid_c).
    I_{t,c} = sum_{u,v} own_{t,c,u,v} [n, T, C].
-5. Full (T*C) x (T*C) Cholesky L [n, 24, 24] + 3D position coupling Cpl [n, 24, 3] (exact direct_int.nll_int / FourPiSolve interface).
+5. Full (T*C) x (T*C) Cholesky L [n, 24, 24] (exact direct_int.nll_int / FourPiSolve interface).
 """
 import torch
 import torch.nn as nn
@@ -69,7 +69,7 @@ class FramewiseIntNet4Pi(nn.Module):
 
     def __init__(self, T=6, C=4, K=17, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=64, d=3,
                  own_mode='free', A_floor=50., bf16=True, cov_hidden=256, chunk=256, dil=2, per_ch_scale=False,
-                 diag_cov=False, no_coupling=False, red_blocks=0, m_ch=32):
+                 diag_cov=False, red_blocks=0, m_ch=32):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
@@ -85,9 +85,6 @@ class FramewiseIntNet4Pi(nn.Module):
         self.diag_cov = bool(diag_cov)
         if self.diag_cov:
             self.kw['diag_cov'] = True
-        self.no_coupling = bool(no_coupling)
-        if self.no_coupling:
-            self.kw['no_coupling'] = True
         self.red_blocks = int(red_blocks); self.m_ch = int(m_ch)
         if self.red_blocks: self.kw['red_blocks'] = self.red_blocks
         if self.m_ch != 32: self.kw['m_ch'] = self.m_ch
@@ -115,11 +112,10 @@ class FramewiseIntNet4Pi(nn.Module):
         M = self.T * self.C
         self.M = M
         self.n_off = 0 if self.diag_cov else M * (M - 1) // 2
-        self.n_cpl = 0 if self.no_coupling else M * self.d
         self.cov = nn.Sequential(
             nn.Linear(hc + M + 1 + self.d + 1 + 1 + 2, cov_hidden), nn.GELU(),
             nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
-            nn.Linear(cov_hidden, M + self.n_off + self.n_cpl),
+            nn.Linear(cov_hidden, M + self.n_off),
         )
         nn.init.zeros_(self.cov[-1].weight)
         nn.init.zeros_(self.cov[-1].bias)
@@ -206,7 +202,7 @@ class FramewiseIntNet4Pi(nn.Module):
 
     def heads(self, fd, det):
         """det: b [n], ctr [n, C, 2], off [n, C, 2], lsig [n, 3], z [n], p [n], splat [B, C, H, W]
-        -> own [n, T, C, K, K], I [n, T, C], L [n, M, M], Cpl [n, M, d], sig [n, T, C], A [n], valid [n, C, K, K], em_s [n, T, C, K, K]."""
+        -> own [n, T, C, K, K], I [n, T, C], L [n, M, M], sig [n, T, C], A [n], valid [n, C, K, K], em_s [n, T, C, K, K]."""
         T, C, K, M = self.T, self.C, self.K, self.M
         b, ctr, off = det['b'], det['ctr'], det['off']
         n = len(b)
@@ -224,7 +220,7 @@ class FramewiseIntNet4Pi(nn.Module):
         if n == 0:
             z0 = fd['em'].new_zeros(0, T, C, K, K)
             return dict(own=z0, I=fd['em'].new_zeros(0, T, C), L=fd['em'].new_zeros(0, M, M),
-                        Cpl=fd['em'].new_zeros(0, M, self.d), sig=fd['em'].new_zeros(0, T, C),
+                        sig=fd['em'].new_zeros(0, T, C),
                         A=fd['em'].new_zeros(0), valid=torch.zeros(0, C, K, K, dtype=torch.bool, device=dev), em_s=z0)
         ch = torch.arange(C, device=dev)
         bc_all = (b[:, None] * C + ch[None]).reshape(n * C)
@@ -257,9 +253,8 @@ class FramewiseIntNet4Pi(nn.Module):
         feat = torch.cat([pooled, torch.log(If.clamp(min=1.) / A[:, None]), torch.log(A / 100.)[:, None],
                           det['lsig'].float(), z_in, det['p'].float()[:, None], off[:, 0].float()], dim=1)
         qh = self.cov(feat)
-        L, Cpl, sig = decode_cov_head(qh, A, M, self.n_off, self.d, self.tril,
-                                      diag_cov=self.diag_cov, no_coupling=self.no_coupling)
-        return dict(own=own, I=I, L=L, Cpl=Cpl, sig=sig.reshape(n, T, C), A=A, valid=valid_all, em_s=emp)
+        L, sig = decode_cov_head(qh, A, M, self.n_off, self.tril, diag_cov=self.diag_cov)
+        return dict(own=own, I=I, L=L, sig=sig.reshape(n, T, C), A=A, valid=valid_all, em_s=emp)
 
     def forward(self, img, rn2, det, Sf, grids):
         fd = self.field(img, rn2, Sf, grids)
@@ -404,7 +399,7 @@ def hybrid_loss_4pi(fd, ho, v, w, map_norm='sum'):
         loss = loss + wpix * lp
     if len(v['ie']) >= 2:
         zp = DI.prior_z(v['pos_true'], v['pos_det'], v['lsig'])
-        nll, _ = DI.nll_int(o, v['It'], zp)
+        nll, _ = DI.nll_int(o, v['It'])
         nlp = (0.5 * zp ** 2 + v['lsig']).sum(1)
         lj = nll.mean() / M + nlp.mean()
         loss = loss + float(w.get('nll', 1.0)) * lj

@@ -34,14 +34,14 @@ def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch
         return torch.from_numpy(np.asarray(a)).to(dev, dtype=torch.float32, non_blocking=True)
     uw, inv = np.unique(ws, return_inverse=True)
     PW = pattern_frames(pattern, (uw[:, None] + np.arange(T)[None]).reshape(-1), X0, Y0, dev).reshape(len(uw), T, 5)
-    G = {k: tt(R[k][idx_all]) for k in ('I', 'L', 'C', 'x', 'y', 'sx', 'sy', 'x_det', 'y_det')}
+    G = {k: tt(R[k][idx_all]) for k in ('I', 'L', 'x', 'y', 'sx', 'sy', 'x_det', 'y_det')}
     G.update(z_inputs(R, idx_all, tt))
     binv = torch.tensor(inv, device=dev)
     RG = relmap_factors(pattern.get('relmap'), G['x'], G['y'])
     acc = {k: [] for k in ('r', 's_cal', 'kin', 'p', 'q', 'dnll', 'r_map', 'z_hy0', 'sz_cal', 'cov_xz', 'cov_yz', 'z_prior')}
     for c0 in range(0, n, solve_batch):
         sl = slice(c0, c0 + solve_batch)
-        o = dict(I=G['I'][sl], L=G['L'][sl], C=G['C'][sl], x=G['x'][sl] - X0, y=G['y'][sl] - Y0, lsxy=torch.log(torch.stack([G['sx'][sl], G['sy'][sl]], 1)),
+        o = dict(I=G['I'][sl], L=G['L'][sl], x=G['x'][sl] - X0, y=G['y'][sl] - Y0, lsxy=torch.log(torch.stack([G['sx'][sl], G['sy'][sl]], 1)),
                  x_det=G['x_det'][sl] - X0, y_det=G['y_det'][sl] - Y0, z=G['z'][sl], lsz=G['lsz'][sl], bz=G['bz'][sl])
         if RG is not None: o['relg'] = RG[sl]
         so = PS.solve_emitters(o, PW, binv[sl], cal, kin=cal.get('kin', os.environ.get('SIMCODE_SOLVE_KIN', 'average')), compile=compile)

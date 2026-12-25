@@ -7,10 +7,7 @@ parameters of the scene (sc['patt'] of the input window: kx, ky, phase, depth, p
 position_solve.pattern.illum_at: illumination = power (1 + depth cos(kx x + ky y - phase)); tests/test_direct_solve.py checks it
 against the simulator's photons). x0, y0 = the detection network's position.
 
-Covariance given to the solve (cfg solve_cov): 'marginal' (default) = chol(L L^T + Cpl Cpl^T), the intensity error the solve
-actually faces: the solve only sees I (plus a weak anti-hop prior that is NOT the detector likelihood), so conditioning on the
-detector's position error z_p (the coupling Cpl) would need the detector's sigma as the position prior and a joint solve; with the
-weak prior the marginal covariance is the consistent choice. 'conditional' = L alone (ignores the coupling; for comparison).
+Covariance given to the solve: L (full Cholesky factor of intensity covariance).
 
 Loss on the solve: Gaussian NLL of the true position under (xy_solve, cov_xy) [0.5 r^T cov^-1 r + 0.5 log det cov], over the
 matched emitters ON in all T frames of the window (the solve has no kinetics) whose solve did not end at the +-0.65 px box
@@ -39,13 +36,9 @@ def window_on_all(S, sc, gi, thr=0.999):
     return (sc['gt']['onf'][gi][:, S.mid*T:(S.mid + 1)*T] >= thr).all(1)
 
 
-def solve_cov(o, mode='marginal'):
-    """lower Cholesky factor [n, K, K] of the intensity covariance given to the solve"""
-    if mode == 'marginal':
-        return DI.marginal_chol(o)
-    if mode == 'conditional':
-        return o['L']
-    raise ValueError(f"solve_cov {mode!r}: 'marginal' or 'conditional'")
+def solve_cov(o, mode=None):
+    """Lower Cholesky factor [n, K, K] of the intensity covariance given to the solve."""
+    return o['L']
 
 
 def run_solve(o, v, cov='marginal', prior_sig=0.45, n_iters=4, cmult=0.0):

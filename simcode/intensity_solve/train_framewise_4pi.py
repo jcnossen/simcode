@@ -3,7 +3,7 @@ in the unified intensity trainer (train_loop.run_intensity_training; single GPU 
 
 Mirrors train_framewise.py (TIRF-SIM) identically:
   - Unbiased 3-map loss (observed 3x3-smoothed pixel_var, pix=0, matched-only own with map_norm='sum', matched-only oth, fp=0)
-  - Full 24x24 Cholesky + 24x3 position-coupling Gaussian NLL (direct_int.nll_int)
+  - Full 24x24 Cholesky Gaussian NLL (direct_int.nll_int)
   - Scheduled slow per-bin fraction-slope controller with safety freeze and persisted pre_rms / ctl_frozen buffers
   - Validation splits (isolated nn>6 px / crowded nn<=6 px) plus separate SIM-frame and 4Pi-channel slope diagnostics.
 """
@@ -73,7 +73,6 @@ def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
     from simcode.position_solve.fourpi_diff import solve_flat_diff
     I = o['I'][sel].float()[..., None]                                                    # [m, T, 4, 1]
     Lb = o['L'][sel].float()                                                              # [m, 24, 24]
-    Cpl = o['Cpl'][sel].float()                                                           # [m, 24, 3]
     dxy = v['dxy'][sel].float()
     z = v['pos_det'][sel, 2].float()
     ls = v['lsig'][sel].float()
@@ -93,7 +92,7 @@ def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
         z3 = I.new_zeros((0, 3))
         return dict(th=z3, sig=z3)
     if len(sv_bank) == 1:
-        oi = dict(Y=I, Lb=Lb, C=Cpl, dxy=dxy, z=z, ls=ls, k2=k2, delta=delta)
+        oi = dict(Y=I, Lb=Lb, dxy=dxy, z=z, ls=ls, k2=k2, delta=delta)
         sv = sv_bank[0]
         if getattr(sv, 'tabs_bank', None) is not None:
             oi['lut_i'] = lut_i.clamp(0, int(sv._tabs_bank_npsf) - 1)
@@ -106,7 +105,7 @@ def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
     uniq = torch.unique(lut_i).tolist()
     for li in uniq:
         idx = torch.nonzero(lut_i == int(li), as_tuple=False).reshape(-1)
-        oi = dict(Y=I[idx], Lb=Lb[idx], C=Cpl[idx], dxy=dxy[idx], z=z[idx], ls=ls[idx],
+        oi = dict(Y=I[idx], Lb=Lb[idx], dxy=dxy[idx], z=z[idx], ls=ls[idx],
                   k2=k2[idx], delta=delta[idx])
         sv = sv_bank[min(int(li), len(sv_bank) - 1)]
         if diff:
@@ -289,7 +288,7 @@ class Framewise4PiTask:
                               / max(float(vm.sum()) * T, 1.)))
             o = F4.matched_outputs_4pi(ho, v)
             n = len(ie)
-            z = DI.forward_subst(DI.marginal_chol(o), (v['It'] - o['I']).reshape(n, -1))
+            z = DI.forward_subst(o['L'], (v['It'] - o['I']).reshape(n, -1))
             L_m = o['L'].float()
             ev = torch.linalg.eigvalsh(L_m @ L_m.transpose(-1, -2)).clamp(min=1e-6).sqrt()
             c = lambda t: t.float().cpu().numpy()

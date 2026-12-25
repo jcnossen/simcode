@@ -12,9 +12,9 @@ detector's per-frame features.
    bg_t / s^2, em_t / s^2, offset maps to the detection, splat of the other detections, in-FOV mask -> own signal map of frame t:
      own_mode 'gate': own = em x sigmoid(head); 'free': own = softplus(head) x s^2 (others = max(em - own, 0) in the loss)
    I_t = sum over the support of own_t.
-5. Covariance + position coupling: as hybrid_int (L = A diag(D)(1 + N), Cpl; direct_int.nll_int / marginal_chol / position solve).
+5. Covariance: as hybrid_int (L = A diag(D)(1 + N); direct_int.nll_int / position solve).
 
-Outputs and loss: the hybrid_int interfaces (fd = bg, em, s; ho = own, I, L, Cpl, sig, A, valid, em_s): hybrid_int.hybrid_loss applies.
+Outputs and loss: the hybrid_int interfaces (fd = bg, em, s; ho = own, I, L, sig, A, valid, em_s): hybrid_int.hybrid_loss applies.
 """
 import torch
 import torch.nn as nn
@@ -44,7 +44,7 @@ class FramewiseIntNet(nn.Module):
     arch = 'framewise_int'
 
     def __init__(self, T=6, K=41, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=32, d=2, own_mode='free', A_floor=50., bf16=True,
-                 cov_hidden=128, chunk=256, dil=1, diag_cov=False, no_coupling=False, red_blocks=0, m_ch=32):
+                 cov_hidden=128, chunk=256, dil=1, diag_cov=False, red_blocks=0, m_ch=32):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
@@ -52,7 +52,7 @@ class FramewiseIntNet(nn.Module):
         self.T, self.K, self.cs, self.cf, self.hc, self.d, self.own_mode, self.A_floor, self.bf16 = \
             int(T), int(K), int(cs), int(cf), int(hc), int(d), own_mode, float(A_floor), bool(bf16)
         self.kw = dict(T=T, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d, own_mode=own_mode, A_floor=A_floor, bf16=bf16,
-                       cov_hidden=cov_hidden, chunk=chunk, dil=dil, diag_cov=bool(diag_cov), no_coupling=bool(no_coupling))
+                       cov_hidden=cov_hidden, chunk=chunk, dil=dil, diag_cov=bool(diag_cov))
         self.red_blocks = int(red_blocks); self.m_ch = int(m_ch)
         if self.red_blocks: self.kw['red_blocks'] = self.red_blocks
         if self.m_ch != 32: self.kw['m_ch'] = self.m_ch
@@ -75,11 +75,9 @@ class FramewiseIntNet(nn.Module):
             with torch.no_grad():
                 self.h3.bias.fill_(-4.0)
         self.diag_cov = bool(diag_cov)
-        self.no_coupling = bool(no_coupling)
         self.n_off = 0 if self.diag_cov else T*(T - 1)//2
-        self.n_cpl = 0 if self.no_coupling else T*d
         self.cov = nn.Sequential(nn.Linear(hc + T + 1 + d + 1 + 2, cov_hidden), nn.GELU(), nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
-                                 nn.Linear(cov_hidden, T + self.n_off + self.n_cpl))
+                                 nn.Linear(cov_hidden, T + self.n_off))
         nn.init.zeros_(self.cov[-1].weight); nn.init.zeros_(self.cov[-1].bias)
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
         nb = len(DI.SLOPE_BINS)
@@ -141,7 +139,7 @@ class FramewiseIntNet(nn.Module):
         return q, pooled
 
     def heads(self, fd, det):
-        """per detection (det: b, ctr [n, 2], off [n, 2], lsig, p, splat [B, H, W]) -> own [n, T, K, K], I [n, T, 1], L, Cpl, sig, A, valid, em_s"""
+        """per detection (det: b, ctr [n, 2], off [n, 2], lsig, p, splat [B, H, W]) -> own [n, T, K, K], I [n, T, 1], L, sig, A, valid, em_s"""
         T, K = self.T, self.K
         b, ctr, off = det['b'], det['ctr'][:, None], det['off']
         n = len(b)
@@ -171,9 +169,8 @@ class FramewiseIntNet(nn.Module):
         feat = torch.cat([pooled, torch.log(I.detach().clamp(min=1.)/A[:, None]), torch.log(A/100.)[:, None], det['lsig'].float(),
                           det['p'].float()[:, None], off.float()], 1)
         qh = self.cov(feat)
-        L, Cpl, sig = decode_cov_head(qh, A, T, self.n_off, self.d, self.tril,
-                                      diag_cov=self.diag_cov, no_coupling=self.no_coupling)
-        return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid, em_s=emp)
+        L, sig = decode_cov_head(qh, A, T, self.n_off, self.tril, diag_cov=self.diag_cov)
+        return dict(own=own, I=I[:, :, None], L=L, sig=sig[:, :, None], A=A, valid=valid, em_s=emp)
 
     def forward(self, frames, rn2, det, Sf):
         fd = self.field(frames, rn2, Sf)

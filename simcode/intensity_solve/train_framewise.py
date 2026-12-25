@@ -259,14 +259,13 @@ class FramewiseIntensityTask(HybridIntensityTask):
             sel = slice(None)
         I = o['I'][sel, :, 0].float()
         L = o['L'][sel].float()
-        Cpl = o['Cpl'][sel].float()
         pos_det = v['pos_det'][sel].float()
         lsig = v['lsig'][sel].float()
         pt = v['pt'][sel].float()
         xyt = v['pos_true'][sel, :2].float()
         cal = dict(EP.DEFAULT_CAL, cmult=float(cfg.get('solve_cmult', 0.15)))
         so = WD.solve_emitters_diff(
-            dict(I=I, L=L, C=Cpl, x=pos_det[:, 0], y=pos_det[:, 1], lsxy=lsig),
+            dict(I=I, L=L, x=pos_det[:, 0], y=pos_det[:, 1], lsxy=lsig),
             pt, torch.arange(len(I), device=I.device), cal,
             kin=cfg.get('solve_kin', 'average'), polish=int(cfg.get('solve_polish', 3)),
         )
@@ -303,7 +302,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
             mp['own'].append(((((ho['own'][ie] - v['own_t'][ie])**2/vs.clamp(min=1.))*vm).sum().item()/max(float(vm.sum())*6, 1.)))
             o = HI.matched_outputs(ho, v)
             n = len(ie)
-            z = DI.forward_subst(DI.marginal_chol(o), (v['It'] - o['I']).reshape(n, -1))
+            z = DI.forward_subst(o['L'], (v['It'] - o['I']).reshape(n, -1))
             c = lambda t: t.float().cpu().numpy()
             rec = dict(E=c(o['I']), Tt=c(v['It']), SIG=c(o['sig']), ZM=c((z**2).sum(1)), NI=c(v['Ni']), ANG=c(v['ang']),
                        PHI=(v['pt'][..., 0]*v['pos_true'][:, None, 0] + v['pt'][..., 1]*v['pos_true'][:, None, 1] - v['pt'][..., 2]).double().cpu().numpy())
@@ -312,7 +311,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
             if self.val_solve:
                 from . import eval_position as EP
                 cal_p = dict(EP.DEFAULT_CAL, cmult=float(self.cfg.get('solve_cmult', 0.15)))
-                os_ = EP.solve_input(o['I'][:, :, 0], o['L'], o['Cpl'], v['pos_det'], v['lsig'])
+                os_ = EP.solve_input(o['I'][:, :, 0], o['L'], v['pos_det'], v['lsig'])
                 so = EP.production_solve(os_, v['pt'], cal_p)
                 rec.update(POS_R=c(so['r']), POS_S=c(so['s_cal']), POS_XYT=c(v['pos_true'][:, :2]),
                            POS_PT=c(v['pt']), POS_ON=c(v['cats']['on_all']) if 'cats' in v else np.ones(n, np.float32))

@@ -113,10 +113,7 @@ class SimWindow:
                     sc = self._batch(self.batch)
                 yield sc
 
-    def mixed_scene(self, groups):
-        raise ValueError('SimWindow: mix_presets > 1 is removed; every FOV already draws its own wide variation (use mix_presets=1)')
-
-    def training_scenes(self, n, start=0, mix=1):
+    def training_scenes(self, n, start=0):
         """Each absolute update owns its CPU/CUDA stream, including stochastic target construction.
         A saved step is sufficient to resume. Validation length and logging cannot advance the next step.
         """
@@ -125,7 +122,7 @@ class SimWindow:
                 # Odd stride permutes 64-bit seeds. The low 32 bits also vary for CUDA.
                 torch.manual_seed((self.seed + 0x517cc1b7 + step * 0x9e3779b1) % (1 << 63))
                 with torch.no_grad():
-                    scene = self._batch(self.batch) if mix == 1 else self.mixed_scene(mix)
+                    scene = self._batch(self.batch)
                 yield scene
 
     def labels(self, scene, start=0):

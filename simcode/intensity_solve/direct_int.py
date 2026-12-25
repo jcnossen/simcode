@@ -20,14 +20,12 @@ Outputs (zero-initialised heads: step 0 = I_tc = A, bg = b0, diagonal covariance
   I[t, c]  = A (1 + u[t, c])                                    (photoelectrons per frame and channel, 'detected' units)
   bg[t, c] = b0 + sqrt(max(b0, 0) + rn2) v[t, c]                (photoelectrons / px / frame at the emitter), with a DIAGONAL sd
   sd_bg    = sqrt(max(b0, 0) + rn2) exp(s - 2)
-  L        Cholesky of the intensity covariance given the position error, K = T C: cov 'full' (default): L = A diag(D) (1 + N),
+  L        Cholesky of the intensity covariance, K = T C: cov 'full' (default): L = A diag(D) (1 + N),
            D = exp(clamp(q_d - 1.5, -7, 3)), N strictly lower (K (K - 1) / 2 outputs); cov 'lowrank': S = A^2 (diag(D^2) + V V^T),
            V [K, rank], L = chol(S).
-  Cpl      coupling block [K, d] between the detection network's standardised position error z_p = (pos_true - pos_det) / sigma_det
-           and the intensities (as PatchIntNet joint=True): I_true = I + Cpl z_p + L e; Cpl = A q_c, zero-initialised.
-  sig      marginal sds of I: sqrt(diag(L L^T + Cpl Cpl^T)).
-Loss (dint_loss): joint Gaussian NLL of (position error, intensities) = nll(I | z_p) / K + the prior's NLL (constant in the network,
-as pint_loss) + w_bg x the Gaussian NLL of the true background per (t, c) (diagonal), mean over the matched detections.
+  sig      marginal sds of I: sqrt(diag(L L^T)).
+Loss (dint_loss): Gaussian NLL of the intensities = nll(I) / K + w_bg x the Gaussian NLL of the true background per (t, c)
+(diagonal), mean over the matched detections.
 The constant of the intensity NLL is pint's (- K / 2 log(mean_tc max(I_true, 0) + 30)): only a reporting offset.
 """
 import math
@@ -137,7 +135,7 @@ class DirectIntNet(nn.Module):
         K = self.K
         self.n_off = K*(K - 1)//2 if cov == 'full' else K*self.rank
         self.pool = nn.Sequential(nn.Linear(dm, dm), nn.GELU())
-        self.head = nn.Linear(dm, K + self.n_off + K*self.d)   # log D | off-diagonal (or V) | Cpl
+        self.head = nn.Linear(dm, K + self.n_off)              # log D | off-diagonal (or V)
         for m in (self.tok, self.head):
             nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
         self.register_buffer('tril', torch.tril_indices(K, K, -1), persistent=False)
@@ -183,9 +181,8 @@ class DirectIntNet(nn.Module):
             V = qh[:, K:K + self.n_off].reshape(n, K, self.rank)
             S = torch.diag_embed(Dg**2) + V@V.transpose(1, 2)
             L = Af*torch.linalg.cholesky(S)
-        Cpl = Af*qh[:, K + self.n_off:].reshape(n, K, self.d)
-        sig = torch.sqrt((L*L).sum(-1) + (Cpl*Cpl).sum(-1)).reshape(n, T, C)
-        return dict(I=I, bg=bg, sd_bg=sd_bg, L=L, Cpl=Cpl, sig=sig, A=A, b0=b0, sbg=sbg)
+        sig = torch.sqrt((L*L).sum(-1)).reshape(n, T, C)
+        return dict(I=I, bg=bg, sd_bg=sd_bg, L=L, sig=sig, A=A, b0=b0, sbg=sbg)
 
 
 # ------------------------------------------------------------------------------------------------ loss
@@ -200,19 +197,14 @@ def prior_z(pos_true, pos_det, lsig):
     return (pos_true - pos_det)/lsig.exp()
 
 
-def nll_int(o, It, zp):
-    """intensity NLL given the position error (joint conditional part) [n] and the whitened residual [n, K]"""
+def nll_int(o, It):
+    """Gaussian intensity NLL [n] and whitened residual [n, K] under Cholesky factor L."""
     n, K = It.shape[0], o['L'].shape[1]
-    r = (It - o['I']).reshape(n, K) - (o['Cpl']*zp[:, None, :]).sum(-1)
+    r = (It - o['I']).reshape(n, K)
     z = forward_subst(o['L'], r)
     nll = (0.5*(z**2).sum(1) + torch.log(o['L'].diagonal(dim1=1, dim2=2).abs().clamp(min=1e-6)).sum(1)
            - 0.5*K*torch.log(It.reshape(n, K).clamp(min=0).mean(1) + 30.))
     return nll, z
-
-
-def marginal_chol(o):
-    S = o['L']@o['L'].transpose(1, 2) + o['Cpl']@o['Cpl'].transpose(1, 2)
-    return torch.linalg.cholesky(S + 1e-6*torch.eye(S.shape[-1], device=S.device)*S.diagonal(dim1=1, dim2=2).mean(1)[:, None, None])
 
 
 def nll_bg(o, bgt):
@@ -226,14 +218,14 @@ def dint_loss(o, It, bgt, pos, w_bg=1.0, red=None):
     pos = (pos_true [n, d], pos_det [n, d], lsig [n, d]). red: ddp.Reducer (means over the emitters of all ranks) -> loss, parts"""
     K = o['L'].shape[1]
     zp = prior_z(*pos)
-    nll, _ = nll_int(o, It, zp)
+    nll, _ = nll_int(o, It)
     nlp = (0.5*zp**2 + pos[2]).sum(1)
     lb = nll_bg(o, bgt).mean((1, 2))
     mean = red.mean if red is not None else (lambda x: x.mean())
     m, mp, mb = mean(nll), mean(nlp), mean(lb)
     loss = m/K + mp + w_bg*mb
     return loss, dict(nll=float(m.detach()), nll_p=float(mp.detach()), nll_bg=float(mb.detach()),
-                      C_rel=float((o['Cpl'].detach()/o['A'][:, None, None]).pow(2).mean().sqrt()), zp_rms=float(zp.detach().pow(2).mean().sqrt()))
+                      zp_rms=float(zp.detach().pow(2).mean().sqrt()))
 
 
 SLOPE_BINS = (150., 400., 700., 1000., 1500.)

@@ -32,11 +32,6 @@ def prior_whitener(sp):
     return sp
 
 
-def prior_terms(delta, Cj, prior):
-    """Whiten the lateral residual and differentiate the conditional intensity shift."""
-    return delta / prior, Cj / prior[:, None, :]
-
-
 # ------------------------------------------------------------------------------------------------ model evaluation
 def _model(p, ptr, kin, Tn):
     """p [M,6] (x, y, B, B, t_on, t_off) -> mu [M,T], Jm [M,T,K] (K = 3 or 5 free columns)."""
@@ -50,13 +45,11 @@ def _model(p, ptr, kin, Tn):
     return mu, torch.stack(cols, -1)
 
 
-def _eval(p, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, cmult, kin, Tn):
+def _eval(p, ptr, Ir, r0r, spr, Lfix, Sigr, ld0, cmult, kin, Tn):
     """Residual, Jacobian, prior residual, and cost at p."""
     mu, Jm = _model(p, ptr, kin, Tn)
-    rp, derivative = prior_terms(p[:, :2] - r0r, Cr, spr)
-    Ie = Ir + (Cr * rp[:, None, :]).sum(-1)
-    Jm = torch.cat([Jm[..., :2] - derivative, Jm[..., 2:]], -1)
-    rhs = torch.cat([(Ie - mu)[..., None], Jm], -1)                          # [M,T,1+K]
+    rp = (p[:, :2] - r0r) / spr
+    rhs = torch.cat([(Ir - mu)[..., None], Jm], -1)                          # [M,T,1+K]
     ldx = 0.0
     if cmult > 0:
         mup = mu.clamp(min=0)
@@ -88,7 +81,7 @@ def _clamp(p, lo_xy, hi_xy, Tn):
     return torch.cat([x, B, B, t_on[:, None], t_off[:, None]], 1)
 
 
-def _lm_step(p, rI, JI, rp, cost, lam, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, lo_xy, hi_xy,
+def _lm_step(p, rI, JI, rp, cost, lam, ptr, Ir, r0r, spr, Lfix, Sigr, ld0, lo_xy, hi_xy,
              cmult: float, kin: bool, Tn: int):
     """One LM iteration (accept if cost decreases; lam / 3 or x 4)."""
     Hm, gr = _normal(JI, rI, rp, spr)
@@ -97,7 +90,7 @@ def _lm_step(p, rI, JI, rp, cost, lam, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, l
     z = torch.zeros_like(dpf[:, :1])
     dp = torch.cat([dpf[:, :3], z, dpf[:, 3:]] if kin else [dpf, z, z, z], 1)
     pn = _clamp(p + dp, lo_xy, hi_xy, Tn)
-    rIn, JIn, rpn, cn = _eval(pn, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, cmult, kin, Tn)
+    rIn, JIn, rpn, cn = _eval(pn, ptr, Ir, r0r, spr, Lfix, Sigr, ld0, cmult, kin, Tn)
     acc = cn < cost
     p = torch.where(acc[:, None], pn, p); rI = torch.where(acc[:, None], rIn, rI)
     JI = torch.where(acc[:, None, None], JIn, JI); rp = torch.where(acc[:, None], rpn, rp)
@@ -115,7 +108,7 @@ def _get_step(compile_mode):
 
 
 # ------------------------------------------------------------------------------------------------ multi-start LM solve
-def pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, box=0.75,
+def pattern_solve_all(I, Sig, r0, sp, pt, dr, kinetics=True, iters=30, box=0.75,
                       kin_starts=((0.0, 0.0), (-0.6, 0.6), None), cmult=0.0, compile='off'):
     """Multi-start intensity-domain LM solve for arbitrary T = I.shape[1] frames per window."""
     n, Tn = I.shape; dev = I.device
@@ -131,7 +124,7 @@ def pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, box=0
     ri = rows // ns; hk = rows % ns; hi_ = hk // nk; kidx = hk % nk
     M = len(rows)
     st = (r0[:, None] + dr)[ri, hi_]
-    Ir, r0r, spr, ptr, Cr = I[ri], r0[ri], prior_whitener(sp)[ri], pt[ri], Cj[ri]
+    Ir, r0r, spr, ptr = I[ri], r0[ri], prior_whitener(sp)[ri], pt[ri]
     if cmult > 0:
         Sigr = Sig[ri]; ld0 = (2 * torch.log(Lc.diagonal(dim1=1, dim2=2).clamp(min=1e-12)).sum(1))[ri]; Lfix = None
     else:
@@ -153,9 +146,9 @@ def pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, box=0
     lo_xy, hi_xy = st - box, st + box
     kin = bool(kinetics)
     p = _clamp(p, lo_xy, hi_xy, Tn); lam = torch.full((M,), 1e-2, device=dev)
-    rI, JI, rp, cost = _eval(p, ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, cmult, kin, Tn)
+    rI, JI, rp, cost = _eval(p, ptr, Ir, r0r, spr, Lfix, Sigr, ld0, cmult, kin, Tn)
     step_fn = _get_step(compile)
-    cc = [ptr, Ir, r0r, spr, Cr, Lfix, Sigr, ld0, lo_xy, hi_xy]
+    cc = [ptr, Ir, r0r, spr, Lfix, Sigr, ld0, lo_xy, hi_xy]
     for _ in range(iters):
         p, rI, JI, rp, cost, lam = step_fn(p, rI, JI, rp, cost, lam, *cc, cmult, kin, Tn)
     chi2 = (rI ** 2).sum(1) + (rp ** 2).sum(1)
@@ -262,13 +255,13 @@ def kin_models(kin, o0, o1, T=6):
 
 
 @torch.no_grad()
-def fringe_posterior(I, Sig, r0, sp, pt, bases, Cj, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
+def fringe_posterior(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
                      compile='off'):
     """Posterior over fringe starts and kinetic / non-kinetic models."""
     dr = start_offsets(pt, r0, bases, nf)
     kw = dict(iters=iters, box=box, cmult=cmult, compile=compile)
-    o0 = pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=False, **kw) if kin != 'kinetic' else None
-    o1 = pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, **kw) if kin != 'none' else None
+    o0 = pattern_solve_all(I, Sig, r0, sp, pt, dr, kinetics=False, **kw) if kin != 'kinetic' else None
+    o1 = pattern_solve_all(I, Sig, r0, sp, pt, dr, kinetics=True, **kw) if kin != 'none' else None
     return model_average(kin_models(kin, o0, o1, T=I.shape[1]), temp=temp, dedup=dedup)
 
 
@@ -299,17 +292,16 @@ def brightness_noise(cal):
 
 
 def solve_inputs(o, cal, mm=_mm):
-    """Unpack front-end outputs + calibration -> (I [n,T], Sig [n,T,T], r0 [n,2], sp [n,2], ph [n], Cj [n,T,2])."""
+    """Unpack front-end outputs + calibration -> (I [n,T], Sig [n,T,T], r0 [n,2], sp [n,2], ph [n])."""
     I = o['I'].float(); L = o['L'].float()
     ph = I.sum(1)
     Sig = mm(L, L.transpose(1, 2)) + 1e-3 * torch.eye(I.shape[1], device=I.device)
     r0 = torch.stack([o['x'], o['y']], 1).float() - torch.tensor(cal['prior_off'], device=I.device, dtype=torch.float32)[None]
     sp = o['lsxy'].float().exp()
-    Cj = o['C'].float()
     a = float(cal.get(CS_KEY, 1.0))
     if a != 1.0:
-        Sig = (a * a) * Sig; Cj = a * Cj
-    return I, Sig, r0, sp, ph, Cj
+        Sig = (a * a) * Sig
+    return I, Sig, r0, sp, ph
 
 
 def finish(s, I, Sig, r0, sp):
@@ -323,9 +315,9 @@ def finish(s, I, Sig, r0, sp):
 
 @torch.no_grad()
 def solve_emitters(o, pt_win, b, cal, nf=1, kin='average', **opts):
-    """Explicit widefield SIMFLUX position solve on front-end outputs (I, L, C, x, y, lsxy, optional relg)."""
-    I, Sig, r0, sp, ph, Cj = solve_inputs(o, cal, mm=_mm)
-    s = fringe_posterior(I, Sig, r0, sp, C.scale_rel(pt_win[b], o.get('relg')), [r0], Cj, nf=nf, box=cal['box'], kin=kin,
+    """Explicit widefield SIMFLUX position solve on front-end outputs (I, L, x, y, lsxy, optional relg)."""
+    I, Sig, r0, sp, ph = solve_inputs(o, cal, mm=_mm)
+    s = fringe_posterior(I, Sig, r0, sp, C.scale_rel(pt_win[b], o.get('relg')), [r0], nf=nf, box=cal['box'], kin=kin,
                          temp=cal['mix_T'], cmult=brightness_noise(cal), **opts)
     return finish(s, I, Sig, r0, sp)
 

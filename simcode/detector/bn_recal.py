@@ -1,24 +1,16 @@
-"""BatchNorm recalibration of a trained detection network (V1Net, network A): fresh running statistics at FIXED weights.
+"""BatchNorm recalibration of a trained detection network (DetectorNet): fresh running statistics at FIXED weights.
 
-python -m simcode.v1net.bn_recal --src RUN/v1net.pt --out NEW_FOLDER [--n_scenes 256 --mix 4 --seed 91170001]
-
-Why (review 2026-11-26, section 1): the U-Nets use ordinary BatchNorm2d (momentum 0.1, half-life ~6.6 updates), so the running
-mean / variance stored with a checkpoint describe the last few training batches; every training batch has ONE preset, background
-mode and modulation-depth draw (simulate/batches.TrainingBatches), so a short run of unusual batches leaves moments that fit neither
-preset (base_v5 final: window angle-ratio rms 0.098 vs 0.024 at 100k / 110k, with the same weights family).
+python -m simcode.detector.bn_recal --src RUN/detector.pt --out NEW_FOLDER [--n_scenes 256 --seed 91170001]
 
 Procedure: every BatchNorm layer: reset_running_stats(), momentum = None (cumulative average: every calibration forward has the same
 weight), train mode for the BN layers only, no gradients; forward n_scenes fresh scene batches of the model's OWN training recipe
-(its config.resolved.json: live args, size, halo, label_min, photon_label, batch; inputs = the centre window's 6
-raw frames) drawn with a FIXED seed disjoint from the training stream (seed + 1000 x step) and validation (seed + 7) seeds; `mix` scene
-batches are concatenated into one forward batch, so that a batch normalises over several preset / background-mode / depth draws (the
-between-draw variance enters the running variance). Then eval mode, momentum restored, state_dict exported to <out>/v1net.pt; the
-weights are not changed (checked). <out>/v1net.json = the source's v1net.json + 'bn_recal' (source checkpoint path and sha256, seed,
-n_scenes, batch, mix, the preset counts of the calibration scenes, the BN layer count, date); config.resolved.json is copied (the
-recipe the weights were trained with).
+(its config.resolved.json: live args, size, halo, label_min, photon_label, batch) drawn with a FIXED seed disjoint from the training
+stream (seed + 1000 x step) and validation (seed + 7) seeds. Then eval mode, momentum restored, state_dict exported to
+<out>/detector.pt; the weights are not changed (checked). <out>/detector.json = the source's detector.json + 'bn_recal';
+config.resolved.json is copied.
 
-Only stage 'base' models (the stages int / p2 / p2det were removed, docs/DESIGN_HISTORY.md).
-4Pi detection networks (live args with scene 'fourpi'): the scenes of simcode.v1net.sim4pi.Sim4Pi6 (2026-11-27).
+Only stage 'base' models are supported.
+4Pi detection networks (live args with scene 'fourpi'): the scenes of simcode.detector.sim4pi.Sim4Pi.
 """
 import argparse
 import copy
@@ -68,19 +60,11 @@ def sha256(path):
     return h.hexdigest()
 
 
-def calib_batches(S, n_scenes, seed, mix, dev, presets, use_rn=False):
-    """frames (or (frames, rn2)) of n_scenes fresh scene batches (fixed seed), `mix` scene batches per forward batch"""
-    buf_f, buf_r = [], []
+def calib_batches(S, n_scenes, seed, dev, use_rn=False):
+    """Frames (or (frames, rn2)) of n_scenes fresh scene batches (fixed seed)."""
     for sc in S.scenes(n_scenes, seed=seed):
-        presets[str(sc.get('preset', '?'))] = presets.get(str(sc.get('preset', '?')), 0) + 1
-        buf_f.append(S.window_frames(sc).to(dev))
-        if use_rn:
-            buf_r.append(S.window_rn2(sc).to(dev))
-        if len(buf_f) == mix:
-            yield (torch.cat(buf_f), torch.cat(buf_r)) if use_rn else torch.cat(buf_f)
-            buf_f, buf_r = [], []
-    if buf_f:
-        yield (torch.cat(buf_f), torch.cat(buf_r)) if use_rn else torch.cat(buf_f)
+        f = S.window_frames(sc).to(dev)
+        yield (f, S.window_rn2(sc).to(dev)) if use_rn else f
 
 
 def main(argv=None):
@@ -89,7 +73,6 @@ def main(argv=None):
                     'config.resolved.json are read from its folder')
     ap.add_argument('--out', type=Path, required=True, help='new model folder (must not hold existing weights)')
     ap.add_argument('--n_scenes', type=int, default=256, help='calibration scene batches (x the recipe batch windows)')
-    ap.add_argument('--mix', type=int, default=4, help='scene batches concatenated into one forward batch')
     ap.add_argument('--seed', type=int, default=DEFAULT_SEED)
     ap.add_argument('--config', type=Path, help='training config (default: config.resolved.json next to --src)')
     a = ap.parse_args(argv)
@@ -116,8 +99,7 @@ def main(argv=None):
     from .train import make_sim
     S = make_sim(dict(cfg, size=cfg.get('size', 40), halo=cfg.get('halo', 0), label_min=cfg.get('label_min'),
                       photon_label=cfg.get('photon_label', 'model')), a.seed, cfg.get('batch', 16))
-    presets = {}
-    net, nf = recalibrate(net, calib_batches(S, a.n_scenes, a.seed, a.mix, dev, presets, use_rn=bool(getattr(net, 'use_rn', False))))
+    net, nf = recalibrate(net, calib_batches(S, a.n_scenes, a.seed, dev, use_rn=bool(getattr(net, 'use_rn', False))))
     sd = net.state_dict()
     bufs = {n for n, _ in net.named_buffers()}
     for k, v in ref.items():
@@ -127,7 +109,7 @@ def main(argv=None):
     torch.save(sd, out_pt)
     shutil.copy(cfgp, a.out/'config.resolved.json')
     meta = dict(meta, bn_recal=dict(source=str(src), source_sha256=sha256(src), seed=a.seed, n_scenes=a.n_scenes, batch=S.batch,
-                                    mix=a.mix, forwards=nf, windows=a.n_scenes*S.batch, presets=presets, bn_layers=len(bn_layers(net)),
+                                    forwards=nf, windows=a.n_scenes*S.batch, bn_layers=len(bn_layers(net)),
                                     momentum='None (cumulative average)', tf32=False, date=datetime.date.today().isoformat(),
                                     tool='simcode.detector.bn_recal'))
     (a.out / META_JSON).write_text(json.dumps(meta, indent=1))

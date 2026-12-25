@@ -242,8 +242,8 @@ def test_widefield_front_framewise_int(tmp_path):
              sx=torch.tensor([0.1, 0.12]), sy=torch.tensor([0.11, 0.09]), sz=torch.tensor([0.05, 0.05]),
              sN=torch.tensor([50., 40.]), bg=torch.tensor([60., 60.]))
     out_d = front.intensities(x, d, d, dict(rn2=torch.ones(24, 24), _S_feats=sf))
-    assert out_d['Ni'].shape == (2, 6) and out_d['L'].shape == (2, 6, 6) and out_d['C'].shape == (2, 6, 2)
-    assert torch.isfinite(out_d['Ni']).all() and torch.isfinite(out_d['C']).all() and out_d['C'].abs().sum() > 0
+    assert out_d['Ni'].shape == (2, 6) and out_d['L'].shape == (2, 6, 6)
+    assert torch.isfinite(out_d['Ni']).all() and torch.isfinite(out_d['L']).all()
 
     class _DummyMovie:
         n = 12
@@ -253,7 +253,7 @@ def test_widefield_front_framewise_int(tmp_path):
 
     cal = dict(offset=np.zeros((32, 32), np.float32), gain=1.0, rn2=np.ones((32, 32), np.float32), focus=0.0, px_nm=108.33)
     R, info = front.run_chunk(_DummyMovie(), cal, 0, 12, crop=(4, 4, 16), margin=4)
-    assert R['I'].shape[1:] == (6,) and R['L'].shape[1:] == (6, 6) and R['C'].shape[1:] == (6, 2)
+    assert R['I'].shape[1:] == (6,) and R['L'].shape[1:] == (6, 6)
     if len(R['x']):
-        sI_ref = np.sqrt((R['L']**2).sum(-1) + (R['C']**2).sum(-1))
+        sI_ref = np.sqrt((R['L']**2).sum(-1))
         assert np.allclose(R['sI'], sI_ref, atol=1e-5)

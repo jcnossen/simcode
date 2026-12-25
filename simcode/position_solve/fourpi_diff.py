@@ -21,10 +21,10 @@ from .fourpi import kin_starts
 from .widefield_diff import jacobi_damped_solve
 
 
-def _grad_at(sv, th, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+def _grad_at(sv, th, Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
              k2=None, delta=None, lut_i=None, live=False):
     """Evaluate cost gradient g = dJ/dth = -J_u^T r_u - J_p^T r_p at `th` (and optionally return J_u, J_p).
-    When live=True, th is treated as detached constant (pred, J_pred evaluated under no_grad) while Y, Lb, Cpl carry autograd."""
+    When live=True, th is treated as detached constant (pred, J_pred evaluated under no_grad) while Y, Lb carry autograd."""
     n, p = th.shape
     dt = Y.dtype
     dev = Y.device
@@ -35,10 +35,6 @@ def _grad_at(sv, th, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
         J = J.to(dt)
     r = Y - pred
     Jf = J.reshape(n, -1, p)
-    if Cpl is not None:
-        zp = (th.detach()[:, :3].to(dt) - mu_p) / sp
-        r = (r.reshape(n, -1) + (Cpl * zp[:, None, :]).sum(-1)).reshape_as(r)
-        Jf = torch.cat([Jf[:, :, :3] - Cpl / sp[:, None, :], Jf[:, :, 3:]], dim=2)
     rf = r.reshape(n, -1, 1)
     ru = torch.linalg.solve_triangular(Lb, rf, upper=False)[..., 0]
     Ju = torch.linalg.solve_triangular(Lb, Jf, upper=False)
@@ -87,17 +83,16 @@ def _damped_step(g, H, free, dt):
     return jacobi_damped_solve(g.to(dt), H.to(dt), free)
 
 
-def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+def _attach_ift(sv, th_star, Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
                 k2=None, delta=None, lut_i=None, exact_hess=True, hess_eps=1e-4):
-    """Attach exact implicit-function-theorem gradients wrt (Y, Lb, Cpl) at converged optimum `th_star`."""
+    """Attach exact implicit-function-theorem gradients wrt (Y, Lb) at converged optimum `th_star`."""
     n, K = th_star.shape
     dt = Y.dtype
     th0 = th_star.detach().to(dt)
     # 1. Detached Hessian H = d g / d th at th0
     with torch.no_grad():
         Y_d, Lb_d = Y.detach(), Lb.detach()
-        C_d = None if Cpl is None else Cpl.detach()
-        g0, H_gn = _grad_at(sv, th0, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+        g0, H_gn = _grad_at(sv, th0, Y_d, Lb_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
                             k2, delta, lut_i, live=False)
         if exact_hess:
             H = torch.empty(n, K, K, device=Y.device, dtype=dt)
@@ -113,9 +108,9 @@ def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, pri
                     th_p[:, 2] = th_p[:, 2].clamp(z_lo, z_hi)
                     th_m[:, 2] = th_m[:, 2].clamp(z_lo, z_hi)
                 denom = (th_p[:, j] - th_m[:, j]).clamp(min=1e-12)
-                gp, _ = _grad_at(sv, th_p, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+                gp, _ = _grad_at(sv, th_p, Y_d, Lb_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
                                  k2, delta, lut_i, live=False)
-                gm, _ = _grad_at(sv, th_m, Y_d, Lb_d, C_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+                gm, _ = _grad_at(sv, th_m, Y_d, Lb_d, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
                                  k2, delta, lut_i, live=False)
                 H[:, :, j] = (gp - gm) / denom[:, None]
             H = 0.5 * (H + H.transpose(1, 2))
@@ -125,8 +120,8 @@ def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, pri
         else:
             H = H_gn
         free = _free_mask(th0, g0, H, mode, sv.zr, sv.T, dt)
-    # 2. Live gradient g(th0; Y, Lb, Cpl) -> exact IFT step
-    g_live = _grad_at(sv, th0, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
+    # 2. Live gradient g(th0; Y, Lb) -> exact IFT step
+    g_live = _grad_at(sv, th0, Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
                       k2, delta, lut_i, live=True)
     stp = _damped_step(g_live, H.detach(), free, dt)
     # Zero out forward shift from residual numerical tolerance so forward value equals th0 exactly while keeping exact d(stp)/dtheta
@@ -144,7 +139,6 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
     Returns dict(th [n, 3] differentiable in Y/Lb/C, sig [n, 3] detached, chi2 [n] detached, kin [n] bool)."""
     Y = o['Y']
     Lb = o['Lb']
-    Cpl = o.get('C')
     dt = Y.dtype
     dev = Y.device
     n = Y.shape[0]
@@ -173,8 +167,6 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
 
     # 1. Production solve with no_grad (in float32 for speed with LUTs, active_set=False avoids per-iter CPU-GPU sync)
     o_ng = dict(Y=Y.detach().float(), Lb=Lb.detach().float(), dxy=dxy.float(), z=z_in.float(), ls=ls.float())
-    if Cpl is not None:
-        o_ng['C'] = Cpl.detach().float()
     if k2 is not None:
         o_ng['k2'] = k2.float()
     if delta is not None:
@@ -229,7 +221,7 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
             th_kin = rk['th'].to(dt)
 
     # 2. Fast-path when gradients are disabled (e.g. validation)
-    need_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (Y, Lb, Cpl))
+    need_grad = torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (Y, Lb))
     if not need_grad:
         th_out = th_on[:, :3] if th_kin is None else torch.where(usek[:, None], th_kin[:, :3], th_on[:, :3])
         return dict(th=th_out, sig=sig, chi2=chi2, kin=usek)
@@ -240,7 +232,7 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
     if len(idx_on) > 0:
         th_d = _attach_ift(
             sv, th_on[idx_on], Y[idx_on], Lb[idx_on],
-            None if Cpl is None else Cpl[idx_on], mu_p[idx_on], sp[idx_on],
+            mu_p[idx_on], sp[idx_on],
             Phi0_d[idx_on], doff_d[idx_on],
             None if m_d is None else m_d[idx_on], None if psi_d is None else psi_d[idx_on],
             'on', prior_w,
@@ -253,7 +245,7 @@ def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
     if len(idx_k) > 0:
         th_d = _attach_ift(
             sv, th_kin[idx_k], Y[idx_k], Lb[idx_k],
-            None if Cpl is None else Cpl[idx_k], mu_p[idx_k], sp[idx_k],
+            mu_p[idx_k], sp[idx_k],
             Phi0_d[idx_k], doff_d[idx_k],
             None if m_d is None else m_d[idx_k], None if psi_d is None else psi_d[idx_k],
             'kin', prior_w,

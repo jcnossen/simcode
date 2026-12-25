@@ -11,8 +11,8 @@ noise.
      own_mode 'free'          : own = softplus(head) x s^2, others = max(em - own, 0)
    I_t = sum over the support of own_t (a fixed sum).
 3. Covariance: a small MLP on support-pooled head features (+ log I_t / A, log A, detector log sigmas, p, sub-pixel offset) gives the
-   T x T Cholesky factor L = A diag(D) (1 + N) and the position coupling Cpl [T, d] (A = mean_t I_t, detached, floor A_floor), the
-   parametrisation of direct_int.DirectIntNet: direct_int.nll_int / marginal_chol / the position solve apply unchanged.
+   T x T Cholesky factor L = A diag(D) (1 + N) (A = mean_t I_t, detached, floor A_floor), the
+   parametrisation of direct_int.DirectIntNet: direct_int.nll_int / the position solve apply unchanged.
 
 Truth (SimWindow + AcquisitionSim.record_em / record_psf, prepare()): bg = the window's background maps, em = the noiseless all-emitter
 light (noiseless frame = em + bg), own = gt['phot'][:, t] x the emitter's rendered PSF stamp of frame t's pattern angle (as _add_stamps)
@@ -60,8 +60,8 @@ class UNet(nn.Module):
         return self.out(x)
 
 
-def decode_cov_head(qh, A, M, n_off, d, tril, diag_cov=False, no_coupling=False):
-    """Decode covariance + position-coupling MLP output qh -> (L [n, M, M], Cpl [n, M, d], sig [n, M])."""
+def decode_cov_head(qh, A, M, n_off, tril, diag_cov=False):
+    """Decode covariance MLP output qh -> (L [n, M, M], sig [n, M])."""
     n = qh.shape[0]
     dev = qh.device
     Dg = torch.exp((qh[:, :M] - 1.5).clamp(-7., 3.))
@@ -74,12 +74,8 @@ def decode_cov_head(qh, A, M, n_off, d, tril, diag_cov=False, no_coupling=False)
         ar = torch.arange(M, device=dev)
         N[:, ar, ar] = 1.
         L = Af * (Dg[:, :, None] * N)
-    if no_coupling:
-        Cpl = qh.new_zeros(n, M, d)
-    else:
-        Cpl = Af * qh[:, M + n_off:].reshape(n, M, d)
-    sig = torch.sqrt((L * L).sum(-1) + (Cpl * Cpl).sum(-1))
-    return L, Cpl, sig
+    sig = torch.sqrt((L * L).sum(-1))
+    return L, sig
 
 
 class HybridIntNet(nn.Module):
@@ -99,7 +95,7 @@ class HybridIntNet(nn.Module):
         nT = T*(T - 1)//2
         self.n_off = nT
         self.cov = nn.Sequential(nn.Linear(hc + T + 1 + d + 1 + 2, cov_hidden), nn.GELU(), nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
-                                 nn.Linear(cov_hidden, T + nT + T*d))
+                                 nn.Linear(cov_hidden, T + nT))
         nn.init.zeros_(self.cov[-1].weight); nn.init.zeros_(self.cov[-1].bias)
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
         nb = len(DI.SLOPE_BINS)
@@ -128,7 +124,7 @@ class HybridIntNet(nn.Module):
 
     def heads(self, fd, det):
         """per detection: det dict b [n], ctr [n, 2] (rounded x, y), off [n, 2] (sub-pixel offset), lsig [n, d], p [n], splat
-        [B, H, W] (p of all detections at their rounded positions) -> own [n, T, K, K], I [n, T], L, Cpl, sig, A, valid [n, K, K], em_s"""
+        [B, H, W] (p of all detections at their rounded positions) -> own [n, T, K, K], I [n, T], L, sig, A, valid [n, K, K], em_s"""
         T, K = self.T, self.K
         b, ctr, off = det['b'], det['ctr'][:, None], det['off']
         n = len(b)
@@ -158,8 +154,8 @@ class HybridIntNet(nn.Module):
         feat = torch.cat([pooled, torch.log(I.detach().clamp(min=1.)/A[:, None]), torch.log(A/100.)[:, None], det['lsig'].float(),
                           det['p'].float()[:, None], off.float()], 1)
         qh = self.cov(feat)
-        L, Cpl, sig = decode_cov_head(qh, A, T, self.n_off, self.d, self.tril)
-        return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid[:, 0], em_s=emp)
+        L, sig = decode_cov_head(qh, A, T, self.n_off, self.tril)
+        return dict(own=own, I=I[:, :, None], L=L, sig=sig[:, :, None], A=A, valid=valid[:, 0], em_s=emp)
 
     def forward(self, frames, rn2, det):
         fd = self.field(frames, rn2)
@@ -303,7 +299,7 @@ def pixel_nll(fd, v):
 
 def matched_outputs(ho, v):
     ie = v['ie']
-    return {k: ho[k][ie] for k in ('I', 'L', 'Cpl', 'sig', 'A')}
+    return {k: ho[k][ie] for k in ('I', 'L', 'sig', 'A')}
 
 
 def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None, map_norm='mean'):
@@ -322,7 +318,7 @@ def hybrid_loss(fd, ho, v, w, adaptive=None, net=None, slope_cfg=None, map_norm=
         loss = loss + wpix*lp
     if len(v['ie']) >= 2:
         zp = DI.prior_z(v['pos_true'], v['pos_det'], v['lsig'])
-        nll, _ = DI.nll_int(o, v['It'], zp)
+        nll, _ = DI.nll_int(o, v['It'])
         nlp = (0.5*zp**2 + v['lsig']).sum(1)
         lj = nll.mean()/T + nlp.mean()
         loss = loss + float(w.get('nll', 1.0))*lj

@@ -95,7 +95,7 @@ def prefetch_source(cfg, seed, batch, steps, start=0):
     else:
         use_rn = bool(cfg.get('model', {}).get('use_rn', False))
         S = make_sim(cfg, seed, batch)
-        for sc in prefetch.step_scenes(S, steps, mix=cfg['mix_presets']):
+        for sc in prefetch.step_scenes(S, steps):
             yield S.make(sc, return_rn=use_rn)
 
 
@@ -114,7 +114,7 @@ def main(argv=None):
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, gmm_components=0, val_batches=16, save_every=10000, ckpt_every=None, log_every=1000, model={},
                resume=True, stage='base', scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None,
-               photon_label='model', mix_presets=1, prefetch_workers=0)
+               photon_label='model', prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
     if a.out: cfg['out'] = str(a.out)
@@ -216,7 +216,7 @@ def main(argv=None):
     if plain:
         stream = prefetch.Stream(
             cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg), start=start), start, cfg['steps'],
-            ((step, packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], dev))
+            ((step, packet_to_batch(plain_packet(q, cfg['label_min']), cfg['label_min'], dev))
              for step, q in enumerate(live.packets(cfg['steps'] - start, seed=seed + 1000 * start), start)),
             sequential=True)
     else:
@@ -224,7 +224,7 @@ def main(argv=None):
         stream = prefetch.Stream(
             cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg)), start, cfg['steps'],
             ((step, S.make(sc, return_rn=use_rn)) for step, sc in
-             enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start)))
+             enumerate(S.training_scenes(cfg['steps'] - start, start), start)))
 
     if ctx.main:
         emit(dict(step=start, validation_loss=validate(), params=sum(p.numel() for p in net.parameters()),

@@ -370,14 +370,14 @@ def test_shared_3map_and_ift_helpers():
 
     torch.manual_seed(11)
     # decode_cov_head matches manual L = A * Dg * N
-    M, d, n = 6, 2, 4
+    M, n = 6, 4
     n_off = M * (M - 1) // 2
-    qh = torch.randn(n, M + n_off + M * d)
+    qh = torch.randn(n, M + n_off)
     A = torch.full((n,), 120.0)
     tril = torch.tril_indices(M, M, -1)
-    L, Cpl, sig = decode_cov_head(qh, A, M, n_off, d, tril)
-    assert L.shape == (n, M, M) and Cpl.shape == (n, M, d) and sig.shape == (n, M)
-    assert torch.allclose(sig, torch.sqrt((L * L).sum(-1) + (Cpl * Cpl).sum(-1)))
+    L, sig = decode_cov_head(qh, A, M, n_off, tril)
+    assert L.shape == (n, M, M) and sig.shape == (n, M)
+    assert torch.allclose(sig, torch.sqrt((L * L).sum(-1)))
 
     # pixel_var_from / pixel_nll_from work on both 4D (TIRF) and 5D (4Pi)
     y4, rn4 = torch.rand(2, 6, 16, 16) * 20, torch.ones(2, 16, 16)

@@ -53,7 +53,7 @@ def chunk_rows(d, pattern, rows_of_chunk):
         T_win = int(R['I'].shape[1])
         uw, inv = np.unique(ws, return_inverse=True)
         PW = pattern_frames(pattern, (uw[:, None] + np.arange(T_win)[None]).reshape(-1), X0, Y0, dev).reshape(len(uw), T_win, 5)
-        o = dict(I=tt(R['I'][keep]), L=tt(R['L'][keep]), C=tt(R['C'][keep]), x=tt(R['x'][keep] - X0), y=tt(R['y'][keep] - Y0),
+        o = dict(I=tt(R['I'][keep]), L=tt(R['L'][keep]), x=tt(R['x'][keep] - X0), y=tt(R['y'][keep] - Y0),
                  lsxy=torch.log(tt(np.c_[R['sx'][keep], R['sy'][keep]])), x_det=tt(R['x_det'][keep] - X0), y_det=tt(R['y_det'][keep] - Y0))
         if pattern.get('relmap') is not None:
             from .pattern import relmap_factors

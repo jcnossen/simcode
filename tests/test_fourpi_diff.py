@@ -1,5 +1,5 @@
 """CPU finite-difference verification of fourpi_diff.solve_flat_diff (implicit differentiation of FourPiSolve.solve_flat)
-wrt Y, Lb (full 24x24 Cholesky), and Cpl (24x3 position coupling) for both mode='on' and mode='kin'."""
+wrt Y and Lb (full 24x24 Cholesky) for both mode='on' and mode='kin'."""
 import math
 import torch
 
@@ -23,6 +23,7 @@ class _SmoothFourPiSolve(FourPiSolve):
         self.wins = (('flat', 0.0),)
         self.K = 1
         self.tabs_angle = [True]
+        self.tab_lim = None
         self._flat_meta = dict(coh=1.0)
 
     def build_flat_tables(self):
@@ -87,19 +88,18 @@ def _make_case(sv, mode='on', seed=0):
     sv._ctx = dict(k2=k2, delta=delta)
     with torch.no_grad():
         Y_clean, _ = sv.model(th_true, mode, Phi0, doff, m, psi, fit_phi=False)
-    # Build well-conditioned full 24x24 lower Cholesky L and 24x3 Cpl
+    # Build well-conditioned full 24x24 lower Cholesky L
     A = 0.15 * torch.randn(n, 24, 24, generator=g, dtype=torch.float64)
     Lb = torch.tril(A, -1) + torch.diag_embed(12.0 + 4.0 * torch.rand(n, 24, generator=g, dtype=torch.float64))
-    Cpl = 2.0 * torch.randn(n, 24, 3, generator=g, dtype=torch.float64)
     Y = Y_clean + 6.0 * torch.randn(Y_clean.shape, generator=g, dtype=torch.float64)
     dxy = torch.stack([x_t, y_t], 1) + 0.04 * torch.randn(n, 2, generator=g, dtype=torch.float64)
     z0 = z_t + 0.012 * torch.randn(n, generator=g, dtype=torch.float64)
     ls = torch.tensor([[math.log(0.12), math.log(0.12), math.log(0.03)]], dtype=torch.float64).expand(n, 3).clone()
-    return dict(Y=Y, Lb=Lb, C=Cpl, dxy=dxy, z=z0, ls=ls, k2=k2, delta=delta), Phi0, doff, m, psi
+    return dict(Y=Y, Lb=Lb, dxy=dxy, z=z0, ls=ls, k2=k2, delta=delta), Phi0, doff, m, psi
 
 
-def _solve_scalar(sv, Y, Lb, Cpl, base, Phi0, doff, m, psi, mode, w_loss):
-    o = dict(base, Y=Y, Lb=Lb, C=Cpl)
+def _solve_scalar(sv, Y, Lb, base, Phi0, doff, m, psi, mode, w_loss):
+    o = dict(base, Y=Y, Lb=Lb)
     r = sv.solve_flat(o, Phi0, doff, m, psi, mode=mode, iters=60, zstarts=(0.0,),
                       kin0=None if mode == 'on' else torch.tensor([[600.0, 0.5, 4.5], [900.0, 1.2, 5.1], [1200.0, 0.4, 4.7]], dtype=torch.float64))
     return float((r['th'][:, :3] * w_loss).sum())
@@ -112,36 +112,34 @@ def test_fourpi_diff_fd_gradients_on_and_kin():
         o, Phi0, doff, m, psi = _make_case(sv, mode=mode, seed=1 if mode == 'on' else 2)
         Y = o['Y'].clone().requires_grad_(True)
         Lb = o['Lb'].clone().requires_grad_(True)
-        Cpl = o['C'].clone().requires_grad_(True)
         # Solve in float64 directly inside _attach_ift by using float64 solve_flat!
         # Note: solve_flat_diff runs no_grad LM in float32 by default for GPU speed; to test exact float64 IFT
         # we verify _attach_ift against exact float64 solve_flat (iters=60, tol=1e-12).
         from simcode.position_solve.fourpi_diff import _attach_ift
-        o64 = dict(o, Y=Y.detach(), Lb=Lb.detach(), C=Cpl.detach())
+        o64 = dict(o, Y=Y.detach(), Lb=Lb.detach())
         kin0 = None if mode == 'on' else torch.tensor([[600.0, 0.5, 4.5], [900.0, 1.2, 5.1], [1200.0, 0.4, 4.7]], dtype=torch.float64)
         with torch.no_grad():
             r64 = sv.solve(o64, Phi0, doff, m, psi, mode=mode, iters=120, zstarts=(0.0,), kin0=kin0,
                            active_set=False)
         mu_p = torch.stack([o['dxy'][:, 0], o['dxy'][:, 1], o['z']], 1)
         sp = torch.exp(o['ls'])
-        th_d = _attach_ift(sv, r64['th'], Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, 1.0,
+        th_d = _attach_ift(sv, r64['th'], Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, 1.0,
                            k2=o['k2'], delta=o['delta'], exact_hess=True, hess_eps=1e-6)
         loss = (th_d[:, :3] * w_loss).sum()
-        gY, gL, gC = torch.autograd.grad(loss, (Y, Lb, Cpl))
+        gY, gL = torch.autograd.grad(loss, (Y, Lb))
 
-        # Central finite differences along random directions for Y, lower-triangular Lb, and Cpl
+        # Central finite differences along random directions for Y and lower-triangular Lb
         gen = torch.Generator().manual_seed(99)
         for name, base_t, g_an, mask_tril, eps in [
             ('Y', Y.detach(), gY, False, 1e-3),
             ('Lb', Lb.detach(), gL, True, 1e-2),
-            ('C', Cpl.detach(), gC, False, 1e-2),
         ]:
             d = torch.randn(base_t.shape, generator=gen, dtype=torch.float64)
             if mask_tril:
                 d = torch.tril(d)
             d = d / d.norm()
-            kw_p = dict(Y=Y.detach(), Lb=Lb.detach(), C=Cpl.detach())
-            kw_m = dict(Y=Y.detach(), Lb=Lb.detach(), C=Cpl.detach())
+            kw_p = dict(Y=Y.detach(), Lb=Lb.detach())
+            kw_m = dict(Y=Y.detach(), Lb=Lb.detach())
             kw_p[name] = base_t + eps * d
             kw_m[name] = base_t - eps * d
             with torch.no_grad():
@@ -161,12 +159,11 @@ def test_solve_flat_diff_auto_and_empty():
     o_f = {k: v.float() for k, v in o.items()}
     o_f['Y'].requires_grad_(True)
     o_f['Lb'].requires_grad_(True)
-    o_f['C'].requires_grad_(True)
     res = solve_flat_diff(sv, o_f, Phi0.float(), doff.float(), m.float(), psi.float(), mode='auto', iters=20, zstarts=(0.0,))
     assert res['th'].shape == (3, 3) and res['sig'].shape == (3, 3)
     loss = res['th'].pow(2).sum()
     loss.backward()
-    for k in ('Y', 'Lb', 'C'):
+    for k in ('Y', 'Lb'):
         assert o_f[k].grad is not None and torch.isfinite(o_f[k].grad).all() and o_f[k].grad.abs().sum() > 0
 
     # Empty batch

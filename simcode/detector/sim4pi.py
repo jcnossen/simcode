@@ -134,11 +134,8 @@ class Sim4Pi:
         for _ in range(n):
             yield self.batch_scene()
 
-    def training_scenes(self, n, start=0, mix=1):
-        """each absolute update owns its stream (resumable from a saved step), as Sim6.training_scenes; mix must be 1 (one wide
-        preset: every scene draws all variations)"""
-        if mix != 1:
-            raise ValueError('Sim4Pi: mix_presets 1 (the wide preset draws every variation per scene)')
+    def training_scenes(self, n, start=0):
+        """Each absolute update owns its stream (resumable from a saved step)."""
         for step in range(start, start + n):
             self._reseed(self.seed + 0x517cc1b7 + step*0x9e3779b1)
             yield self.batch_scene()

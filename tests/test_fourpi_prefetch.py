@@ -23,10 +23,10 @@ def _compare(source, local, start, stop, n=2):
 
 def test_stream_train6_fourpi(tmp_path):
     from simcode.detector import train as M
-    cfg = dict(live=F._live(tmp_path), batch=2, size=32, halo=0, label_min=150, photon_label='detected', stage='base', mix_presets=1,
+    cfg = dict(live=F._live(tmp_path), batch=2, size=32, halo=0, label_min=150, photon_label='detected', stage='base',
                model={k: v for k, v in SMALL_A.items() if k != 'bg_frames'})
     S = M.make_sim(cfg, 20261128, cfg['batch'])
     assert type(S).__name__ == 'Sim4Pi'
     start, stop = 3, 7
-    local = ((step, S.make(sc)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=1), start))
+    local = ((step, S.make(sc)) for step, sc in enumerate(S.training_scenes(stop - start, start), start))
     _compare(functools.partial(M.prefetch_source, cfg, 20261128, cfg['batch']), local, start, stop)

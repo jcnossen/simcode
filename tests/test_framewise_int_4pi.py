@@ -1,5 +1,4 @@
-"""CPU unit tests of the 4Pi framewise 3-map intensity estimator (framewise_int_4pi, train_framewise_4pi)
-and FourPiSolve Cpl Schur-complement coupling."""
+"""CPU unit tests of the 4Pi framewise 3-map intensity estimator (framewise_int_4pi, train_framewise_4pi)."""
 import math
 import torch
 
@@ -58,7 +57,7 @@ def test_framewise_4pi_forward_backward_empty_and_reload(tmp_path):
     torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
     net.train()
     fd, ho = net(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
-    assert ho['I'].shape == (6, 6, 4) and ho['L'].shape == (6, 24, 24) and ho['Cpl'].shape == (6, 24, 3)
+    assert ho['I'].shape == (6, 6, 4) and ho['L'].shape == (6, 24, 24)
     assert torch.allclose(ho['I'], ho['own'].sum((-1, -2)), atol=1e-5)
     loss, parts = F4.hybrid_loss_4pi(fd, ho, v, {}, map_norm='sum')
     assert torch.isfinite(loss) and 'joint_nll' in parts and 'map_fp' in parts
@@ -76,7 +75,7 @@ def test_framewise_4pi_forward_backward_empty_and_reload(tmp_path):
     v0 = _batch_4pi(n=0, cin_det=8)
     net.eval()
     fd0, ho0 = net(v0['img'], v0['rn2'], v0['det'], v0['S'], v0['grids'])
-    assert ho0['I'].shape == (0, 6, 4) and ho0['L'].shape == (0, 24, 24) and ho0['Cpl'].shape == (0, 24, 3)
+    assert ho0['I'].shape == (0, 6, 4) and ho0['L'].shape == (0, 24, 24)
 
     # Save & reload via load_fourpi_intensity_net
     net.pre_rms.fill_(0.33); net.ctl_frozen.fill_(1.0)

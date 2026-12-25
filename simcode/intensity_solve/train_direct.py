@@ -109,7 +109,7 @@ def outputs(net, v):
     """estimator outputs and the numpy arrays of summarise for a prepared batch"""
     o = net(DI.net_inputs(v))
     n = len(v['p'])
-    Lm = DI.marginal_chol(o)
+    Lm = o['L']
     z = DI.forward_subst(Lm, (v['It'] - o['I']).reshape(n, -1))
     c = lambda t: t.float().cpu().numpy()
     return o, dict(E=c(o['I']), Tt=c(v['It']), SIG=c(o['sig']), ZM=c((z**2).sum(1)), BG=c(o['bg']), BGT=c(v['bgt']), SDB=c(o['sd_bg']))
@@ -233,7 +233,7 @@ class DirectIntensityTask:
         if not parts:
             return dict(val_nll=float('nan'))
         w = np.array([p['n'] for p in parts], float)
-        res = {f'val_{k}': float((np.array([p[k] for p in parts])*w).sum()/w.sum()) for k in ('nll', 'nll_p', 'nll_bg', 'C_rel', 'zp_rms')}
+        res = {f'val_{k}': float((np.array([p[k] for p in parts])*w).sum()/w.sum()) for k in ('nll', 'nll_p', 'nll_bg', 'zp_rms')}
         res['val_int_nll'] = res.pop('val_nll')
         res['val_nll'] = res['val_int_nll']/net.K + res['val_nll_p'] + self.w_bg*res['val_nll_bg']        # = the loss
         cat = {k: np.concatenate(x) for k, x in acc.items()}

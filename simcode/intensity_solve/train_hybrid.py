@@ -122,7 +122,7 @@ class HybridIntensityTask:
             mp['own'].append(((((ho['own'][ie] - v['own_t'][ie])**2/vs.clamp(min=1.))*vm).sum().item()/max(float(vm.sum())*6, 1.), 1))
             o = HI.matched_outputs(ho, v)
             n = len(ie)
-            z = DI.forward_subst(DI.marginal_chol(o), (v['It'] - o['I']).reshape(n, -1))
+            z = DI.forward_subst(o['L'], (v['It'] - o['I']).reshape(n, -1))
             c = lambda t: t.float().cpu().numpy()
             for k, x in dict(E=c(o['I']), Tt=c(v['It']), SIG=c(o['sig']), ZM=c((z**2).sum(1)), NI=c(v['Ni']), ANG=c(v['ang']),
                              PHI=(v['pt'][..., 0]*v['pos_true'][:, None, 0] + v['pt'][..., 1]*v['pos_true'][:, None, 1] - v['pt'][..., 2]).double().cpu().numpy()).items():

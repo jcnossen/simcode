@@ -47,7 +47,7 @@ def test_shapes_sum_and_gate():
     fd, ho = net(v['frames'], v['rn2'], v['det'])
     n = len(v['det']['b'])
     assert fd['bg'].shape == v['bg_t'].shape and fd['em'].shape == v['em_t'].shape and (fd['bg'] >= 0).all() and (fd['em'] >= 0).all()
-    assert ho['own'].shape == (n, 6, 13, 13) and ho['I'].shape == (n, 6, 1) and ho['L'].shape == (n, 6, 6) and ho['Cpl'].shape == (n, 6, 2)
+    assert ho['own'].shape == (n, 6, 13, 13) and ho['I'].shape == (n, 6, 1) and ho['L'].shape == (n, 6, 6)
     assert torch.allclose(ho['I'][:, :, 0], ho['own'].sum((-1, -2)))
     assert (ho['own'] >= 0).all() and (ho['own'] <= ho['em_s'] + 1e-5).all()
 

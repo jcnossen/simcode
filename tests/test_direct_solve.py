@@ -58,7 +58,7 @@ def test_solve_on_true_intensities_recovers_position():
     n = len(v['p'])
     K = 6
     L = torch.diag_embed(v['It'][:, :, 0].sqrt()).float()               # Poisson-like covariance
-    o = dict(I=v['It'].clone(), L=L, Cpl=torch.zeros(n, K, 2))
+    o = dict(I=v['It'].clone(), L=L)
     xy, cov, _ = DS.run_solve(o, v, 'marginal')
     err = (xy - v['pos_true']).abs().max()
     assert err < 1e-2, err

@@ -145,7 +145,7 @@ def errors(ho, v, cfg, training):
     ie = v['ie']
     if not len(ie):
         return ho['I'][:0, :2, 0]
-    o = solve_input(ho['I'][ie, :, 0], ho['L'][ie], ho['Cpl'][ie], v['pos_det'], v['lsig'])
+    o = solve_input(ho['I'][ie, :, 0], ho['L'][ie], v['pos_det'], v['lsig'])
     solve = widefield_diff.solve_emitters_diff if training else widefield.solve_emitters
     opts = dict(polish=cfg['solve_polish']) if training else {}
     result = solve(o, v['pt'], torch.arange(len(ie), device=ie.device), dict(DEFAULT_CAL, cmult=0.),

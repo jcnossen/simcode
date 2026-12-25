@@ -140,7 +140,7 @@ def test_no_orphan_workers(tmp_path, mode):
 
 # ------------------------------------------------------------------------------------------------ batch streams (CUDA)
 def _cfg(trainer, **kw):
-    cfg = dict(T.CFG[trainer], seed=20261128, halo=0, mix_presets=1, pert_model='real', p_min_train=0.3, p_joint=0.5, **kw)
+    cfg = dict(T.CFG[trainer], seed=20261128, halo=0, pert_model='real', p_min_train=0.3, p_joint=0.5, **kw)
     return cfg
 
 
@@ -152,7 +152,7 @@ def _compare(source, local, start, stop, n=2, sequential=False):
             same(pf.get(s), b, f'step {s}')
 
 
-STREAMS6 = {'base': dict(stage='base'), 'mix2': dict(stage='base', mix_presets=2),
+STREAMS6 = {'base': dict(stage='base'),
             'base_rank1': dict(stage='base', seed=20261128 + 1000003)}
 
 
@@ -163,19 +163,19 @@ def test_stream_train6(case):
     cfg = dict(_cfg('train6'), **STREAMS6[case])
     S = M.make_sim(cfg, cfg['seed'], cfg['batch'])
     start, stop = 3, 8
-    local = ((step, S.make(sc)) for step, sc in enumerate(S.training_scenes(stop - start, start, mix=cfg['mix_presets']), start))
+    local = ((step, S.make(sc)) for step, sc in enumerate(S.training_scenes(stop - start, start), start))
     _compare(functools.partial(M.prefetch_source, cfg, cfg['seed'], cfg['batch']), local, start, stop)
 
 
 @cuda
 def test_stream_plain():
-    from simcode.simulate.live import Live, packet
+    from simcode.plain.simulate import PlainSMLMStream, plain_packet
     from simcode.detector import train as M
     cfg = _cfg('train')
     seed, start, stop = cfg['seed'], 4, 8
-    live = Live(cfg['live'], seed, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+    live = PlainSMLMStream(cfg['live'], seed, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
     torch.manual_seed(seed + 1000*start)
-    local = ((step, M.packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')) for step, q in
+    local = ((step, M.packet_to_batch(plain_packet(q, cfg['label_min']), cfg['label_min'], 'cuda')) for step, q in
              enumerate(live.packets(stop - start, seed=seed + 1000*start), start))
     _compare(functools.partial(M.prefetch_source, cfg, seed, cfg['batch'], start=start), local, start, stop, n=2, sequential=True)
 

@@ -126,11 +126,11 @@ class WidefieldFront:
             rn2b = rn2[None].expand(B, H, W) if rn2.ndim == 2 else rn2
             fd, ho = self.int_net(frames, rn2b, det, S_feats)
             bg_t = fd['bg'][b, :, cy.clamp(0, H - 1), cx.clamp(0, W - 1)].float()
-            return ho['I'][:, :, 0].float(), ho['L'].float(), bg_t, ho['Cpl'].float()
+            return ho['I'][:, :, 0].float(), ho['L'].float(), bg_t
         if self.cfg['mode'] == 'intensity_unet':
             det_all = {k: d_raw[k] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
             o = self.int_net(frames, det_all, p_map, self.tmpl, cand=det_all, rn2=rn2)
-            return o['I'].float(), o['L'].float(), o['bg_t'].float(), None
+            return o['I'].float(), o['L'].float(), o['bg_t'].float()
         hi = d['p'] >= self.p_joint
         ih = torch.nonzero(hi)[:, 0]; il = torch.nonzero(~hi)[:, 0]
         I = torch.zeros(n, T, device=dev); L = torch.zeros(n, T, T, device=dev); bg_t = torch.zeros(n, T, device=dev)
@@ -153,7 +153,7 @@ class WidefieldFront:
             cy = torch.round(d['y'][il].float()).long().clamp(0, H - 1)
             bg_t[il] = o['fitted_bg'][d['b'][il], :, cy, cx].float()
         self.stats['n_lowp'] += int(len(il))
-        return I, L, bg_t, None
+        return I, L, bg_t
 
     @staticmethod
     def _extract_bgA(out, frames):
@@ -182,12 +182,10 @@ class WidefieldFront:
                 S_feats = sf
         self.stats['n'] += len(d['b'])
         d = dict(d)
-        I, L, bg_t, Cpl = self._solve_intensities(frames, bgA, p_map, d, d_raw, ctx['rn2'], S_feats=S_feats)
+        I, L, bg_t = self._solve_intensities(frames, bgA, p_map, d, d_raw, ctx['rn2'], S_feats=S_feats)
         d['Ni'] = I; d['L'] = L
         d['sNi'] = (L * L).sum(-1).sqrt()
         d['bg_t'] = bg_t
-        if Cpl is not None:
-            d['C'] = Cpl
         return d
 
     @torch.no_grad()
@@ -250,12 +248,9 @@ class WidefieldFront:
             L = d['L'] if d.get('L') is not None else torch.diag_embed(d['sNi'])
             bgf = d['bg_t'].mean(1) if d.get('bg_t') is not None else d['bg'] / T
             r = dict(wstart=ws, x=gx, y=gy, sx=d['sx'], sy=d['sy'], z=(d['z'] - zfocus) * zpx, sz=d['sz'] * zpx, bzx=z0, bzy=z0, p=d['p'],
-                     phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L, C=torch.zeros(n, T, 2, device=dev),
+                     phot=I.sum(1), phot_t=I, I=I, sI=L.square().sum(-1).sqrt(), bg=bgf, L=L,
                      out=out_m, tc=tc, frame=fabs, x_det=d.get('x_det', d['x']) + X0, y_det=d.get('y_det', d['y']) + Y0,
                      N_net=d['N'], sN_net=d['sN'])
-            if 'C' in d:
-                r['C'] = d['C']
-                r['sI'] = (L.square().sum(-1) + d['C'].square().sum(-1)).sqrt()
             rows.append({k_: v.float() if v.is_floating_point() else v for k_, v in r.items()})
         if rows:
             R = {key: torch.cat([r[key] for r in rows]).cpu().numpy() for key in rows[0]}
@@ -263,7 +258,7 @@ class WidefieldFront:
         else:
             scalars = 'x y sx sy z sz bzx bzy p phot bg tc frame x_det y_det N_net sN_net'.split()
             R = {key: np.empty(0, np.float32) for key in scalars}
-            for key, shape in dict(phot_t=(T,), I=(T,), sI=(T,), L=(T, T), C=(T, 2)).items():
+            for key, shape in dict(phot_t=(T,), I=(T,), sI=(T,), L=(T, T)).items():
                 R[key] = np.empty((0, *shape), np.float32)
             R.update(wstart=np.empty(0, np.int64), out=np.empty(0, bool))
         sync(); timing['net'] = timing.get('net', 0) + time.time() - t_net

@@ -96,11 +96,11 @@ def test_front_columns(monkeypatch):
             R, info = front.run_chunk(movie, load_calib(CALIB), 0, 24, crop=(5, 5, 110))
     n = len(R['x']); assert n > 0
     ref = dict(wstart=(), x=(), y=(), sx=(), sy=(), z=(), sz=(), bzx=(), bzy=(), p=(), phot=(), phot_t=(6,), I=(6,), sI=(6,), bg=(), L=(6, 6),
-               C=(6, 2), out=(), tc=(), frame=(), x_det=(), y_det=())      # the columns of the pass-1 chunk files
+               out=(), tc=(), frame=(), x_det=(), y_det=())      # the columns of the pass-1 chunk files
     for k, s in ref.items():
         assert k in R and R[k].shape == (n, *s), (k, R[k].shape if k in R else None)
     assert np.allclose(R['sI'], np.sqrt((R['L'] ** 2).sum(-1)), rtol=1e-5)
-    assert (R['C'] == 0).all() and np.isfinite(R['I']).all()
+    assert np.isfinite(R['I']).all()
     assert R['wstart'].dtype == np.int64 and R['out'].dtype == bool
     assert info['S'] == 120 and info['own'] == (0, 24)
 

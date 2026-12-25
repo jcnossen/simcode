@@ -210,7 +210,7 @@ def solve_rows(ctx, I, L, x0, y0, b, gi):
     return dict(XY=c(xy), COV=c(cov), XYT=c(v_['pos_true']), **{f'M_{k}': m.cpu().numpy() for k, m in mk.items()})
 
 
-def all_rows(ctx, I, L, C, pos_det, lsig, p, b, gi):
+def all_rows(ctx, I, L, pos_det, lsig, p, b, gi):
     """production-solve inputs of ALL detections of a scene (eval_position): torch CPU arrays with prefix A_; b -> global window
     index (scene counter x batch + FOV), gi = label index in scene['gt'] (-1 unmatched), A_onth = the matched label ON in all frames
     (the clean-row stand-in), A_pt = the true window pattern"""
@@ -222,7 +222,7 @@ def all_rows(ctx, I, L, C, pos_det, lsig, p, b, gi):
     if m.any():
         onth[m] = DS.window_on_all(S, sc, gi[m])
     c = lambda t: t.detach().float().cpu()
-    return dict(A_I=c(I), A_L=c(L), A_C=c(C), A_pos=c(pos_det), A_lsig=c(lsig), A_p=c(p), A_b=(b + ctx['sid']*ctx['batch']).cpu(),
+    return dict(A_I=c(I), A_L=c(L), A_pos=c(pos_det), A_lsig=c(lsig), A_p=c(p), A_b=(b + ctx['sid']*ctx['batch']).cpu(),
                 A_gi=gi.cpu(), A_sid=torch.full((len(b),), ctx['sid'], dtype=torch.long), A_onth=onth.cpu(), A_pt=c(DS.window_patterns(S, sc, b)))
 
 
@@ -242,7 +242,7 @@ class DirectModel:
             va = DI.prepare_tirf(ctx['S'], ctx['A'], ctx['sc'], ctx['p'], v['y'].shape[-1], ctx['cal'], keep_all=True)
             if len(va['p']):
                 oa = self.net(DI.net_inputs(va))
-                out.update(all_rows(ctx, oa['I'][:, :, 0], oa['L'], oa['Cpl'], va['pos_det'], va['lsig'], va['p'], va['b'], va['gi']))
+                out.update(all_rows(ctx, oa['I'][:, :, 0], oa['L'], va['pos_det'], va['lsig'], va['p'], va['b'], va['gi']))
         return out
 
 
@@ -251,7 +251,7 @@ def _hybrid_all_rows(ctx, ho, u):
     gi = torch.full((len(d['b']),), -1, dtype=torch.long, device=d['b'].device)
     gi[u['ie']] = u['gi'].long()
     pos = d['ctr'].float() + d['off'].float()
-    return all_rows(ctx, ho['I'][:, :, 0], ho['L'], ho['Cpl'], pos, d['lsig'], d['p'], d['b'], gi)
+    return all_rows(ctx, ho['I'][:, :, 0], ho['L'], pos, d['lsig'], d['p'], d['b'], gi)
 
 
 class HybridModel:
@@ -269,7 +269,7 @@ class HybridModel:
         fd, ho = self.net(u['frames'], u['rn2'], u['det'])
         o = HI.matched_outputs(ho, u)
         n = len(ie)
-        Lm = DI.marginal_chol(o)
+        Lm = o['L']
         z = DI.forward_subst(Lm, (u['Ni'][:, :, None] - o['I']).reshape(n, -1))
         c = lambda t: t.detach().float().cpu().numpy()
         out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['b']).astype(np.int64), E=c(o['I']), SIG=c(o['sig']), ZM=c((z**2).sum(1)))
@@ -290,7 +290,7 @@ class FramewiseModel(HybridModel):
         fd, ho = self.net(u['frames'], u['rn2'], u['det'], u['S'])
         o = HI.matched_outputs(ho, u)
         n = len(ie)
-        Lm = DI.marginal_chol(o)
+        Lm = o['L']
         z = DI.forward_subst(Lm, (u['Ni'][:, :, None] - o['I']).reshape(n, -1))
         c = lambda t: t.detach().float().cpu().numpy()
         out = dict(gi=c(u['gi']).astype(np.int64), b=c(u['b']).astype(np.int64), E=c(o['I']), SIG=c(o['sig']), ZM=c((z**2).sum(1)))
@@ -334,8 +334,7 @@ class UNetModel:
             d = u['det']
             out.update(solve_rows(ctx, I, L, d['x'][ie].float(), d['y'][ie].float(), d['b'][ie].long(), gi))
             gia = torch.full((len(d['b']),), -1, dtype=torch.long, device=ie.device); gia[ie] = gi
-            Ca = o['C'].float() if 'C' in o else torch.zeros(len(d['b']), o['I'].shape[1], 2, device=ie.device)   # front.py: C = 0
-            out.update(all_rows(ctx, o['I'].float(), o['L'].float(), Ca, torch.stack([d['x'], d['y']], 1).float(),
+            out.update(all_rows(ctx, o['I'].float(), o['L'].float(), torch.stack([d['x'], d['y']], 1).float(),
                                 torch.log(torch.stack([d['sx'], d['sy']], 1).float().clamp(min=1e-4)), d['p'].float(), d['b'], gia))
         return out
 
@@ -476,7 +475,7 @@ def production_eval(per_all, R, on_em, a, edges):
     out = {}
     for name, d in per_all.items():
         D = {k: torch.cat(x).to(dev) for k, x in d.items()}
-        o = EP.solve_input(D['A_I'], D['A_L'], D['A_C'], D['A_pos'], D['A_lsig'])
+        o = EP.solve_input(D['A_I'], D['A_L'], D['A_pos'], D['A_lsig'])
         clean = EP.clean_rows(D['A_I'], D['A_pos'], D['A_b'], D['A_onth'])
         c, hist = EP.estimate_c(o, D['A_pt'], clean)
         cal = dict(EP.DEFAULT_CAL, cmult=float(c))

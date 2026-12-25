@@ -1,5 +1,5 @@
 """Implicit gradients of the production solve (position_solve.widefield_diff) against central finite differences of the same solve
-(float64), for I, L and C, with the kinetics model average and brightness noise; and the forward value against widefield.solve_emitters
+(float64), for I and L, with the kinetics model average and brightness noise; and the forward value against widefield.solve_emitters
 (equal at cmult = 0, where the production LM converges to the stationary point; with cmult > 0 the production LM stops short of the
 minimum of its own cost - AUDIT.md - and widefield_diff polishes it)."""
 import math
@@ -33,20 +33,19 @@ def _rows(n=24, seed=0, partial=False):
     sd = (mu + 20).sqrt()
     A = torch.randn(n, 6, 6, generator=g)*0.15
     L = torch.linalg.cholesky(torch.diag_embed(sd**2) + (A@A.transpose(1, 2))*sd[:, :, None]*sd[:, None, :])
-    Cc = sd[..., None]*torch.randn(n, 6, 2, generator=g)*0.3
     I = mu + (L@torch.randn(n, 6, 1, generator=g))[..., 0]
-    o = dict(I=I, L=L, C=Cc, x=r0[:, 0], y=r0[:, 1], lsxy=torch.log(sp))
+    o = dict(I=I, L=L, x=r0[:, 0], y=r0[:, 1], lsxy=torch.log(sp))
     return o, pt
 
 
 def test_implicit_gradient_matches_finite_differences():
     torch.set_default_dtype(torch.float64)
     try:
-        o, pt = _rows(partial=True)
+        o, pt = _rows(seed=1, partial=True)
         cal = dict(box=1.5, mix_T=1.0, prior_off=[0.0, 0.0], cmult=0.05)
         b = torch.arange(len(o['I']))
         w = torch.randn(len(o['I']), 2, generator=torch.Generator().manual_seed(5))
-        live = {k: o[k].clone().requires_grad_(True) for k in ('I', 'L', 'C')}
+        live = {k: o[k].clone().requires_grad_(True) for k in ('I', 'L')}
         f = WD.solve_emitters_diff(dict(o, **live), pt, b, cal, iters=200)
         assert f['r'].dtype == torch.float64
         with torch.no_grad():
@@ -57,7 +56,7 @@ def test_implicit_gradient_matches_finite_differences():
         g = {k: v.grad for k, v in live.items()}
         assert all(torch.isfinite(v).all() for v in g.values())
         gd = torch.Generator().manual_seed(9)
-        for k, eps in (('I', 1e-5), ('L', 1e-5), ('C', 1e-5)):          # genuine float64 FD check
+        for k, eps in (('I', 1e-5), ('L', 1e-5)):          # genuine float64 FD check
             d = torch.randn(o[k].shape, generator=gd)
             if k == 'L':
                 d = torch.tril(d)
@@ -79,7 +78,7 @@ def test_float32_and_box_constraint_finite_gradients():
     cal = dict(box=0.15, mix_T=1.0, prior_off=[0.0, 0.0], cmult=0.05)
     b = torch.arange(len(o['I']))
     w = torch.randn(len(o['I']), 2, generator=torch.Generator().manual_seed(7))
-    live = {k: o[k].clone().requires_grad_(True) for k in ('I', 'L', 'C')}
+    live = {k: o[k].clone().requires_grad_(True) for k in ('I', 'L')}
     f = WD.solve_emitters_diff(dict(o, **live), pt, b, cal, iters=60)
     assert f['r'].dtype == torch.float32 and torch.isfinite(f['r']).all()
     (f['r']*w).sum().backward()

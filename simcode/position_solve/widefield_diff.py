@@ -1,5 +1,5 @@
 """Differentiable production position solve (implicit function theorem at the optimum): gradients of the widefield solve's
-posterior-mean position (widefield.fringe_posterior -> finish: r_pm) with respect to its inputs I, Sig (or the factor L), C.
+posterior-mean position (widefield.fringe_posterior -> finish: r_pm) with respect to its inputs I and Sig (or the factor L).
 
 Why not autograd through the solver: widefield.pattern_solve_all runs 30 Levenberg-Marquardt iterations with accept / reject
 (torch.where on the cost), box clamps and a min over the kinetic starts, on n x H x n_k rows; unrolled autograd would carry all
@@ -79,14 +79,13 @@ def _solve_inputs_typed(o, cal):
     Sig = PS._mm(L, L.transpose(1, 2)) + 1e-3 * torch.eye(I.shape[1], device=I.device, dtype=dt)
     r0 = torch.stack([o['x'], o['y']], 1).to(dt) - torch.tensor(cal['prior_off'], device=I.device, dtype=dt)[None]
     sp = o['lsxy'].to(dt).exp()
-    Cj = o['C'].to(dt)
     a = float(cal.get(PS.CS_KEY, 1.0))
     if a != 1.0:
-        Sig = (a * a) * Sig; Cj = a * Cj
-    return I, Sig, r0, sp, ph, Cj
+        Sig = (a * a) * Sig
+    return I, Sig, r0, sp, ph
 
 
-def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=None):
+def _optimum_ift(o, I, Sig, r0, sp, pt, cmult, kin, dr, box, polish=None):
     """per (row, start) optimum of one model with implicit gradients: (p [n, H, 6] differentiable in theta, cost [n, H] (envelope)).
     When cmult > 0 the production LM's point is first polished to a stationary point of its own cost (exact-Hessian projected Newton
     with backtracking, theta fixed): with cmult > 0 the LM's normal equations leave out the dependence of Sigma(p) on mu(p) and of
@@ -116,10 +115,10 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=None):
         x = Pz.index_copy(1, ci, qv)
         return torch.cat([x[:, :3], x[:, 2:3], x[:, 4:]], 1)            # B copy in col 3 (the solver keeps p[:, 3] = p[:, 2])
 
-    def make_cost(Iv, Cv, Sv):
+    def make_cost(Iv, Sv):
         Lfix, Sg, ld0 = _theta(Iv, Sv, cmult)
         def cost(qv):
-            return PS._eval(full(qv), pt[ri], Iv[ri], r0[ri], PS.prior_whitener(sp)[ri], Cv[ri], sel(Lfix), sel(Sg), sel(ld0), float(cmult), kin, Tn)[3]
+            return PS._eval(full(qv), pt[ri], Iv[ri], r0[ri], PS.prior_whitener(sp)[ri], sel(Lfix), sel(Sg), sel(ld0), float(cmult), kin, Tn)[3]
         return cost
 
     def derivs(cost, qv, create):
@@ -179,7 +178,7 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=None):
     # 1. polish at fixed theta (needed when cmult > 0 where LM's GN normal equations omit dSigma/dp and d log det / dp)
     q = Pz[:, cols].clone()
     if polish > 0:
-        cost0 = make_cost(I.detach(), Cj.detach(), Sig.detach())
+        cost0 = make_cost(I.detach(), Sig.detach())
         for _ in range(polish):
             c, g, Hs = derivs(cost0, q, False)
             Bmat, free = basis_and_free(q, g, Hs)
@@ -198,27 +197,27 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=None):
             q = qn
             if rel < eps_tol: break
     # 2. implicit derivative at the stationary point with theta live
-    cost1 = make_cost(I, Cj, Sig)
+    cost1 = make_cost(I, Sig)
     c, g, Hs = derivs(cost1, q.detach().requires_grad_(True), True)
     Bmat, free = basis_and_free(q, g.detach(), Hs)
-    qd = q.detach() - damped_step(g, Hs, Bmat, free)
+    qd = q.detach() - damped_step(g - g.detach(), Hs, Bmat, free)
     p = torch.where(ok[:, None], full(qd), P)
     gt_det = (Bmat.transpose(1, 2) @ g.detach()[..., None])[..., 0]
     return p.view(n, H, 6), torch.where(ok, c, torch.full_like(c, float('inf'))).view(n, H), float(gt_det[free].abs().max()) if free.any() else 0.0
 
 
-def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, Cj, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
+def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
                           compile='off', polish=None):
     """widefield.fringe_posterior with implicit gradients of r_pm (module doc) -> the model_average dict (r_pm differentiable)"""
     with torch.no_grad():
         dr = PS.start_offsets(pt, r0, bases, nf)
         kw = dict(iters=iters, box=box, cmult=cmult, compile=compile)
-        o0 = PS.pattern_solve_all(I.detach(), Sig.detach(), r0, sp, pt, dr, Cj.detach(), kinetics=False, **kw) if kin != 'kinetic' else None
-        o1 = PS.pattern_solve_all(I.detach(), Sig.detach(), r0, sp, pt, dr, Cj.detach(), kinetics=True, **kw) if kin != 'none' else None
+        o0 = PS.pattern_solve_all(I.detach(), Sig.detach(), r0, sp, pt, dr, kinetics=False, **kw) if kin != 'kinetic' else None
+        o1 = PS.pattern_solve_all(I.detach(), Sig.detach(), r0, sp, pt, dr, kinetics=True, **kw) if kin != 'none' else None
     def live(o, k_):
         if o is None:
             return None
-        p, c, gmax = _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, k_, dr, box, polish=polish)
+        p, c, gmax = _optimum_ift(o, I, Sig, r0, sp, pt, cmult, k_, dr, box, polish=polish)
         od = dict(o)
         od['r'] = torch.where(torch.isfinite(p[..., :2]), p[..., :2], o['r'].to(p.dtype))
         od['nll'] = torch.where(torch.isfinite(o['nll']), c, o['nll'].to(c.dtype))
@@ -227,9 +226,9 @@ def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, Cj, nf=1, box=1.5, kin='ave
 
 
 def solve_emitters_diff(o, pt_win, b, cal, nf=1, kin='average', **opts):
-    """widefield.solve_emitters with implicit gradients of r (= r_pm) in o['I'], o['L'], o['C'] (s / s_cal without gradient)"""
-    I, Sig, r0, sp, ph, Cj = _solve_inputs_typed(o, cal)
-    s = fringe_posterior_diff(I, Sig, r0.detach(), sp.detach(), C.scale_rel(pt_win[b].to(I.dtype), o.get('relg')), [r0.detach()], Cj, nf=nf,
+    """widefield.solve_emitters with implicit gradients of r (= r_pm) in o['I'], o['L'] (s / s_cal without gradient)"""
+    I, Sig, r0, sp, ph = _solve_inputs_typed(o, cal)
+    s = fringe_posterior_diff(I, Sig, r0.detach(), sp.detach(), C.scale_rel(pt_win[b].to(I.dtype), o.get('relg')), [r0.detach()], nf=nf,
                               box=cal['box'], kin=kin, temp=cal['mix_T'], cmult=PS.brightness_noise(cal), **opts)
     with torch.no_grad():
         f = PS.finish({k: (v.detach() if torch.is_tensor(v) else v) for k, v in s.items()}, I.detach(), Sig.detach(), r0, sp)

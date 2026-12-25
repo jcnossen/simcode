@@ -32,18 +32,17 @@ def test_shapes_init_loss(T, C, d, cov):
     o = net(DI.net_inputs(v))
     n, K = 5, T*C
     assert o['I'].shape == (n, T, C) and o['bg'].shape == (n, T, C) and o['sd_bg'].shape == (n, T, C)
-    assert o['L'].shape == (n, K, K) and o['Cpl'].shape == (n, K, d) and o['sig'].shape == (n, T, C)
-    # zero-initialised heads: I = A, bg = b0, no coupling, diagonal L
+    assert o['L'].shape == (n, K, K) and o['sig'].shape == (n, T, C)
+    # zero-initialised heads: I = A, bg = b0, diagonal L
     assert torch.allclose(o['I'], o['A'][:, None, None].expand(n, T, C))
     assert torch.equal(o['bg'], o['b0'])
-    assert torch.count_nonzero(o['Cpl']) == 0
     assert torch.allclose(o['L'], torch.diag_embed(o['L'].diagonal(dim1=1, dim2=2)), atol=1e-5)
     loss, parts, _ = DI.loss_of(net, v, 1.0)
     assert torch.isfinite(loss)
     loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in net.parameters() if p.grad is not None)
-    assert net.head.weight.grad.abs().sum() > 0          # the zero-initialised covariance / coupling head gets gradient
-    for k in ('nll', 'nll_p', 'nll_bg', 'C_rel', 'zp_rms'):
+    assert net.head.weight.grad.abs().sum() > 0          # the zero-initialised covariance head gets gradient
+    for k in ('nll', 'nll_p', 'nll_bg'):
         assert math.isfinite(parts[k])
 
 
@@ -74,22 +73,17 @@ def test_border_median_invalid_pixels():
     assert torch.isfinite(DI.border_median(y, valid)).all()
 
 
-def test_coupling_and_marginal():
+def test_covariance_and_nll():
     torch.manual_seed(1)
     net = DI.DirectIntNet(T=6, C=1, d=2, ch=16, ch2=16, dm=32, nlayer=1, nhead=2)
     with torch.no_grad():
         net.head.bias.normal_(0, 0.1)
     v = _batch()
     o = net(DI.net_inputs(v))
-    assert torch.count_nonzero(o['Cpl']) > 0
-    Lm = DI.marginal_chol(o)
-    S = o['L']@o['L'].transpose(1, 2) + o['Cpl']@o['Cpl'].transpose(1, 2)
-    assert torch.allclose(Lm@Lm.transpose(1, 2), S, rtol=1e-3, atol=1e-2)
+    S = o['L']@o['L'].transpose(1, 2)
     assert torch.allclose(o['sig'].reshape(5, 6), S.diagonal(dim1=1, dim2=2).sqrt(), rtol=1e-4)
-    # nll_int with zero position error and zero coupling = a plain Gaussian NLL
-    zp = torch.zeros(5, 2)
-    nll, z = DI.nll_int(o, v['It'], zp)
-    r = (v['It'] - o['I']).reshape(5, 6) - (o['Cpl']*zp[:, None]).sum(-1)
+    nll, z = DI.nll_int(o, v['It'])
+    r = (v['It'] - o['I']).reshape(5, 6)
     assert torch.allclose(o['L']@z[..., None], r[..., None], atol=1e-2)
 
 

@@ -37,13 +37,3 @@ def test_wide_refuses_other_batches_and_mixing():
         g.emitter_batch(2, preset='0.5nM')
     with pytest.raises(ValueError):
         TrainingBatches(16, 16, 6, preset='narrow')
-
-
-def test_mix_presets_refused_with_wide():
-    from types import SimpleNamespace
-    from simcode.detector.sim import SimWindow
-    sim = SimWindow.__new__(SimWindow)
-    sim.batch, sim.seed = 4, 1
-    sim.live = SimpleNamespace(gen=SimpleNamespace(preset='wide'), source=None)
-    with pytest.raises(ValueError):
-        sim.mixed_scene(2)

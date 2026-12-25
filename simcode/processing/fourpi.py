@@ -167,9 +167,9 @@ class _DiskStream:
         self.paths.clear()
 
 
-def _stage_a_keys(wls_free, field, has_cpl=False):
-    if wls_free and has_cpl:
-        return ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'Cpl', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
+def _stage_a_keys(wls_free, field, is_fw4=False):
+    if wls_free and is_fw4:
+        return ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
     if wls_free:
         return ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'Wsum', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
     if field:
@@ -196,7 +196,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
     jb = int(getattr(a, 'joint_batch', 4))
     if wls_free:
         jb = max(jb, 8)
-    keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
+    keys = _stage_a_keys(wls_free, field, is_fw4=is_fw4)
     acc = {k: [] for k in keys}
     luts_use = ctx.get('luts_use') or ([J.lut] if getattr(J, 'luts_angle', None) is None else list(J.luts_angle))
     with torch.no_grad():
@@ -268,7 +268,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
                 vals = (('w', b_t + s0 + a0 // T), ('cx', cx_t), ('cy', cy_t), ('doff', doff_t), ('ah', ah),
                         ('dxy', det_t['dxy']), ('z', det_t['z']), ('ls', sig.log()), ('I', ho['I'].sum(2)),
                         ('pdet', det_t['p']), ('nn', dd_t), ('bgc', bgc),
-                        ('Y', ho['I'][..., None]), ('Lb', ho['L']), ('Cpl', ho['Cpl']))
+                        ('Y', ho['I'][..., None]), ('Lb', ho['L']))
             elif wls_free:
                 pre = (det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1)
                 kp_idx = torch.nonzero(pre)[:, 0]
@@ -338,9 +338,7 @@ def _build_chunk_out(R, a, ctx, wls_free, field):
             o = dict(bgc=g('bgc').float(), cs=torch.exp(g('ah').float()).mean(1))
             out_d = dict(Y=g('Y'), Lb=g('Lb'), dxy=dxy_, z=z_, ls=g('ls').float(),
                          p0=torch.stack([dxy_[:, 0], dxy_[:, 1], z_], 1))
-            if 'Cpl' in R:
-                out_d['C'] = g('Cpl').float()
-            else:
+            if 'Wsum' in R:
                 out_d['Wsum'] = g('Wsum')
                 out_d['sb'] = torch.full((m, 4), a.sb, device=d)
             return out_d, o
@@ -485,7 +483,7 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     pf = Prefetch(rd, plan)
     field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
     is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
-    keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
+    keys = _stage_a_keys(wls_free, field, is_fw4=is_fw4)
     tmp_dir = os.environ.get('FOURPI_TMP_DIR') or getattr(a, 'tmp_dir', None)
     disk_keys = ('Wq', 'img', 'bt', 'Wp') if (tmp_dir and not wls_free) else ()
     dstream = _DiskStream(tmp_dir, f'{a.cell}_{fi}_{os.getpid()}', disk_keys) if disk_keys else None
@@ -509,7 +507,7 @@ def process_file(rd, fr, ctx, a, fi, nfr):
             R.update(dstream.finalize())
         n = len(R['w'])
         tA = time.time() - t0
-        mem_keys = ('Y', 'Lb', 'Cpl' if is_fw4 else 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
+        mem_keys = (('Y', 'Lb') if is_fw4 else ('Y', 'Lb', 'Wsum')) if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
         mem = sum(R[k].nbytes for k in mem_keys if k in R and k not in disk_keys) / 1e9
         tag_m = 'WLS-free' if wls_free else ('field' if field else 'local')
         print(f'{a.cell} {fi}: {n} candidates ({n / max(nfr // T, 1):.1f} per window), {tag_m} {mem:.2f} GB in RAM, read + detector + intensity {tA:.0f}s', flush=True)
@@ -952,13 +950,13 @@ class MultiGPUFourPiPool:
             on_read_done()
 
         is_fw4 = bool(self.meta.get('is_fw4', False))
-        keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
+        keys = _stage_a_keys(wls_free, field, is_fw4=is_fw4)
         valid_chunks = [cr for cr in chunk_results if cr is not None]
         R = {k: np.concatenate([cr[k] for cr in valid_chunks]) if valid_chunks else np.zeros(0) for k in keys}
         del chunk_results, valid_chunks
         n = len(R['w'])
         tA = time.time() - t0
-        mem_keys = ('Y', 'Lb', 'Cpl' if is_fw4 else 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
+        mem_keys = (('Y', 'Lb') if is_fw4 else ('Y', 'Lb', 'Wsum')) if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
         mem = sum(R[k].nbytes for k in mem_keys if k in R) / 1e9
         tag_m = 'WLS-free' if wls_free else ('field' if field else 'local')
         print(f'{a.cell} {fi} [1-reader x {self.n_workers}-GPU]: {n} candidates ({n / max(nfr // T, 1):.1f} per window), '
@@ -971,7 +969,7 @@ class MultiGPUFourPiPool:
         psi_t, m_t, patf, k2, selp = _estimate_pattern(R, Xp, cx, cy, self.pat0, a, fi, 'cpu')
         psi_np = psi_t.numpy(); m_np = m_t.numpy()
 
-        solve_keys = ('Y', 'Lb', 'Cpl' if is_fw4 else 'Wsum', 'dxy', 'z', 'ls', 'doff', 'bgc', 'ah') if wls_free else tuple(R.keys())
+        solve_keys = (('Y', 'Lb') if is_fw4 else ('Y', 'Lb', 'Wsum')) + ('dxy', 'z', 'ls', 'doff', 'bgc', 'ah') if wls_free else tuple(R.keys())
 
         # Stage C: Phase field sharded across all N GPU workers
         cand = np.nonzero((Tsum > 800) & (R['nn'] > 4))[0]

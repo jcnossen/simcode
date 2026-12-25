@@ -489,7 +489,6 @@ class FourPiSolve:
         dev = o['Y'].device; n = o['Y'].shape[0]; T = self.T; z_lo, z_hi = self.zr
         if mode == 'kin' and T < 2: raise ValueError("FourPiSolve: mode 'kin' needs T >= 2 frames")
         Y = o['Y']; Lb = o['Lb']
-        Cpl = o.get('C')
         full_ctx = dict(p0=o.get('p0'), Wsum=o.get('Wsum'), W=o.get('W'), W_per_angle=bool(o.get('W_per_angle', False)),
                         k2=o.get('k2'), delta=o.get('delta'), lut_i=o.get('lut_i'))
         self._ctx = full_ctx
@@ -502,7 +501,6 @@ class FourPiSolve:
             if idx is None:
                 ctx_s = full_ctx
                 Y_s, Lb_s, Phi_s, doff_s = Y, Lb, Phi0, doff
-                Cpl_s = Cpl
                 m_s, psi_s, mu_s, sp_s, sb_s = m, psi, mu_p, sp, sb_full
                 ns = n
             else:
@@ -516,7 +514,6 @@ class FourPiSolve:
                     lut_i=None if full_ctx['lut_i'] is None else full_ctx['lut_i'][idx],
                 )
                 Y_s, Lb_s, Phi_s, doff_s = Y[idx], Lb[idx], Phi0[idx], doff[idx]
-                Cpl_s = None if Cpl is None else Cpl[idx]
                 m_s = None if m is None else m[idx]
                 psi_s = None if psi is None else psi[idx]
                 mu_s, sp_s = mu_p[idx], sp[idx]
@@ -524,12 +521,6 @@ class FourPiSolve:
                 ns = len(idx)
             pred, J = self.model(th_s, mode, Phi_s, doff_s, m_s, psi_s, fit_phi, ctx=ctx_s, k2=k2)
             r = Y_s - pred
-            if Cpl_s is not None:
-                zp_s = (th_s[:, :3] - mu_s) / sp_s
-                r = (r.reshape(ns, -1) + (Cpl_s * zp_s[:, None, :]).sum(-1)).reshape_as(r)
-                J = J.clone()
-                Jf = J.reshape(ns, -1, th_s.shape[1])
-                Jf[:, :, :3] = Jf[:, :, :3] - Cpl_s / sp_s[:, None, :]
             if Lb_s.dim() == 3:
                 ru = torch.linalg.solve_triangular(Lb_s, r.reshape(ns, -1, 1), upper=False)[..., 0]
                 Ju = torch.linalg.solve_triangular(Lb_s, J.reshape(ns, -1, th_s.shape[1]), upper=False)
@@ -585,7 +576,8 @@ class FourPiSolve:
                 st = torch.nan_to_num(st, nan=0.0, posinf=0.0, neginf=0.0)     # a non-finite step is a rejected step (identity for finite steps)
                 th_a = th[act]
                 tn_a = th_a + st
-                xy_lim = float(self.tab_lim[0]) if self.tab_lim is not None else 3.0
+                tab_lim = getattr(self, 'tab_lim', None)
+                xy_lim = float(tab_lim[0]) if tab_lim is not None else 3.0
                 tn_a[:, 2] = tn_a[:, 2].clamp(z_lo, z_hi); tn_a[:, :2] = tn_a[:, :2].clamp(-xy_lim, xy_lim)
                 if mode == 'kin':
                     tn_a[:, 3] = tn_a[:, 3].clamp(min=1.0); tn_a[:, 4] = tn_a[:, 4].clamp(-1.0, T - 0.1)

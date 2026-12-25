@@ -3,10 +3,7 @@ exactly the call of processing/pattern_solve.run_chunk_pattern_solve) on simulat
 
 Solve inputs per detection (all detections with p >= p_min, as the pipeline's pass-1 rows):
   I [n, T]        the estimator's per-frame photons
-  L [n, T, T]     the CONDITIONAL covariance factor of I given the detector's position error (direct / hybrid / framewise: o['L'];
-                  networks without a coupling: their own L, C = 0 - what processing/front.py writes for them)
-  C [n, T, 2]     the position-intensity coupling, convention I_true = I + C rp + L e, rp = (p_true - r0) / sp (= the estimators' Cpl;
-                  tests/test_widefield_coupling.py)
+  L [n, T, T]     the Cholesky covariance factor of I (o['L'])
   x, y, lsxy      the detector position and log calibrated sigma (sigma_scale applied: the pipeline's sx, sy)
   pattern         the TRUE per-frame window pattern (the pipeline uses its estimated pattern + intensity map: not part of this eval)
   cal             the model's solve calibration (box 1.5, mix_T 1, prior_off 0: processing defaults / cal_detector.json) + the
@@ -88,9 +85,9 @@ def consistent_bound(pt, x, y, Ni, var_I, K, sp=None, onf=None):
 
 
 # ------------------------------------------------------------------------------------------------ production solve
-def solve_input(I, L, C, pos_det, lsig):
-    """the solve's front-end dict (processing/pattern_solve: o = I, L, C, x, y, lsxy) of one batch (window coordinates)"""
-    return dict(I=I.float(), L=L.float(), C=C.float(), x=pos_det[:, 0].float(), y=pos_det[:, 1].float(), lsxy=lsig.float())
+def solve_input(I, L, pos_det, lsig):
+    """Front-end dict (I, L, x, y, lsxy) of one batch (window coordinates)."""
+    return dict(I=I.float(), L=L.float(), x=pos_det[:, 0].float(), y=pos_det[:, 1].float(), lsxy=lsig.float())
 
 
 def production_solve(o, pt, cal, chunk=16384):
