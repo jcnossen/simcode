@@ -21,6 +21,7 @@ from simcode.detector.sigma_scale import load as load_scale
 from simcode.detector.sim4pi import Sim4Pi
 from . import direct_int as DI
 from . import framewise_int_4pi as F4
+from . import isolated_crlb as ISO
 from .emitter_net import save_intensity_net
 from .train_fourpi_direct import _slope_terms
 from .train_framewise import slope_schedule, slow_slope_lambdas, step_slow_slope_controller, update_slope_freeze
@@ -39,6 +40,7 @@ DEFAULTS = dict(
     stage='maps', val_solve=False, w_anchor=0.5, max_solve=512,
     solve_mode='auto', solve_iters=20, solve_coh=1.0, solve_zstarts=(-0.5, 0.0, 0.5),
     solve_sig_floor_xy=0.02, solve_sig_floor_z=0.002, px_nm=108.33,
+    iso_fraction=0., iso_weight=1., iso_photons=[400., 8000.], iso_z_range=[-0.4, 0.4], iso_val_per_bin=32,
 )
 
 
@@ -144,10 +146,13 @@ class Framewise4PiTask:
     val_solve = False
     sv_val_bank = None
     sv_train_bank = None
+    iso_batch = 0
+    iso_val = ()
 
     def setup(self, cfg, di):
         dev = di['dev']
         self.cfg = cfg
+        self.dense_batch, self.iso_batch = ISO.split_batch(cfg)
         self.A, _ = load_base(cfg['base'], dev)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
         net = F4.FramewiseIntNet4Pi(**cfg['model']).to(dev)
@@ -193,24 +198,43 @@ class Framewise4PiTask:
                 dd = nn_dist(det['b'], det['ctr'][:, 0, 0], det['ctr'][:, 0, 1])
                 v['nn'] = dd[v['ie']]
             out.append(v)
+        if self.iso_batch:
+            self.iso_val = []
+            chunk = max(1, int(cfg.get('val_batch', cfg['batch'])) // 4)
+            for i in range(0, cfg['iso_val_per_bin'], chunk):
+                n = 4 * min(chunk, cfg['iso_val_per_bin'] - i)
+                self.iso_val.append(ISO.prepare_4pi(S, out[0]['img'].shape[-1], self.A, self.cal, cfg,
+                                                    int(cfg['seed']) + 7919 + i, n, validation=True))
         return out
 
     def train_stream(self, cfg, di, start_step, steps):
-        S = make_sim4pi(cfg, int(cfg['seed']) + di['rank'] * 100003, cfg['batch'])
+        seed = int(cfg['seed']) + di['rank'] * 100003
+        S = make_sim4pi(cfg, seed, self.dense_batch)
         if self.stage == 'solve' and self.sv_train_bank is None:
             self.sv_train_bank = build_flat_solver_bank(S, coh=float(cfg.get('solve_coh', 1.0)))
         K = int(cfg['model'].get('K', 17))
         for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
             v = F4.prepare_4pi(S, self.A, sc, cfg['p_min_train'], K, self.cal)
+            if self.iso_batch:
+                v['iso'] = ISO.prepare_4pi(S, v['img'].shape[-1], self.A, self.cal, cfg,
+                                           seed + 0x71a1 + s_idx * 0x9e3779b1, self.iso_batch)
             v['step'] = s_idx
             yield s_idx, v
 
     def _lambdas(self, raw_net, step, cfg):
         return slow_slope_lambdas(raw_net, step, cfg)
 
+    def _blend(self, dense, isolated):
+        f = self.cfg['iso_fraction']
+        return (1 - f) * dense + f * self.cfg['iso_weight'] * isolated
+
     def step_loss(self, net, raw_net, v, cfg):
         step = int(v.get('step', 0)); self.cur_step = step
-        fd, ho = net(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+        iso = v.get('iso')
+        if iso is None:
+            fd, ho = net(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+        else:
+            fd, ho, iso_ho = ISO.mixed_forward_4pi(net, v, iso)
         loss, parts = F4.hybrid_loss_4pi(fd, ho, v, self.w, map_norm=cfg['map_norm'])
         o = F4.matched_outputs_4pi(ho, v)
         sc = self.slope_cfg
@@ -223,6 +247,11 @@ class Framewise4PiTask:
             lpos, ppos = self._solve_loss(o, v, cfg)
             parts.update(ppos, stage1=float(loss.detach()))
             loss = lpos + float(cfg.get('w_anchor', 0.5)) * loss
+            if iso is not None and len(iso['ie']) and self.sv_train_bank:
+                err2 = ISO.errors_4pi(iso_ho, iso, self.sv_train_bank, cfg, training=True)
+                aux = (err2 / iso['var']).mean()
+                parts.update(iso_loss=float(aux.detach()), dense_loss=float(loss.detach()))
+                loss = self._blend(loss, aux)
         if not torch.isfinite(loss):
             raise ValueError('non-finite loss')
         parts.update({f'lam_b{i}': float(x) for i, x in enumerate(raw_net.slope_lambda.tolist())})
@@ -302,6 +331,8 @@ class Framewise4PiTask:
                            POS_K2=c(v['k2']), POS_ON=c(v['on_all']) if 'on_all' in v else np.ones(n, np.float32))
             for k, x in rec.items():
                 acc.setdefault(k, []).append(x)
+        iso_metrics = (ISO.evaluate_4pi(net, self.iso_val, self.sv_val_bank, self.cfg)
+                       if (self.iso_batch and self.sv_val_bank) else {})
         if was:
             net.train()
         D = {k: np.concatenate(x) for k, x in acc.items()}
@@ -381,6 +412,10 @@ class Framewise4PiTask:
                 res['val_pos_nll'] = float((0.5 * (e[use] / s_c[use]) ** 2 + np.log(s_c[use])).sum(1).mean())
                 res['val_stage1'] = res['val_nll']
                 res['val_nll'] = res['val_pos_nll'] + float(self.cfg.get('w_anchor', 0.5)) * res['val_stage1']
+        if iso_metrics:
+            res.update(iso_metrics, val_dense_nll=res['val_nll'])
+            if 'iso_loss' in iso_metrics:
+                res['val_nll'] = self._blend(res['val_dense_nll'], res['iso_loss'])
         update_slope_freeze(net, ctl, res, self.cur_step, self.cfg)
         return res
 
@@ -401,7 +436,11 @@ class Framewise4PiTask:
                    f'bias={g("pos_bias_x_nm"):+.2f}/{g("pos_bias_y_nm"):+.2f}/{g("pos_bias_z_nm"):+.2f}nm '
                    f'z_rms={g("pos_cal_z_rms_xy"):.2f}/{g("pos_cal_z_rms_z"):.2f} '
                    f'wf={g("pos_wf_xy"):.3f}/{g("pos_wf_z"):.3f}'
-                   if self.val_solve else ''))
+                   if self.val_solve else '')
+                + (f' | isolated={g("iso_n")}/{g("iso_total")} RMSE/CRLB={g("iso_ratio"):.3f} '
+                   f'(xy={g("iso_ratio_xy"):.3f} z={g("iso_ratio_z"):.3f}) '
+                   f'bins=[{",".join(format(g(f"iso_ratio_b{i}"), ".2f") for i in range(4))}]'
+                   if self.iso_batch else ''))
 
 
 def main(argv=None):
