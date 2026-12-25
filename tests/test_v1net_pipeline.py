@@ -70,13 +70,13 @@ def stand_in_maps(A, x):
     return out, out[:, 0].clone()
 
 
-def model_folder(d, stage='base'):
-    """A detection-network-only model folder (no Stage-2 weights needed); stage != 'base' is refused."""
+def model_folder(d):
+    """A detection-network-only model folder."""
     from simcode.detector.model import DetectorNet
     os.makedirs(d, exist_ok=True)
     torch.manual_seed(0)
     torch.save(DetectorNet(**SMALL).state_dict(), f'{d}/detector.pt')
-    json.dump(dict(model=SMALL, stage=stage, photon_label='detected'), open(f'{d}/detector.json', 'w'))
+    json.dump(dict(model=SMALL, photon_label='detected'), open(f'{d}/detector.json', 'w'))
     json.dump(dict(bin='N', edges=[0, 1000, 1e9], sz=[1.0, 1.0]), open(f'{d}/sigma_scale.json', 'w'))
     json.dump(dict(tiny=dict(detector='detector.pt', detector_json='detector.json', sigma_scale='sigma_scale.json', psf=CALIB)),
               open(f'{d}/model.json', 'w'))
@@ -106,13 +106,8 @@ def test_front_columns(monkeypatch):
 
 
 def test_refused():
-    from simcode.detector import infer
     from simcode import run as R
     with tempfile.TemporaryDirectory() as d:
-        for st in ('int', 'p2', 'p2det'):
-            model_folder(f'{d}/{st}', stage=st)
-            with pytest.raises(ValueError, match='stage'):
-                infer.load_model(f'{d}/{st}/detector.pt', dev='cpu')
         model_folder(f'{d}/m')
         json.dump(dict(tiny=dict(psf=CALIB)), open(f'{d}/m/model.json', 'w'))            # no detector weights
         with pytest.raises(SystemExit):

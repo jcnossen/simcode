@@ -64,10 +64,7 @@ def lr_at(step, cfg):
 def run_tag(out):
     """Short run tag for the process title."""
     n = Path(out).resolve().parent.name
-    for pfx in ('v1net_', 'detector_'):
-        if n.startswith(pfx):
-            return n[len(pfx):]
-    return n
+    return n[len('detector_'):] if n.startswith('detector_') else n
 
 
 def make_sim(cfg, seed, batch):
@@ -100,8 +97,6 @@ def prefetch_source(cfg, seed, batch, steps, start=0):
 
 
 def build(cfg, dev='cuda'):
-    if cfg.get('stage', 'base') != 'base':
-        raise ValueError(f"stage {cfg['stage']!r}: only 'base' detection networks are supported")
     return DetectorNet(**cfg['model']).to(dev)
 
 
@@ -113,7 +108,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = dict(seed=20261124, batch=16, size=40, halo=0, lr=1e-4, weight_decay=1e-3, warmup=512, decay_every=40000, decay_gamma=0.5,
                count_loss_weight=0.01, gmm_components=0, val_batches=16, save_every=10000, ckpt_every=None, log_every=1000, model={},
-               resume=True, stage='base', scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None,
+               resume=True, scene='sim', init=None, tb_image_every=5000, tb_crlb_every=10000, label_min=None,
                photon_label='model', prefetch_workers=0)
     cfg.update(json.loads(a.config.read_text()))
     if a.steps: cfg['steps'] = a.steps
@@ -171,7 +166,7 @@ def main(argv=None):
         net.load_state_dict(s['net'])
     dnet = net
     if ctx.on:
-        net, dnet = ddp.wrap_detection(net, ctx, cfg.get('ddp_find_unused', False))
+        net, dnet = ddp.wrap_detection(net, ctx, False)
     loss_fn = net.create_loss(count_loss_weight=cfg['count_loss_weight'], gmm_components=cfg['gmm_components']).to(dev)
     from lion_pytorch import Lion
     groups = [dict(params=[p for p in net.parameters() if p.requires_grad], lr_scale=1.)]
@@ -259,7 +254,7 @@ def main(argv=None):
     stream.close()
     if ctx.main:
         torch.save(net.state_dict(), out / 'detector.pt')
-        meta = dict(model=cfg['model'], stage='base', scene=cfg['scene'], steps=cfg['steps'],
+        meta = dict(model=cfg['model'], scene=cfg['scene'], steps=cfg['steps'],
                     units='x, y px (centre integer), z um, N / N_i photoelectrons (window sum / per frame), bg window sum',
                     photon_label=cfg['photon_label'])
         (out / 'detector.json').write_text(json.dumps(meta, indent=1))

@@ -57,7 +57,7 @@ def context(c, device=None):
     from simcode.detector.sigma_scale import load as load_scale
     d = dev if device is None else device
     f = c['fourpi']
-    det_path = f.get('detector') or f.get('detection_network')
+    det_path = f.get('detector')
     if not det_path:
         raise ValueError(f"{c['name']}: fourpi.detector is required")
     if not f.get('psf'):

@@ -199,12 +199,12 @@ def test_config_names():
         pass
     # a model folder: model.json with one model, file names relative to the folder (absolute ones kept)
     with tempfile.TemporaryDirectory() as d:
-        M = dict(v1net_sigma_scale='sigma_scale.json')
-        json.dump({'mfold': dict(M, v1net='v1net.pt', v1net_int=os.path.abspath(f'{d}/int.json')), '_recipe': {}}, open(f'{d}/model.json', 'w'))
+        M = dict(sigma_scale='sigma_scale.json')
+        json.dump({'mfold': dict(M, detector='detector.pt', intensity=os.path.abspath(f'{d}/int.json')), '_recipe': {}}, open(f'{d}/model.json', 'w'))
         for p in (d, f'{d}/model.json'):
             F = config.model_set(p)
-            assert F['name'] == 'mfold' and F['v1net'] == os.path.join(d, 'v1net.pt') and F['v1net_int'] == os.path.abspath(f'{d}/int.json') and F['folder'] == d
-        for k in ('det', 'emitter_pass2'):                               # legacy first-design model keys are refused ('detector' is now the canonical v2 key)
+            assert F['name'] == 'mfold' and F['detector'] == os.path.join(d, 'detector.pt') and F['intensity'] == os.path.abspath(f'{d}/int.json') and F['folder'] == d
+        for k in ('det', 'emitter_pass2', 'v1net', 'v1net_int'):          # removed legacy model keys are refused
             json.dump({'old': dict(M, **{k: 'det_x.pt'})}, open(f'{d}/old.json', 'w'))
             try: config.model_set(f'{d}/old.json'); assert False
             except ValueError: pass

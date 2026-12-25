@@ -216,10 +216,10 @@ def model_file(path):
 
 
 def model_record(name, definition, files):
-    """files: {role: absolute path} of the files actually used (v1net, cal, cal_pass2, v1net_int, ...)"""
+    """files: {role: absolute path} of the files actually used (detector, cal, intensity, ...)"""
     F = {k: model_file(v) for k, v in files.items() if v}
     d = {k: config.resolve(v) for k, v in (definition or {}).items() if isinstance(v, str) and k not in ('name', 'psf')}
-    used = ('v1net',)
+    used = ('detector',)
     same = all(os.path.abspath(files[r]) == os.path.abspath(d[r]) for r in used if r in files and r in d)
     r = dict(name=name, definition=definition, files_are_the_models=bool(same), files=F)
     if not same: r['note'] = 'the network files given on the command line are not those of the named model: the files below are what was used'

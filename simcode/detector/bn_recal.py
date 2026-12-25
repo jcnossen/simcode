@@ -69,7 +69,7 @@ def calib_batches(S, n_scenes, seed, dev, use_rn=False):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--src', type=Path, required=True, help='the checkpoint (detector.pt or v1net.pt); metadata json and '
+    ap.add_argument('--src', type=Path, required=True, help='the checkpoint (detector.pt); metadata json and '
                     'config.resolved.json are read from its folder')
     ap.add_argument('--out', type=Path, required=True, help='new model folder (must not hold existing weights)')
     ap.add_argument('--n_scenes', type=int, default=256, help='calibration scene batches (x the recipe batch windows)')
@@ -84,12 +84,10 @@ def main(argv=None):
     meta = json.loads(Path(metadata_path(src)).read_text())
     cfgp = (a.config or src.parent/'config.resolved.json').resolve()
     cfg = json.loads(cfgp.read_text())
-    if meta.get('stage', 'base') != 'base':
-        raise ValueError(f"stage {meta.get('stage')!r}: only 'base' models")
     if 'seed' in cfg and a.seed in (cfg['seed'], cfg['seed'] + 7):
         raise ValueError(f'seed {a.seed} is the training / validation seed of the run')
     out_pt = a.out / 'detector.pt'
-    if out_pt.exists() or (a.out / 'v1net.pt').exists():
+    if out_pt.exists():
         raise FileExistsError(f'{a.out} already contains weights')
     dev = 'cuda'
     torch.backends.cuda.matmul.allow_tf32 = False; torch.backends.cudnn.allow_tf32 = False

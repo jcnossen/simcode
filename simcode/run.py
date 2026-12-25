@@ -68,7 +68,7 @@ def build_parser():
     ap.add_argument('--calib', default='', help='in-situ PSF / camera calibration json (e.g. insitu/calib_1809_2_psf_v2.json)')
     ap.add_argument('--out', required=True)
     ap.add_argument('--model', default='', help='the model (required, or from --config): the path of a model folder with a model.json '
-                    '(a detection-network model: keys v1net, v1net_int, ...), or a name of simcode/models.json')
+                    '(keys detector, intensity, sigma_scale, ...), or a name of simcode/models.json')
     ap.add_argument('--claim', type=int, default=0, help='1: several copies of this command share the chunks (one copy per GPU)')
     ap.add_argument('--min_free_gb', type=float, default=2.0, help='a chunk is not started with less free space on the output file system')
     ap.add_argument('--crop', default='', help='output region x0,y0,size (px); default: the whole frame (a --dataset: its crop)')
@@ -77,12 +77,9 @@ def build_parser():
     ap.add_argument('--nframes', type=int, default=0)
     ap.add_argument('--drift', default='', help='optional drift [F,2] px (e.g. DME output): the tables get x_dc, y_dc and the '
                     'selection region uses the corrected positions')
-    ap.add_argument('--intensity_map', type=int, default=1, choices=(0, 1), help='deprecated (2026-11-19): the pattern stage always '
-                    'estimates the per-orientation intensity map over the field of view (processing/pattern_estimation.estimate_relmap); '
-                    '0 is ignored with a warning')
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to the model photons the '
                     'pattern estimation constants were set in (run_uncalibrated --phot_scale): 0 = auto (1, or '
-                    'processing/v1net_front.V1_PHOT_RATIO for detected photon labels); e.g. the measured detected / model photon ratio of a data set')
+                    'processing/front.PHOT_RATIO for detected photon labels); e.g. the measured detected / model photon ratio of a data set')
     ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment per 6-frame cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
     ap.add_argument('--pitch_px', default='', help='pattern pitch search range lo,hi in pixels (default: 1.6,2.8)')
     ap.add_argument('--title', default='', help='optional process title')
@@ -112,16 +109,15 @@ def resolve(ap, argv, extra_models=None):
             N = config.model_set(a.model)
         except (KeyError, ValueError, OSError) as e:
             ap.error(str(e))
-    a.detector = N.get('detector') or N.get('v1net', '')
-    a.detector_meta = N.get('detector_json') or N.get('v1net_json', '')
-    raw_rule = N.get('rule') if 'rule' in N else N.get('v1net_rule', '')
+    a.detector = N.get('detector', '')
+    a.detector_meta = N.get('detector_json', '')
+    raw_rule = N.get('rule', '')
     a.rule = json.dumps(raw_rule) if isinstance(raw_rule, dict) else raw_rule
-    a.sigma_scale = N.get('sigma_scale') or N.get('v1net_sigma_scale', '')
-    a.intensity = N.get('intensity') or N.get('v1net_int', '')
+    a.sigma_scale = N.get('sigma_scale', '')
+    a.intensity = N.get('intensity', '')
     a.cov_scale_fit = int(bool(N.get('pattern_cov_scale', False))) if a.cov_scale_fit == 'model' else int(a.cov_scale_fit)
     if not a.detector:
-        ap.error(f'model {N["name"]!r} needs detector weights (model.json key "detector" or legacy "v1net")')
-    a.cal_pass2 = N.get('cal_sim_pass2', '')
+        ap.error(f'model {N["name"]!r} needs detector weights (model.json key "detector")')
     return a, N, N.get('cal_sim') or ''
 
 
@@ -129,7 +125,7 @@ def settings_of(a, cal):
     """Fully resolved settings of a run (run_config.json 'settings')."""
     r = config.resolve
     return dict(dataset=a.dataset, movie=os.path.abspath(os.path.expanduser(a.movie)), calib=r(a.calib), out=os.path.abspath(a.out), model=getattr(a, 'model_name', a.model),
-                cal=r(cal), cal_pass2=r(a.cal_pass2), detector=r(a.detector), detector_meta=r(a.detector_meta),
+                cal=r(cal), detector=r(a.detector), detector_meta=r(a.detector_meta),
                 sigma_scale=r(getattr(a, 'sigma_scale', '')), intensity=r(getattr(a, 'intensity', '')),
                 pattern_frames=getattr(a, 'pattern_frames', ''), pitch_px=getattr(a, 'pitch_px', ''),
                 per_step_drift=int(getattr(a, 'per_step_drift', 0)),
@@ -187,10 +183,10 @@ def model_files(settings):
     from simcode.detector.infer import metadata_path
     from simcode.processing.front import intensity_config
     files = {}
-    det = settings.get('detector') or settings.get('v1net')
+    det = settings.get('detector')
     if det:
-        files['detector_meta'] = metadata_path(det, settings.get('detector_meta') or settings.get('v1net_meta'))
-    int_cfg = settings.get('intensity') or settings.get('v1net_int')
+        files['detector_meta'] = metadata_path(det, settings.get('detector_meta'))
+    int_cfg = settings.get('intensity')
     if int_cfg:
         alt = intensity_config(int_cfg)
         if alt.get('psf') or alt.get('calib'):
@@ -208,8 +204,6 @@ def main(argv=None):
     if c.config:
         argv, REC, W, extra_models = _from_config(c.config, rest)
     a, N, cal = resolve(ap, argv, extra_models=extra_models)
-    if a.intensity_map == 0:
-        print('simcode.run: WARNING --intensity_map 0 is deprecated and ignored', file=sys.stderr, flush=True)
     a.model_name = N['name']
     from simcode.util.proctitle import set_title; set_title(a.title or 'run')
     from simcode.io.work import Units, atomic_json
@@ -218,7 +212,7 @@ def main(argv=None):
         from simcode.detector.infer import DEFAULT_CAL
         cal = os.path.abspath(os.path.join(a.out, 'cal_detector.json')); atomic_json(cal, DEFAULT_CAL, indent=1)
     S = settings_of(a, cal); FX = fixed_values()
-    files = dict(cal=S['cal'], cal_pass2=S['cal_pass2'], detector=S['detector'], sigma_scale=S['sigma_scale'],
+    files = dict(cal=S['cal'], detector=S['detector'], sigma_scale=S['sigma_scale'],
                  intensity=S['intensity'])
     files.update(model_files(S))
     rerun_of = None
@@ -247,7 +241,7 @@ def _stages(a, N, cal, Units, atomic_json):
               '--claim', str(a.claim), '--min_free_gb', str(a.min_free_gb), '--cal', cal]
     if a.detector:
         common += ['--detector', a.detector] + (['--detector_meta', a.detector_meta] if a.detector_meta else []) + (['--rule', a.rule] if getattr(a, 'rule', '') else [])
-        common += ['--cal_pass2', a.cal_pass2 or cal] + (['--sigma_scale', a.sigma_scale] if getattr(a, 'sigma_scale', '') else []) \
+        common += (['--sigma_scale', a.sigma_scale] if getattr(a, 'sigma_scale', '') else []) \
             + (['--intensity', a.intensity] if getattr(a, 'intensity', '') else [])
     if a.crop: common += ['--crop', a.crop]
     if a.phot_scale: common += ['--phot_scale', repr(float(a.phot_scale))]
@@ -282,7 +276,7 @@ def _stages(a, N, cal, Units, atomic_json):
     crop = tuple(float(v) for v in a.crop.split(',')) if a.crop else SP.run_crop(a.out)
     from simcode.processing.common import CAND_PMIN
     from simcode.processing.run_uncalibrated import photon_scale
-    summ = dict(movie=a.movie, calib=a.calib, model=N['name'], cal_pass1=cal, cal_pass2=a.cal_pass2, cand_pmin=CAND_PMIN,
+    summ = dict(movie=a.movie, calib=a.calib, model=N['name'], cal_pass1=cal, cand_pmin=CAND_PMIN,
                 photons=f'pass-1 photon scale {photon_scale(a):g} relative to model photons',
                 run_config='run_config.json (the complete, resolved settings of this run)')
     wrote = False

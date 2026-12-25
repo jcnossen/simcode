@@ -25,7 +25,7 @@ DR = '/nonexistent/data_root'           # --data-root of the CPU tests (the movi
 
 def _model(d):
     """a detection-network model folder (files need not exist: the settings only resolve the paths)"""
-    json.dump({'mfold': dict(v1net='v1net.pt', v1net_int='int.json', v1net_sigma_scale='sigma_scale.json')}, open(os.path.join(d, 'model.json'), 'w'))
+    json.dump({'mfold': dict(detector='detector.pt', intensity='int.json', sigma_scale='sigma_scale.json')}, open(os.path.join(d, 'model.json'), 'w'))
     return d
 
 

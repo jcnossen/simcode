@@ -47,13 +47,13 @@ def model_sets():
     return _nets
 
 
-_REMOVED_MODEL_KEYS = frozenset({'det', 'emitter', 'emitter_pass2', 'cal_real'})
+_REMOVED_MODEL_KEYS = frozenset({'det', 'emitter', 'emitter_pass2', 'cal_real',
+                                   'v1net', 'v1net_json', 'v1net_int', 'v1net_sigma_scale', 'v1net_rule'})
 
 
 def model_folder(path):
     """Load a model folder (or its model.json) -> model dict with absolute file paths, 'name' and 'folder'.
-    Supports both canonical keys (detector, detector_json, intensity, sigma_scale, cal_sim, psf) and
-    legacy v1net* keys for seamless loading of existing checkpoints."""
+    Canonical keys: detector, detector_json, intensity, sigma_scale, cal_sim, psf."""
     f = os.path.join(path, MODEL_JSON) if os.path.isdir(path) else path
     S = json.load(open(f)); base = os.path.dirname(os.path.abspath(f))
     ent = [(k, v) for k, v in S.items() if not k.startswith('_')]

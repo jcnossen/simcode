@@ -52,28 +52,24 @@ def build_parser():
     ap.add_argument('--nn_min', type=float, default=3.0)
     ap.add_argument('--min_phot', type=float, default=300.0, help='window-photon cut of the clean emitter-windows of the pattern estimation, in '
                     'model photons (the PSF-model total); applied as min_phot x the photon scale of the rows '
-                    '(--phot_scale: 1 for those models, V1_PHOT_RATIO for detected photon labels)')
+                    '(--phot_scale: 1 for model labels, PHOT_RATIO for detected photon labels)')
     ap.add_argument('--phot_scale', type=float, default=0.0, help='photon convention of the pass-1 rows relative to model photons (the pattern '
-                    'estimation scales its photon constants and --min_phot with it); 0 = auto: 1, or processing/v1net_front.V1_PHOT_RATIO (detected / '
+                    'estimation scales its photon constants and --min_phot with it); 0 = auto: 1, or processing/front.PHOT_RATIO (detected / '
                     'model photons) for detected labels')
-    # deprecated (2026-11-19): the pattern stage always estimates the per-orientation intensity map (pattern_estimation.estimate_relmap);
-    # 1 = that, 0 is ignored with a warning
-    ap.add_argument('--intensity_map', type=int, default=1, choices=(0, 1))
     ap.add_argument('--redo', type=int, default=0)
     ap.add_argument('--claim', type=int, default=0)     # 1: claim each chunk (several workers on one output directory); no prefetch then
     ap.add_argument('--min_free_gb', type=float, default=2.0)   # a chunk is not started with less free space on the output file system
     ap.add_argument('--cal', default='', help="solve calibration json of the pass-1 rows (prior_off, ...; simcode.run writes the model's)")
-    ap.add_argument('--cal_pass2', default='', help='solve calibration of a pass-2 model (default --cal)')
     ap.add_argument('--chunk_list', default='')         # explicit chunk starts, e.g. '12000,60000' (default: all)
     ap.add_argument('--solve_batch', type=int, default=16384)
     # the model's networks (simcode/detector + simcode/intensity_solve; processing/front.py)
-    ap.add_argument('--detector', '--v1net', dest='detector', default='', help='weights of DetectorNet (detector.pt or v1net.pt)')
-    ap.add_argument('--rule', '--v1net_rule', dest='rule', default='', help='candidate extraction rule (simcode.detector.candidates): merge or decode')
-    ap.add_argument('--detector_meta', '--v1net_meta', dest='detector_meta', default='', help='metadata json if not next to detector weights')
-    ap.add_argument('--sigma_scale', '--v1net_sigma_scale', dest='sigma_scale', default='', help='per-photon-bin sigma_scale json')
-    ap.add_argument('--intensity', '--v1net_int', dest='intensity', default='', help='joint intensity solve config json (model.json key intensity)')
+    ap.add_argument('--detector', default='', help='weights of DetectorNet (detector.pt)')
+    ap.add_argument('--rule', default='', help='candidate extraction rule (simcode.detector.candidates): merge or decode')
+    ap.add_argument('--detector_meta', default='', help='metadata json if not next to detector weights')
+    ap.add_argument('--sigma_scale', default='', help='per-photon-bin sigma_scale json')
+    ap.add_argument('--intensity', default='', help='intensity estimator config json (model.json key intensity)')
     ap.add_argument('--cov_scale_fit', type=int, default=0, choices=(0, 1), help='pattern stage: fit covariance scale a together with brightness noise c')
-    ap.add_argument('--batch', '--v1net_batch', dest='batch', type=int, default=16, help='windows per network batch')
+    ap.add_argument('--batch', type=int, default=16, help='windows per network batch')
     ap.add_argument('--pattern_frames', default='', help='frame-to-angle assignment per cycle, e.g. "0,2,4;1,3,5" or "[[0,2,4],[1,3,5]]" (default: [[0,1,2],[3,4,5]])')
     ap.add_argument('--pitch_px', default='', help='pattern pitch search range lo,hi in pixels (default: 1.6,2.8)')
     ap.add_argument('--per_step_drift', type=int, default=0, choices=(0, 1), help='1: estimate per-step piezo phase drift dphi [T,K] with spatial split-half EB shrinkage')
@@ -111,24 +107,21 @@ def photon_scale(a):
     """Conversion for the active pass-1 intensity readout, including pattern-only reruns."""
     if a.phot_scale:
         return a.phot_scale
-    det = getattr(a, 'detector', '') or getattr(a, 'v1net', '')
+    det = getattr(a, 'detector', '')
     if not det:
         return 1.
     from pathlib import Path
     from simcode.detector.infer import metadata_path
     from simcode.processing.front import PHOT_RATIO
-    meta = Path(metadata_path(config.resolve(det), config.resolve(getattr(a, 'detector_meta', '') or getattr(a, 'v1net_meta', ''))))
+    meta = Path(metadata_path(config.resolve(det), config.resolve(getattr(a, 'detector_meta', ''))))
     label = json.loads(meta.read_text()).get('photon_label', 'detected')
     return {'model': 1., 'detected': PHOT_RATIO}[label]
 
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
-    if a.intensity_map == 0:
-        import warnings
-        warnings.warn('--intensity_map 0 is deprecated and ignored', stacklevel=2)
     from simcode.util.proctitle import set_title; set_title('pipeline')
-    for k in ('calib', 'cal', 'cal_pass2', 'detector', 'detector_meta', 'sigma_scale', 'intensity'):
+    for k in ('calib', 'cal', 'detector', 'detector_meta', 'sigma_scale', 'intensity'):
         setattr(a, k, config.resolve(getattr(a, k)))
     a.phot_scale = photon_scale(a)
     a.movie = os.path.abspath(os.path.expanduser(a.movie))

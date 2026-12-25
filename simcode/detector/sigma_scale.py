@@ -132,7 +132,7 @@ def _stats(E, S, edges, zr):
 def main(argv=None):
     import argparse, torch
     ap = argparse.ArgumentParser(description='fit the per-photon-bin sigma rescale of a detection network on held-out simulated scenes')
-    ap.add_argument('--model', required=True, help='v1net.pt (v1net.json next to it)')
+    ap.add_argument('--model', required=True, help='detector.pt (detector.json next to it)')
     ap.add_argument('--live', required=True, help='args.json of the training scenes (the run config "live")')
     ap.add_argument('--out', required=True)
     ap.add_argument('--keys', default='sz', help='comma-separated factors (sx, sy, sz); default sz (the final design: z only)')
@@ -187,7 +187,7 @@ def main(argv=None):
                     z_range_um=list(zr), label_min=a.label_min, photon_label=meta.get('photon_label'), counts_fit=Ef['_counts'], counts_check=Ec['_counts'],
                     rule='factor = 68.27 % quantile of |error / sigma| per bin of the network window photons N (fit set); check set = independent scenes',
                     check_before=before, check_after=after, check_total_before=tot_b, check_total_after=tot_a)
-    S['note'] = ('per-photon-bin factors of the detection network\'s sigmas (simcode/v1net/sigma_scale.py), applied at inference; bin variable N = the network\'s '
+    S['note'] = ('per-photon-bin factors of the detection network\'s sigmas (simcode/detector/sigma_scale.py), applied at inference; bin variable N = the network\'s '
                  'window photons (detected photons); keys applied: ' + ', '.join(keys))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     json.dump(S, open(a.out, 'w'), indent=1)

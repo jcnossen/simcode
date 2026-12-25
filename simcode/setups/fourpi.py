@@ -58,7 +58,7 @@ DEFAULTS = dict(frame_dt_s=5.575e-3, xlim=[55, 305], patch=15, window=6, pattern
                 sig_scale=[1.0, 1.0, 1.0], zstarts=[-0.5, 0.0, 0.5],
                 unwrap_r_px=0.0, unwrap_tol=0.12, unwrap_kmax=2,
                 file_field=-1, det_batch=20, zstack=None, bead_align=None, psf=None, psf_angle1=None,
-                pattern_ref=None, detector=None, detection_network=None, intensity_net=None,
+                pattern_ref=None, detector=None, intensity_net=None,
                 sigma_scale=None, p_nb=0.3, joint_batch=4,
                 solve='field', residual_sigma=1.5, lam_max=20.0, huber_tau=3.5,
                 files=None, nframes=0,
@@ -94,7 +94,7 @@ class FourPiSetup(Setup):
             raise ValueError('setup fourpi: four channels (the interference channels) are required in channels')
         if f['delta_deg'] is None: raise ValueError('setup fourpi: fourpi.delta_deg is required')
         if not f.get('psf'): raise ValueError('setup fourpi: fourpi.psf is required')
-        if not (f.get('detector') or f.get('detection_network')):
+        if not f.get('detector'):
             raise ValueError('setup fourpi: fourpi.detector is required')
         if f['window'] < 1 or not f['pattern']:
             raise ValueError('setup fourpi: fourpi.window >= 1 with SIM pattern required (plain 4Pi: setup fourpi_plain)')
@@ -269,7 +269,7 @@ class FourPiPlainSetup(FourPiSetup):
         if f['pattern']: raise ValueError('setup fourpi_plain: no SIM pattern (fourpi.pattern false; 4Pi-SIMFLUX: setup fourpi)')
         if f['window'] < 1: raise ValueError('setup fourpi_plain: fourpi.window >= 1')
         if not f.get('psf'): raise ValueError('setup fourpi_plain: fourpi.psf is required')
-        if not (f.get('detector') or f.get('detection_network')):
+        if not f.get('detector'):
             raise ValueError('setup fourpi_plain: fourpi.detector is required')
 
     def delta(self, c):

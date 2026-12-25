@@ -29,19 +29,12 @@ class DetectorNet(nn.Module):
     """Shared per-frame U-Net -> combiner U-Net over the window -> main output head (grouped 1x1 convs, one group per output).
     Input [batch, window, H, W]; output [batch, 1, 1 + 2 * n_params, H, W] = p, mu(x, y[, z], bg, N), sigma(...), global pixel
     coordinates (x column index, y row index, pixel centre = integer), parameters scaled to physical units.
-
-    cov: legacy kwarg (only None is accepted).
-    bg_frames / bg_init: legacy kwargs (only bg_frames == 1 is accepted).
     """
     def __init__(self, window=3, max_intensity=20000., max_bg=100., xyz_scale=(1., 1., 1.), enable3D=True,
                  unet_shared_features=(48, 96), unet_combiner_features=(48, 96, 192), unet_combiner_output_features=256,
-                 output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2.,
-                 cov=None, grid_scale=1, use_rn=False):
+                 output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None,
+                 grid_scale=1, use_rn=False):
         super().__init__()
-        if cov is not None:
-            raise ValueError(f"DetectorNet cov {cov!r}: only None is supported")
-        if int(bg_frames) != 1:
-            raise ValueError(f'DetectorNet bg_frames {bg_frames}: only bg_frames=1 is supported')
         grid_scale = int(grid_scale)
         if grid_scale < 1:
             raise ValueError(f'DetectorNet grid_scale {grid_scale}: must be >= 1')
