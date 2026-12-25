@@ -143,110 +143,11 @@ class FourPiSolve:
         dZ = torch.gradient(V, spacing=hz, dim=1)[0]
         self.tab = torch.cat([V, dX, dY, dZ, VG[12 * K:]])[None].contiguous(); self.tab_lim = (xr, zr)   # [1, 84 K, z, y, x]
 
-    def build_wcan_tables(self, xr=2.5, hx=0.1, zr=None, hz=0.01, tau=0.003, ridge=1e-6, chunk=4096):
-        """Tabulate W_can(p) @ [inc, coh*cr, coh*ci] and its PSF gradients per angle LUT for fast 3D LUT search.
-        Stores self.tabs_angle: list of [4, 21*K, nz, ny, nx] (one per angle LUT), plus self._wcan_meta."""
-        from simcode.intensity_solve.fourpi import canonical_basis_and_W
+    def _build_angle_tables(self, K, contract_fn, xr=2.0, hx=0.2, zr=None, hz=0.005, chunk=4096):
+        """Shared 3D LUT grid evaluation + gradient + packing loop for build_{wcan,mf,flat,k3}_tables.
+        contract_fn(lut_, pc, v, ev) maps ev [m, 4, 4(val,gx,gy,gz), 3(comp), Q] -> Kt [m, 4, 4, 3, K]."""
         dev = self.dev
-        K = 7
-        self.K = K
-        coh = float(getattr(self, 'coh_scale', 1.0))
-        la = getattr(self, 'luts_angle', None)
-        luts = [self.lut] if la is None else list(la)
-        zr = self.zr if zr is None else tuple(zr)
-        xs = torch.arange(-xr, xr + 1e-6, hx, device=dev)
-        zs = torch.arange(zr[0], zr[1] + 1e-6, hz, device=dev)
-        Z, Y, X = torch.meshgrid(zs, xs, xs, indexing='ij')
-        pos = torch.stack([X.reshape(-1), Y.reshape(-1), Z.reshape(-1)], 1)   # [M, 3]
-        nz, ny, nx = len(zs), len(xs), len(xs)
-        tabs = []
-        with torch.no_grad():
-            for lut_ in luts:
-                Sp = lut_.spline
-                idx = Sp.spline_index.T[None]                                 # [1, 4, 3]
-                vals = []
-                for i in range(0, len(pos), chunk):
-                    p = pos[i:i + chunk]                                      # [m, 3]
-                    m_ = len(p)
-                    pc = p[:, None, :].expand(m_, 4, 3)                       # [m, 4, 3]
-                    _, W_can = canonical_basis_and_W([lut_], pc, coh=1.0, tau=tau, ridge=ridge)
-                    Wc = W_can[:, 0]                                          # [m, 4, 7, Q]
-                    with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-                        v, gx, gy, gz = Sp.evaluate_splines(pc[:, :, None, :], idx, True)  # [m, 4, 3, P, P]
-                    Q = v.shape[-2] * v.shape[-1]
-                    ev = torch.stack([v, gx, gy, gz], 2).reshape(m_, 4, 4, 3, Q)
-                    if coh != 1.0:
-                        ev = torch.cat([ev[..., :1, :], ev[..., 1:, :] * coh], -2)
-                    # Contraction over Q: [m, 4, 7, Q] @ [m, 4, Q, 12] -> [m, 4, 7, 4, 3]
-                    Kt = torch.matmul(Wc, ev.reshape(m_, 4, 12, Q).transpose(-1, -2)).reshape(m_, 4, K, 4, 3)
-                    # Reorder to [m, 4, 4(val,gx,gy,gz), 3(comp), K]
-                    vals.append(Kt.permute(0, 1, 3, 4, 2))
-                VG = torch.cat(vals, 0)                                       # [M, 4, 4, 3, K]
-                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12 * K, nz, ny, nx) # [4, 4*3*K, nz, ny, nx]
-                V = VG[:, :3 * K]                                             # [4, 3*K, nz, ny, nx]
-                dX = torch.gradient(V, spacing=hx, dim=4)[0]
-                dY = torch.gradient(V, spacing=hx, dim=3)[0]
-                dZ = torch.gradient(V, spacing=hz, dim=2)[0]
-                # [4, 7(val,dX,dY,dZ,gx,gy,gz)*3*K, nz, ny, nx]
-                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3 * K:]], 1).contiguous()
-                tabs.append(tab_a)
-        self.tabs_angle = tabs
-        self.tab_lim = (xr, zr)
-        self._wcan_meta = dict(coh=coh, tau=float(tau), ridge=float(ridge))
-
-    def build_mf_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, tau=0.003, chunk=4096):
-        """Tabulate K=1 matched-filter w0(p) @ [inc, coh*cr, coh*ci] and its PSF gradients per angle LUT.
-        Stores self.tabs_angle: list of [4, 21, nz, ny, nx] (one per angle LUT, ~35 MB each, builds in <0.5 s)."""
-        dev = self.dev
-        self.K = 1
-        coh = float(getattr(self, 'coh_scale', 1.0))
-        la = getattr(self, 'luts_angle', None)
-        luts = [self.lut] if la is None else list(la)
-        zr = self.zr if zr is None else tuple(zr)
-        xs = torch.arange(-xr, xr + 1e-6, hx, device=dev)
-        zs = torch.arange(zr[0], zr[1] + 1e-6, hz, device=dev)
-        Z, Y, X = torch.meshgrid(zs, xs, xs, indexing='ij')
-        pos = torch.stack([X.reshape(-1), Y.reshape(-1), Z.reshape(-1)], 1)   # [M, 3]
-        nz, ny, nx = len(zs), len(xs), len(xs)
-        tabs = []
-        with torch.no_grad():
-            for lut_ in luts:
-                Sp = lut_.spline
-                idx = Sp.spline_index.T[None]                                 # [1, 4, 3]
-                vals = []
-                for i in range(0, len(pos), chunk):
-                    p = pos[i:i + chunk]
-                    m_ = len(p)
-                    pc = p[:, None, :].expand(m_, 4, 3)                       # [m, 4, 3]
-                    with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-                        v, gx, gy, gz = Sp.evaluate_splines(pc[:, :, None, :], idx, True)  # [m, 4, 3, P, P]
-                    Q = v.shape[-2] * v.shape[-1]
-                    inc_raw = v[:, :, 0].reshape(m_, 4, Q)
-                    inc_pos = inc_raw.clamp(min=0.0)
-                    u = inc_pos / (inc_pos + float(tau))
-                    w0 = u / (u * inc_raw).sum(-1, keepdim=True).clamp(min=1e-12) * inc_raw.sum(-1, keepdim=True)  # [m, 4, Q]
-                    ev = torch.stack([v, gx, gy, gz], 2).reshape(m_, 4, 4, 3, Q)
-                    if coh != 1.0:
-                        ev = torch.cat([ev[..., :1, :], ev[..., 1:, :] * coh], -2)
-                    Kt = (w0[:, :, None, None, :] * ev).sum(-1)[..., None]    # [m, 4, 4(val,gx,gy,gz), 3(comp), 1]
-                    vals.append(Kt)
-                VG = torch.cat(vals, 0)                                       # [M, 4, 4, 3, 1]
-                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12, nz, ny, nx)     # [4, 12, nz, ny, nx]
-                V = VG[:, :3]                                                 # [4, 3, nz, ny, nx]
-                dX = torch.gradient(V, spacing=hx, dim=4)[0]
-                dY = torch.gradient(V, spacing=hx, dim=3)[0]
-                dZ = torch.gradient(V, spacing=hz, dim=2)[0]
-                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3:]], 1).contiguous() # [4, 21, nz, ny, nx]
-                tabs.append(tab_a)
-        self.tabs_angle = tabs
-        self.tab_lim = (xr, zr)
-        self._mf_meta = dict(coh=coh, tau=float(tau))
-
-    def build_flat_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, chunk=4096):
-        """Tabulate K=1 flat-sum (w = 1 over the spline support) [inc, coh*cr, coh*ci] and PSF gradients per angle LUT
-        for FramewiseIntNet4Pi (whose I[t, c] = sum_{px} own[t, c, px] is the total rendered photons per frame & channel)."""
-        dev = self.dev
-        self.K = 1
+        self.K = int(K)
         coh = float(getattr(self, 'coh_scale', 1.0))
         la = getattr(self, 'luts_angle', None)
         luts = [self.lut] if la is None else list(la)
@@ -272,66 +173,66 @@ class FourPiSolve:
                     ev = torch.stack([v, gx, gy, gz], 2).reshape(m_, 4, 4, 3, Q)
                     if coh != 1.0:
                         ev = torch.cat([ev[..., :1, :], ev[..., 1:, :] * coh], -2)
-                    Kt = ev.sum(-1)[..., None]                                # [m, 4, 4(val,gx,gy,gz), 3(comp), 1]
-                    vals.append(Kt)
+                    vals.append(contract_fn(lut_, pc, v, ev))
                 VG = torch.cat(vals, 0)
-                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12, nz, ny, nx)
-                V = VG[:, :3]
+                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12 * self.K, nz, ny, nx)
+                V = VG[:, :3 * self.K]
                 dX = torch.gradient(V, spacing=hx, dim=4)[0]
                 dY = torch.gradient(V, spacing=hx, dim=3)[0]
                 dZ = torch.gradient(V, spacing=hz, dim=2)[0]
-                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3:]], 1).contiguous()
+                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3 * self.K:]], 1).contiguous()
                 tabs.append(tab_a)
         self.tabs_angle = tabs
         self.tab_lim = (xr, zr)
+        return coh
+
+    def build_wcan_tables(self, xr=2.5, hx=0.1, zr=None, hz=0.01, tau=0.003, ridge=1e-6, chunk=4096):
+        """Tabulate W_can(p) @ [inc, coh*cr, coh*ci] and its PSF gradients per angle LUT for fast 3D LUT search.
+        Stores self.tabs_angle: list of [4, 21*K, nz, ny, nx] (one per angle LUT), plus self._wcan_meta."""
+        from simcode.intensity_solve.fourpi import canonical_basis_and_W
+
+        def _contract(lut_, pc, _v, ev):
+            m_, _, _, _, Q = ev.shape
+            _, W_can = canonical_basis_and_W([lut_], pc, coh=1.0, tau=tau, ridge=ridge)
+            Kt = torch.matmul(W_can[:, 0], ev.reshape(m_, 4, 12, Q).transpose(-1, -2)).reshape(m_, 4, 7, 4, 3)
+            return Kt.permute(0, 1, 3, 4, 2)
+
+        coh = self._build_angle_tables(7, _contract, xr=xr, hx=hx, zr=zr, hz=hz, chunk=chunk)
+        self._wcan_meta = dict(coh=coh, tau=float(tau), ridge=float(ridge))
+
+    def build_mf_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, tau=0.003, chunk=4096):
+        """Tabulate K=1 matched-filter w0(p) @ [inc, coh*cr, coh*ci] and its PSF gradients per angle LUT.
+        Stores self.tabs_angle: list of [4, 21, nz, ny, nx] (one per angle LUT, ~35 MB each, builds in <0.5 s)."""
+        def _contract(_lut, _pc, v, ev):
+            m_, _, _, _, Q = ev.shape
+            inc_raw = v[:, :, 0].reshape(m_, 4, Q)
+            inc_pos = inc_raw.clamp(min=0.0)
+            u = inc_pos / (inc_pos + float(tau))
+            w0 = u / (u * inc_raw).sum(-1, keepdim=True).clamp(min=1e-12) * inc_raw.sum(-1, keepdim=True)
+            return (w0[:, :, None, None, :] * ev).sum(-1)[..., None]
+
+        coh = self._build_angle_tables(1, _contract, xr=xr, hx=hx, zr=zr, hz=hz, chunk=chunk)
+        self._mf_meta = dict(coh=coh, tau=float(tau))
+
+    def build_flat_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, chunk=4096):
+        """Tabulate K=1 flat-sum (w = 1 over the spline support) [inc, coh*cr, coh*ci] and PSF gradients per angle LUT
+        for FramewiseIntNet4Pi (whose I[t, c] = sum_{px} own[t, c, px] is the total rendered photons per frame & channel)."""
+        coh = self._build_angle_tables(1, lambda _lut, _pc, _v, ev: ev.sum(-1)[..., None],
+                                       xr=xr, hx=hx, zr=zr, hz=hz, chunk=chunk)
         self._flat_meta = dict(coh=coh)
 
     def build_k3_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, tau=0.003, ridge=1e-6, chunk=4096):
         """Tabulate K=3 biorthogonal W3(p) @ [inc, coh*cr, coh*ci] and PSF gradients per angle LUT for FourPi3BasisIntensityUNet.
         Stores self.tabs_angle: list of [4, 63, nz, ny, nx] (~107 MB/angle, builds in ~2.5 s)."""
         from simcode.intensity_solve.fourpi_emitter_net import canonical_basis3_and_W3
-        dev = self.dev
-        K = 3
-        self.K = K
-        coh = float(getattr(self, 'coh_scale', 1.0))
-        la = getattr(self, 'luts_angle', None)
-        luts = [self.lut] if la is None else list(la)
-        zr = self.zr if zr is None else tuple(zr)
-        xs = torch.arange(-xr, xr + 1e-6, hx, device=dev)
-        zs = torch.arange(zr[0], zr[1] + 1e-6, hz, device=dev)
-        Z, Y, X = torch.meshgrid(zs, xs, xs, indexing='ij')
-        pos = torch.stack([X.reshape(-1), Y.reshape(-1), Z.reshape(-1)], 1)
-        nz, ny, nx = len(zs), len(xs), len(xs)
-        tabs = []
-        with torch.no_grad():
-            for lut_ in luts:
-                Sp = lut_.spline
-                idx = Sp.spline_index.T[None]
-                vals = []
-                for i in range(0, len(pos), chunk):
-                    p = pos[i:i + chunk]
-                    m_ = len(p)
-                    pc = p[:, None, :].expand(m_, 4, 3)
-                    _, W3, _, _ = canonical_basis3_and_W3([lut_], pc, coh=1.0, tau=tau, ridge=ridge)
-                    Wc = W3[:, 0]                                             # [m, 4, 3, Q]
-                    with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
-                        v, gx, gy, gz = Sp.evaluate_splines(pc[:, :, None, :], idx, True)
-                    Q = v.shape[-2] * v.shape[-1]
-                    ev = torch.stack([v, gx, gy, gz], 2).reshape(m_, 4, 4, 3, Q)
-                    if coh != 1.0:
-                        ev = torch.cat([ev[..., :1, :], ev[..., 1:, :] * coh], -2)
-                    Kt = torch.matmul(Wc, ev.reshape(m_, 4, 12, Q).transpose(-1, -2)).reshape(m_, 4, K, 4, 3)
-                    vals.append(Kt.permute(0, 1, 3, 4, 2))
-                VG = torch.cat(vals, 0)
-                VG = VG.permute(1, 2, 3, 4, 0).reshape(4, 12 * K, nz, ny, nx)
-                V = VG[:, :3 * K]
-                dX = torch.gradient(V, spacing=hx, dim=4)[0]
-                dY = torch.gradient(V, spacing=hx, dim=3)[0]
-                dZ = torch.gradient(V, spacing=hz, dim=2)[0]
-                tab_a = torch.cat([V, dX, dY, dZ, VG[:, 3 * K:]], 1).contiguous()
-                tabs.append(tab_a)
-        self.tabs_angle = tabs
-        self.tab_lim = (xr, zr)
+
+        def _contract(lut_, pc, _v, ev):
+            m_, _, _, _, Q = ev.shape
+            _, W3, _, _ = canonical_basis3_and_W3([lut_], pc, coh=1.0, tau=tau, ridge=ridge)
+            Kt = torch.matmul(W3[:, 0], ev.reshape(m_, 4, 12, Q).transpose(-1, -2)).reshape(m_, 4, 3, 4, 3)
+            return Kt.permute(0, 1, 3, 4, 2)
+
+        coh = self._build_angle_tables(3, _contract, xr=xr, hx=hx, zr=zr, hz=hz, chunk=chunk)
         self._k3_meta = dict(coh=coh, tau=float(tau), ridge=float(ridge))
 
     def readout_k(self, x, y, z, Phi, doff, ctx=None):
@@ -875,13 +776,15 @@ class FourPiSolve:
         return res
 
     def solve_flat(self, o, Phi0, doff, m, psi, mode='on', iters=20, Lam=0.257,
-                   zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None, active_set=True):
+                   zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None,
+                   active_set=True, k2=None):
         """Fast K=1 flat-sum LUT solver for FramewiseIntNet4Pi (total per-(frame, channel) photons + 24x24 L + 24x3 C)."""
         if getattr(self, 'tabs_angle', None) is None or getattr(self, '_flat_meta', None) is None or getattr(self, 'K', None) != 1:
             self.build_flat_tables()
         o_lut = {k: v for k, v in o.items() if k not in ('W', 'p0')}
         return self.solve(o_lut, Phi0, doff, m, psi, mode=mode, iters=iters, Lam=Lam, zstarts=zstarts,
-                          prior_w=prior_w, fit_phi=fit_phi, phistarts=phistarts, kin0=kin0, active_set=active_set)
+                          prior_w=prior_w, fit_phi=fit_phi, phistarts=phistarts, kin0=kin0,
+                          active_set=active_set, k2=k2)
 
 
 def kin_start(rf, m, psi, sv, k2=None):

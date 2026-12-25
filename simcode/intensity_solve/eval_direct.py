@@ -363,10 +363,9 @@ class FourPiModel:
         self.net.load_state_dict(torch.load(path, map_location=dev, weights_only=True))
         live_d = json.loads(Path(live).read_text())
         psf = self.meta.get('psf') or live_d['psf']; psf1 = self.meta.get('psf_angle1') or live_d.get('psf_angle1')
-        self.luts = [J4.lut_of(psf, live_d.get('work'), dev=dev)] + ([J4.lut_of(psf1, live_d.get('work'), dev=dev)] if psf1 else [])
-        for lut in self.luts:
-            if hasattr(lut, 'spline') and hasattr(lut.spline, 'backend'):
-                lut.spline.backend = 'sep'
+        self.luts = [J4.lut_of(psf, live_d.get('work'), dev=dev, backend='sep')] + (
+            [J4.lut_of(psf1, live_d.get('work'), dev=dev, backend='sep')] if psf1 else []
+        )
         self.coh = float(self.meta.get('coh', 1.0)); self.vread = float(self.cfg.get('vread', 1.14**2 + 0.2**2))
 
     def run_wls(self, ctx):

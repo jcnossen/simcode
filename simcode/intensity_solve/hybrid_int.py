@@ -60,6 +60,22 @@ class UNet(nn.Module):
         return self.out(x)
 
 
+def decode_cov_head(qh, A, M, n_off, d, tril):
+    """Decode covariance + position-coupling MLP output qh [n, M + n_off + M*d] -> (L [n, M, M], Cpl [n, M, d], sig [n, M])."""
+    n = qh.shape[0]
+    dev = qh.device
+    Dg = torch.exp((qh[:, :M] - 1.5).clamp(-7., 3.))
+    N = torch.zeros(n, M, M, device=dev)
+    N[:, tril[0], tril[1]] = qh[:, M:M + n_off]
+    ar = torch.arange(M, device=dev)
+    N[:, ar, ar] = 1.
+    Af = A[:, None, None]
+    L = Af * (Dg[:, :, None] * N)
+    Cpl = Af * qh[:, M + n_off:].reshape(n, M, d)
+    sig = torch.sqrt((L * L).sum(-1) + (Cpl * Cpl).sum(-1))
+    return L, Cpl, sig
+
+
 class HybridIntNet(nn.Module):
     arch = 'hybrid_int'
 
@@ -136,14 +152,7 @@ class HybridIntNet(nn.Module):
         feat = torch.cat([pooled, torch.log(I.detach().clamp(min=1.)/A[:, None]), torch.log(A/100.)[:, None], det['lsig'].float(),
                           det['p'].float()[:, None], off.float()], 1)
         qh = self.cov(feat)
-        Dg = torch.exp((qh[:, :T] - 1.5).clamp(-7., 3.))
-        N = torch.zeros(n, T, T, device=b.device)
-        N[:, self.tril[0], self.tril[1]] = qh[:, T:T + self.n_off]
-        ar = torch.arange(T, device=b.device)
-        N[:, ar, ar] = 1.
-        L = A[:, None, None]*Dg[:, :, None]*N
-        Cpl = A[:, None, None]*qh[:, T + self.n_off:].reshape(n, T, self.d)
-        sig = torch.sqrt((L*L).sum(-1) + (Cpl*Cpl).sum(-1))
+        L, Cpl, sig = decode_cov_head(qh, A, T, self.n_off, self.d, self.tril)
         return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid[:, 0], em_s=emp)
 
     def forward(self, frames, rn2, det):
@@ -218,16 +227,22 @@ def prepare(S, A, sc, p_min, K=41, calibration=None, feats=False):
 
 
 # ------------------------------------------------------------------------------------------------ loss
+def pixel_var_from(y, rn2, floor=1.0, smooth=True):
+    """Observed-frame pixel variance proxy for TIRF [B, T, H, W] or 4Pi [B, T, C, H, W] (deterministic in inputs)."""
+    y = y.float().clamp(min=0)
+    if smooth:
+        shape = y.shape
+        H, W = shape[-2], shape[-1]
+        y = F.avg_pool2d(y.reshape(-1, 1, H, W), 3, stride=1, padding=1, count_include_pad=False).reshape(shape)
+    return y + rn2.float()[:, None] + floor
+
+
 def pixel_var(v, floor=1.0, smooth=True):
     """Observed-frame pixel variance proxy (noise units of the map terms) [B, T, H, W].
     Deterministic function of the inputs (frames, rn2) so weighted MSE has E[u_true | y] as its
     exact unbiased minimizer (a target-dependent denominator bg_t + em_t biases the minimizer
     strictly downward via negative covariance between u_true and 1 / var)."""
-    y = v['frames'].float().clamp(min=0)
-    if smooth:
-        B, T, H, W = y.shape
-        y = F.avg_pool2d(y.reshape(B*T, 1, H, W), 3, stride=1, padding=1, count_include_pad=False).reshape(B, T, H, W)
-    return y + v['rn2'].float()[:, None] + floor
+    return pixel_var_from(v['frames'], v['rn2'], floor=floor, smooth=smooth)
 
 
 def map_terms(fd, ho, v, floor=1.0, norm='mean'):
@@ -266,13 +281,18 @@ def map_terms(fd, ho, v, floor=1.0, norm='mean'):
     return dict(bg=l_bg, em=l_em, own=l_own, oth=l_oth, fp=l_fp)
 
 
+def pixel_nll_from(y, bg, em, rn2):
+    """Gaussian likelihood of raw frames y under mu = bg + em, variance mu + rn2 (works for TIRF 4D and 4Pi 5D)."""
+    mu = bg + em
+    var = mu.clamp(min=0) + rn2[:, None] + 1e-2
+    return (0.5*(y - mu)**2/var + 0.5*torch.log(var)).mean()
+
+
 def pixel_nll(fd, v):
     """Gaussian likelihood of the raw frames under mu = bg + em, variance mu + rn2 (mean per pixel).
     Diagnostic only by default (w['pix'] = 0): minimizing this against the noisy input frames causes
     bg + em to fit pixel noise and biases mu downward through 0.5 log(var)."""
-    mu = fd['bg'] + fd['em']
-    var = mu.clamp(min=0) + v['rn2'][:, None] + 1e-2
-    return (0.5*(v['frames'] - mu)**2/var + 0.5*torch.log(var)).mean()
+    return pixel_nll_from(v['frames'], fd['bg'], fd['em'], v['rn2'])
 
 
 def matched_outputs(ho, v):

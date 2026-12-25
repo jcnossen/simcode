@@ -54,8 +54,11 @@ class WidefieldFront:
         if int_cfg is not None:
             C = intensity_config(int_cfg) if isinstance(int_cfg, (str, os.PathLike)) else dict(int_cfg)
         mode = str(C.get('mode', 'physics'))
-        if mode not in ('physics', 'resid_wls', 'emitter_net', 'intensity_unet', 'framewise_int'):
-            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', 'emitter_net', 'intensity_unet', or 'framewise_int'")
+        if mode == 'emitter_net':
+            raise ValueError("WidefieldFront intensity mode 'emitter_net' (FullEmitterIntNet) was removed on 2026-12-07; "
+                             "use 'intensity_unet', 'framewise_int', 'resid_wls', or 'physics'")
+        if mode not in ('physics', 'resid_wls', 'intensity_unet', 'framewise_int'):
+            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', 'intensity_unet', or 'framewise_int'")
         self.cfg = dict(
             mode=mode,
             bg_poly=int(C.get('bg_poly', 1)),
@@ -125,7 +128,7 @@ class WidefieldFront:
             fd, ho = self.int_net(frames, rn2b, det, S_feats)
             bg_t = fd['bg'][b, :, cy.clamp(0, H - 1), cx.clamp(0, W - 1)].float()
             return ho['I'][:, :, 0].float(), ho['L'].float(), bg_t, ho['Cpl'].float()
-        if self.cfg['mode'] in ('emitter_net', 'intensity_unet'):
+        if self.cfg['mode'] == 'intensity_unet':
             det_all = {k: d_raw[k] for k in ('b', 'x', 'y', 'z', 'p', 'N', 'sx', 'sy', 'sz')}
             o = self.int_net(frames, det_all, p_map, self.tmpl, cand=det_all, rn2=rn2)
             return o['I'].float(), o['L'].float(), o['bg_t'].float(), None
@@ -170,7 +173,7 @@ class WidefieldFront:
         p_map = (ctx.get('p_map') if ctx.get('p_map') is not None else ctx.pop('_p_map', None)) if isinstance(ctx, dict) else None
         S_feats = (ctx.get('S_feats') if ctx.get('S_feats') is not None else ctx.pop('_S_feats', None)) if isinstance(ctx, dict) else None
         mode = self.cfg['mode']
-        if bgA is None or (mode in ('emitter_net', 'intensity_unet') and p_map is None) or (mode == 'framewise_int' and S_feats is None):
+        if bgA is None or (mode == 'intensity_unet' and p_map is None) or (mode == 'framewise_int' and S_feats is None):
             out, sf = self._detector_forward(frames)
             if bgA is None:
                 bgA = self._extract_bgA(out, frames)

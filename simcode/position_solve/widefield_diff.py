@@ -26,6 +26,36 @@ from . import widefield as PS
 from . import pattern as C
 
 
+def jacobi_damped_solve(g, H, free):
+    """Scale-invariant Jacobi-preconditioned linear solve H^{-1} g restricted to `free` coordinates.
+    Shared by widefield_diff and fourpi_diff; guards against non-finite or ill-conditioned Hessians."""
+    K = g.shape[1]
+    dt = g.dtype
+    eyeK = torch.eye(K, device=g.device, dtype=dt)
+    bad = ~torch.isfinite(H).all((1, 2)) | ~torch.isfinite(g).all(1)
+    fr = free & ~bad[:, None]
+    Ht = torch.where(bad[:, None, None], eyeK, H)
+    gt = torch.where(bad[:, None], torch.zeros_like(g), g)
+    diag = Ht.diagonal(dim1=1, dim2=2).abs()
+    scale = torch.where(fr, diag.clamp(min=1e-30).sqrt(), torch.ones_like(diag))
+    inv_s = 1.0 / scale
+    Hn = Ht * (inv_s[:, :, None] * inv_s[:, None, :])
+    bad2 = ~torch.isfinite(Hn).all((1, 2))
+    if bool(bad2.any()):
+        fr = fr & ~bad2[:, None]
+        Hn = torch.where(bad2[:, None, None], eyeK, Hn)
+    Hr = torch.where(fr[:, :, None] & fr[:, None, :], Hn, eyeK)
+    Hr = 0.5 * (Hr + Hr.transpose(1, 2))
+    ev = torch.linalg.eigvalsh(Hr)
+    eig_floor = (1e-9 if dt == torch.float64 else 1e-5) * ev[:, -1].abs().clamp(min=1.0)
+    mu_ = (eig_floor - ev[:, 0]).clamp(min=0)
+    Hrd = Hr + mu_[:, None, None] * eyeK
+    gf = torch.where(fr, gt * inv_s, torch.zeros_like(gt))
+    stp_n, info = torch.linalg.solve_ex(Hrd, gf[..., None])
+    stp_n = torch.where((info == 0)[:, None], stp_n[..., 0], torch.zeros_like(gf))
+    return torch.where(fr, stp_n * inv_s, torch.zeros_like(stp_n))
+
+
 def _free_cols(kin):
     """columns of p [.., 6] that are free parameters: x, y, B (col 2; col 3 is its copy) [, t_on, t_off]"""
     return [0, 1, 2, 4, 5] if kin else [0, 1, 2]
@@ -140,34 +170,10 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, Cj, cmult, kin, dr, box, polish=None):
         return Bmat, (~act & ~flat & ok[:, None])
 
     def damped_step(g, Hs, Bmat, free):
-        """Scale-invariant (Jacobi-preconditioned) damped Newton / IFT step in the Bmat basis.
-        Diagonal preconditioning by sqrt(|H_ii|) keeps x, y (px), B (photons), and t_on/t_off (frames)
-        on O(1) scale so damping never swamps H_BB ~ 1/B^2 and exact zero damping is used at PD optima.
-        Guards against non-finite or ill-conditioned starts so training batches never raise LinAlgError."""
+        """Scale-invariant (Jacobi-preconditioned) damped Newton / IFT step in the Bmat basis."""
         gt = (Bmat.transpose(1, 2) @ g[..., None])[..., 0]
         Ht = Bmat.transpose(1, 2) @ Hs @ Bmat
-        bad = ~torch.isfinite(Ht).all((1, 2)) | ~torch.isfinite(gt).all(1)
-        fr = free & ~bad[:, None]
-        Ht = torch.where(bad[:, None, None], eyeK, Ht)
-        gt = torch.where(bad[:, None], torch.zeros_like(gt), gt)
-        diag = Ht.diagonal(dim1=1, dim2=2).abs()
-        scale = torch.where(fr, diag.clamp(min=1e-30).sqrt(), torch.ones_like(diag))
-        inv_s = 1.0 / scale
-        Hn = Ht * (inv_s[:, :, None] * inv_s[:, None, :])
-        bad2 = ~torch.isfinite(Hn).all((1, 2))
-        if bool(bad2.any()):
-            fr = fr & ~bad2[:, None]
-            Hn = torch.where(bad2[:, None, None], eyeK, Hn)
-        Hr = torch.where(fr[:, :, None] & fr[:, None, :], Hn, eyeK)
-        Hr = 0.5 * (Hr + Hr.transpose(1, 2))
-        ev = torch.linalg.eigvalsh(Hr)
-        eig_floor = (1e-9 if dt == torch.float64 else 1e-5) * ev[:, -1].abs().clamp(min=1.0)
-        mu_ = (eig_floor - ev[:, 0]).clamp(min=0)
-        Hrd = Hr + mu_[:, None, None] * eyeK
-        gf = torch.where(fr, gt * inv_s, torch.zeros_like(gt))
-        stp_n, info = torch.linalg.solve_ex(Hrd, gf[..., None])
-        stp_n = torch.where((info == 0)[:, None], stp_n[..., 0], torch.zeros_like(gf))
-        stp_t = torch.where(fr, stp_n * inv_s, torch.zeros_like(stp_n))
+        stp_t = jacobi_damped_solve(gt, Ht, free)
         return (Bmat @ stp_t[..., None])[..., 0]
 
     # 1. polish at fixed theta (needed when cmult > 0 where LM's GN normal equations omit dSigma/dp and d log det / dp)

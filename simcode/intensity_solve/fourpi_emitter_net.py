@@ -770,7 +770,7 @@ def load_fourpi_intensity_net(weights, meta=None, dev='cuda', linear_readout=Fal
     # Backwards compat: legacy 'fourpi_intensity_unet' checkpoints without wls_free=True belong to FourPiIntensityUNet_WLS
     wls_free = bool(info.get('wls_free', False))
     model_kw = dict(info['model'])
-    if info['arch'] != 'fourpi_resid_wls' and linear_readout:
+    if info['arch'] not in ('fourpi_resid_wls', 'framewise_int_4pi') and linear_readout:
         model_kw['linear_readout'] = True
         model_kw['dxy_sigma_scale'] = float(dxy_sigma_scale)
     net = build_fourpi_intensity_net(info['arch'], wls_free=wls_free, **model_kw).to(dev).eval()

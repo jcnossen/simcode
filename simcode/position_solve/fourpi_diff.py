@@ -18,6 +18,7 @@ At the converged optimum theta* (computed with no_grad using production FourPiSo
 import torch
 
 from .fourpi import kin_starts
+from .widefield_diff import jacobi_damped_solve
 
 
 def _grad_at(sv, th, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
@@ -83,30 +84,7 @@ def _free_mask(th, g, H, mode, zr, T, dt):
 
 def _damped_step(g, H, free, dt):
     """Scale-invariant Jacobi-preconditioned linear solve H^{-1} g restricted to `free` coordinates."""
-    n, K = g.shape
-    eyeK = torch.eye(K, device=g.device, dtype=dt)
-    bad = ~torch.isfinite(H).all((1, 2)) | ~torch.isfinite(g).all(1)
-    fr = free & ~bad[:, None]
-    Ht = torch.where(bad[:, None, None], eyeK, H)
-    gt = torch.where(bad[:, None], torch.zeros_like(g), g)
-    diag = Ht.diagonal(dim1=1, dim2=2).abs()
-    scale = torch.where(fr, diag.clamp(min=1e-30).sqrt(), torch.ones_like(diag))
-    inv_s = 1.0 / scale
-    Hn = Ht * (inv_s[:, :, None] * inv_s[:, None, :])
-    bad2 = ~torch.isfinite(Hn).all((1, 2))
-    if bool(bad2.any()):
-        fr = fr & ~bad2[:, None]
-        Hn = torch.where(bad2[:, None, None], eyeK, Hn)
-    Hr = torch.where(fr[:, :, None] & fr[:, None, :], Hn, eyeK)
-    Hr = 0.5 * (Hr + Hr.transpose(1, 2))
-    ev = torch.linalg.eigvalsh(Hr)
-    eig_floor = (1e-9 if dt == torch.float64 else 1e-5) * ev[:, -1].abs().clamp(min=1.0)
-    mu_ = (eig_floor - ev[:, 0]).clamp(min=0)
-    Hrd = Hr + mu_[:, None, None] * eyeK
-    gf = torch.where(fr, gt * inv_s, torch.zeros_like(gt))
-    stp_n, info = torch.linalg.solve_ex(Hrd, gf[..., None])
-    stp_n = torch.where((info == 0)[:, None], stp_n[..., 0], torch.zeros_like(gf))
-    return torch.where(fr, stp_n * inv_s, torch.zeros_like(stp_n))
+    return jacobi_damped_solve(g.to(dt), H.to(dt), free)
 
 
 def _attach_ift(sv, th_star, Y, Lb, Cpl, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,

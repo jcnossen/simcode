@@ -258,3 +258,120 @@ def test_pixel_lm_analytic_and_fd_parity():
     Fa = pixel_lm.fisher_j(fj, th_a, 1.3)
     Ff = pixel_lm.fisher(f, th_f, 1.3, eps)
     assert torch.allclose(pixel_lm.crlb(Fa), pixel_lm.crlb(Ff), rtol=1e-4)
+
+
+def test_solve_flat_accepts_k2_and_builds_all_angle_tables():
+    from simcode.position_solve.fourpi import FourPiSolve
+    from tests.test_emitter_net import _Dummy4PiSpline
+
+    class _Spline(_Dummy4PiSpline):
+        def evaluate_splines(self, pos_q, idx, grad=True):
+            res = super().evaluate_splines(pos_q, idx, grad=True)
+            return res if grad else res[0]
+
+    lut = _Spline(P=11)
+    sv = FourPiSolve(lut, (('flat', 0.0),), P=11, dev='cpu', zr=(-0.2, 0.2))
+    # Verify unified _build_angle_tables across all 4 table builders
+    sv.build_flat_tables(xr=0.4, hx=0.4, zr=(-0.2, 0.2), hz=0.2)
+    assert sv.tabs_angle[0].shape[:2] == (4, 21) and sv._flat_meta['coh'] == 1.0
+    sv.build_mf_tables(xr=0.4, hx=0.4, zr=(-0.2, 0.2), hz=0.2)
+    assert sv.tabs_angle[0].shape[:2] == (4, 21) and sv._mf_meta['tau'] == 0.003
+    sv.build_k3_tables(xr=0.4, hx=0.4, zr=(-0.2, 0.2), hz=0.2)
+    assert sv.tabs_angle[0].shape[:2] == (4, 63) and sv._k3_meta['ridge'] == 1e-6
+    sv.build_wcan_tables(xr=0.4, hx=0.4, zr=(-0.2, 0.2), hz=0.2)
+    assert sv.tabs_angle[0].shape[:2] == (4, 147) and sv._wcan_meta['ridge'] == 1e-6
+
+    # Verify solve_flat accepts explicit k2 (regression for processing/fourpi.py _run_solver)
+    sv.build_flat_tables(xr=0.4, hx=0.4, zr=(-0.2, 0.2), hz=0.2)
+    n, T = 2, 6
+    o = dict(
+        Y=torch.full((n, T, 4, 1), 100.0),
+        Lb=torch.eye(24)[None].expand(n, 24, 24).contiguous() * 10.0,
+        C=torch.zeros(n, 24, 3),
+        dxy=torch.zeros(n, 2),
+        z=torch.zeros(n),
+        ls=torch.full((n, 3), -2.0),
+    )
+    k2 = ((3.84, -0.02), (0.01, 3.85))
+    r = sv.solve_flat(o, torch.zeros(n), torch.zeros(n, 4, 2), torch.full((n, T), 0.8),
+                      torch.zeros(n, T), mode='on', iters=3, zstarts=(0.0,), k2=k2)
+    assert r['th'].shape == (n, 4) and torch.isfinite(r['th']).all()
+
+
+def test_load_fourpi_framewise_ignores_linear_readout_and_front_rejects_emitter_net(tmp_path):
+    import pytest
+    from simcode.intensity_solve.framewise_int_4pi import FramewiseIntNet4Pi
+    from simcode.intensity_solve.emitter_net import save_intensity_net
+    from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
+
+    net = FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    p = tmp_path / 'fw4.pt'
+    save_intensity_net(p, net, dict(arch='framewise_int_4pi', wls_free=True, model=net.kwargs()))
+    loaded, info = load_fourpi_intensity_net(p, dev='cpu', linear_readout=True, dxy_sigma_scale=15.0)
+    assert info['arch'] == 'framewise_int_4pi' and isinstance(loaded, FramewiseIntNet4Pi)
+
+    # WidefieldFront must cleanly reject removed mode='emitter_net'
+    from simcode.processing.front import WidefieldFront
+    import simcode.detector.infer as _inf
+    orig = _inf.load_model
+
+    class _DummyDet:
+        window = 6
+        unet_shared = None
+        unet_combiner = None
+
+    _inf.load_model = lambda *a, **k: (_DummyDet(), {})
+    try:
+        with pytest.raises(ValueError, match="emitter_net"):
+            WidefieldFront('dummy.pt', dev='cpu', int_cfg={'mode': 'emitter_net'})
+    finally:
+        _inf.load_model = orig
+
+
+def test_shared_3map_and_ift_helpers():
+    from simcode.intensity_solve.hybrid_int import decode_cov_head, pixel_var_from, pixel_nll_from
+    from simcode.intensity_solve.framewise_int_4pi import FramewiseIntNet4Pi
+    from simcode.intensity_solve.train_framewise import step_slow_slope_controller, update_slope_freeze
+    from simcode.position_solve.widefield_diff import jacobi_damped_solve
+
+    torch.manual_seed(11)
+    # decode_cov_head matches manual L = A * Dg * N
+    M, d, n = 6, 2, 4
+    n_off = M * (M - 1) // 2
+    qh = torch.randn(n, M + n_off + M * d)
+    A = torch.full((n,), 120.0)
+    tril = torch.tril_indices(M, M, -1)
+    L, Cpl, sig = decode_cov_head(qh, A, M, n_off, d, tril)
+    assert L.shape == (n, M, M) and Cpl.shape == (n, M, d) and sig.shape == (n, M)
+    assert torch.allclose(sig, torch.sqrt((L * L).sum(-1) + (Cpl * Cpl).sum(-1)))
+
+    # pixel_var_from / pixel_nll_from work on both 4D (TIRF) and 5D (4Pi)
+    y4, rn4 = torch.rand(2, 6, 16, 16) * 20, torch.ones(2, 16, 16)
+    y5, rn5 = torch.rand(2, 6, 4, 16, 16) * 20, torch.ones(2, 4, 16, 16)
+    assert pixel_var_from(y4, rn4).shape == y4.shape
+    assert pixel_var_from(y5, rn5).shape == y5.shape
+    assert torch.isfinite(pixel_nll_from(y4, y4 * 0.2, y4 * 0.8, rn4))
+    assert torch.isfinite(pixel_nll_from(y5, y5 * 0.2, y5 * 0.8, rn5))
+
+    # jacobi_damped_solve solves exact PD linear system on free coordinates and zeros blocked ones
+    H = torch.diag_embed(torch.tensor([[4.0, 9.0, 16.0]], dtype=torch.float64))
+    g = torch.tensor([[8.0, 27.0, 32.0]], dtype=torch.float64)
+    free = torch.tensor([[True, False, True]])
+    stp = jacobi_damped_solve(g, H, free)
+    assert torch.allclose(stp, torch.tensor([[2.0, 0.0, 2.0]], dtype=torch.float64), atol=1e-10)
+
+    # Slow slope controller + freeze rule
+    net = FramewiseIntNet4Pi(T=6, C=4, K=9, cin_det=8, cs=4, ch=(8, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    cfg = dict(w_slope=0.8, slope_start=10, slope_ramp=10, slope_mode='slow', slope_ema_beta=0.5,
+               slope_every=1, slope_gain=0.1, slope_tol=0.02, slope_lam_min=0.2, slope_lam_max=5.0,
+               freeze_lt02=0.05, freeze_rms_rise=0.15)
+    nb = len(net.slope_lambda)
+    ls = step_slow_slope_controller(net, torch.full((nb,), 0.85, requires_grad=True), torch.ones(nb, dtype=torch.bool), 20, cfg)
+    assert torch.isfinite(ls) and (net.slope_lambda > 0).all()
+    res = dict(sum_rel_rmse=0.2, sum_ratio_lt02=0.01)
+    update_slope_freeze(net, net, res, 10, cfg)
+    assert res['ctl_frozen'] == 0.0 and abs(res['pre_slope_sum_rms'] - 0.2) < 1e-6
+    res2 = dict(sum_rel_rmse=0.3, sum_ratio_lt02=0.01)
+    update_slope_freeze(net, net, res2, 25, cfg)
+    assert res2['ctl_frozen'] == 1.0
+

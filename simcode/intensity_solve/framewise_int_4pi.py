@@ -19,7 +19,7 @@ import torch.utils.checkpoint
 
 from . import direct_int as DI
 from .framewise_int import gather_cl
-from .hybrid_int import UNet
+from .hybrid_int import UNet, decode_cov_head, matched_outputs, pixel_nll_from, pixel_var_from
 
 
 def splat_map_4pi(B, C, H, W, b, ctr, p):
@@ -241,16 +241,8 @@ class FramewiseIntNet4Pi(nn.Module):
         feat = torch.cat([pooled, torch.log(If.clamp(min=1.) / A[:, None]), torch.log(A / 100.)[:, None],
                           det['lsig'].float(), z_in, det['p'].float()[:, None], off[:, 0].float()], dim=1)
         qh = self.cov(feat)
-        Dg = torch.exp((qh[:, :M] - 1.5).clamp(-7., 3.))
-        ar = torch.arange(M, device=dev)
-        N = torch.zeros(n, M, M, device=dev)
-        N[:, self.tril[0], self.tril[1]] = qh[:, M:M + self.n_off]
-        N[:, ar, ar] = 1.
-        Af = A[:, None, None]
-        L = Af * (Dg[:, :, None] * N)
-        Cpl = Af * qh[:, M + self.n_off:].reshape(n, M, self.d)
-        sig = torch.sqrt((L * L).sum(-1) + (Cpl * Cpl).sum(-1)).reshape(n, T, C)
-        return dict(own=own, I=I, L=L, Cpl=Cpl, sig=sig, A=A, valid=valid_all, em_s=emp)
+        L, Cpl, sig = decode_cov_head(qh, A, M, self.n_off, self.d, self.tril)
+        return dict(own=own, I=I, L=L, Cpl=Cpl, sig=sig.reshape(n, T, C), A=A, valid=valid_all, em_s=emp)
 
     def forward(self, img, rn2, det, Sf, grids):
         fd = self.field(img, rn2, Sf, grids)
@@ -327,16 +319,10 @@ def prepare_4pi(S, A, sc, p_min, K=17, calibration=None):
 
 def pixel_var_4pi(v, floor=1.0, smooth=True):
     """Observed-frame pixel variance proxy [B, T, C, H, W] (deterministic in inputs -> unbiased weighted MSE)."""
-    y = v['img'].float().clamp(min=0)
-    if smooth:
-        B, T, C, H, W = y.shape
-        y = F.avg_pool2d(y.reshape(B * T * C, 1, H, W), 3, stride=1, padding=1, count_include_pad=False).reshape(B, T, C, H, W)
-    return y + v['rn2'].float()[:, None] + floor
+    return pixel_var_from(v['img'], v['rn2'], floor=floor, smooth=smooth)
 
 
-def matched_outputs_4pi(ho, v):
-    ie = v['ie']
-    return {k: ho[k][ie] for k in ('I', 'L', 'Cpl', 'sig', 'A')}
+matched_outputs_4pi = matched_outputs
 
 
 def map_terms_4pi(fd, ho, v, floor=1.0, norm='sum'):
@@ -382,9 +368,7 @@ def map_terms_4pi(fd, ho, v, floor=1.0, norm='sum'):
 
 
 def pixel_nll_4pi(fd, v):
-    mu = fd['bg'] + fd['em']
-    var = mu.clamp(min=0) + v['rn2'][:, None] + 1e-2
-    return (0.5 * (v['img'] - mu) ** 2 / var + 0.5 * torch.log(var)).mean()
+    return pixel_nll_from(v['img'], fd['bg'], fd['em'], v['rn2'])
 
 
 def hybrid_loss_4pi(fd, ho, v, w, map_norm='sum'):

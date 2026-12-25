@@ -104,6 +104,8 @@ def context(c, device=None):
         int_net, int_meta = load_fourpi_intensity_net(
             f['intensity_net'], dev=d, linear_readout=lin_ro, dxy_sigma_scale=dxy_sc,
         )
+        if getattr(int_net, 'arch', '') == 'framewise_int_4pi' and A.window == 4 * T:
+            raise ValueError(f"{c['name']}: framewise_int_4pi requires a summed-channel DetectorNet (window={T}), got stacked window={A.window}")
         if torch.cuda.is_available() and str(d).startswith('cuda'):
             int_net = int_net.to(memory_format=torch.channels_last)
         mode_tag = 'WLS-free' if getattr(int_net, 'wls_free', False) else 'WLS'

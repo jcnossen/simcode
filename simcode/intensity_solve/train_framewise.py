@@ -64,6 +64,56 @@ def slope_schedule(step, cfg):
     return float(cfg['w_slope'])*min(1.0, (step - s0)/r)
 
 
+def slow_slope_lambdas(raw_net, step, cfg):
+    """Current per-bin slope multipliers (updates raw_net.slope_lambda during ramp/fixed; frozen -> as is)."""
+    lam = raw_net.slope_lambda
+    if bool(raw_net.ctl_frozen > 0) or float(cfg['w_slope']) <= 0:
+        return lam if float(cfg['w_slope']) > 0 else lam*0.
+    end = int(cfg['slope_start']) + int(cfg['slope_ramp'])
+    if step < end or cfg['slope_mode'] == 'fixed':
+        lam.fill_(slope_schedule(step, cfg))
+    return lam
+
+
+def step_slow_slope_controller(raw_net, slope, ok, step, cfg):
+    """Update slope EMA + slow controller multipliers and return the scheduled per-bin slope loss term."""
+    with torch.no_grad():
+        lam = slow_slope_lambdas(raw_net, step, cfg)
+        beta = float(cfg['slope_ema_beta'])
+        sd = slope.detach()
+        ema = raw_net.slope_ema
+        upd = ok & torch.isfinite(sd)
+        first = upd & torch.isnan(ema)
+        ema.copy_(torch.where(first, sd, torch.where(upd, beta*ema + (1 - beta)*sd, ema)))
+        end = int(cfg['slope_start']) + int(cfg['slope_ramp'])
+        if (cfg['slope_mode'] == 'slow' and step >= end and step % int(cfg['slope_every']) == 0
+                and not bool(raw_net.ctl_frozen > 0) and float(cfg['w_slope']) > 0):
+            dl = float(cfg['slope_gain'])*((ema - 1).abs() - float(cfg['slope_tol']))
+            lam.copy_(torch.where(torch.isfinite(ema),
+                                  (lam + dl).clamp(float(cfg['slope_lam_min']), float(cfg['slope_lam_max'])), lam))
+    return (lam.detach().clone()*(slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
+
+
+def update_slope_freeze(net, ctl, res, cur_step, cfg):
+    """Apply safety freeze rule on the training net's validation metrics and record controller state in `res`."""
+    if net is ctl:
+        if cur_step <= int(cfg['slope_start']):
+            ctl.pre_rms.fill_(float(res['sum_rel_rmse']))
+        elif not bool(ctl.ctl_frozen > 0) and float(cfg['w_slope']) > 0:
+            why = []
+            if res['sum_ratio_lt02'] > float(cfg['freeze_lt02']):
+                why.append(f"sum_ratio_lt02 {res['sum_ratio_lt02']:.3f} > {cfg['freeze_lt02']}")
+            pre = float(ctl.pre_rms)
+            if np.isfinite(pre) and res['sum_rel_rmse'] > (1 + float(cfg['freeze_rms_rise']))*pre:
+                why.append(f"sum_rel_rmse {res['sum_rel_rmse']:.3f} > (1 + {cfg['freeze_rms_rise']}) x pre-slope {pre:.3f}")
+            if why:
+                ctl.ctl_frozen.fill_(1.)
+                print(f'[slope controller] FROZEN at step {cur_step}: ' + '; '.join(why) +
+                      f'; multipliers {[round(x, 3) for x in ctl.slope_lambda.tolist()]}', flush=True)
+    res['ctl_frozen'] = float(ctl.ctl_frozen)
+    res['pre_slope_sum_rms'] = float(ctl.pre_rms)
+
+
 class FramewiseIntensityTask(HybridIntensityTask):
     weight_stem = 'framewise_int'
 
@@ -131,14 +181,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
             yield s_idx, v
 
     def _lambdas(self, raw_net, step, cfg):
-        """current per-bin slope multipliers (updates the buffer; frozen -> the buffer as is)"""
-        lam = raw_net.slope_lambda
-        if bool(raw_net.ctl_frozen > 0) or float(cfg['w_slope']) <= 0:
-            return lam if float(cfg['w_slope']) > 0 else lam*0.
-        end = int(cfg['slope_start']) + int(cfg['slope_ramp'])
-        if step < end or cfg['slope_mode'] == 'fixed':
-            lam.fill_(slope_schedule(step, cfg))
-        return lam
+        return slow_slope_lambdas(raw_net, step, cfg)
 
     def step_loss(self, net, raw_net, v, cfg):
         step = int(v.get('step', 0)); self.cur_step = step
@@ -149,21 +192,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
         # Call DDP-reduced binned_slope unconditionally across ranks (handles len(ie) < 2 without collective deadlock)
         slope, ok = DI.binned_slope(o['I'], v['It'], sc['bins'], int(sc['min_count']), reduce=True, norm=sc['norm'],
                                     floor=float(sc['floor']), return_slopes=True)
-        with torch.no_grad():
-            lam = self._lambdas(raw_net, step, cfg)
-            # EMA of the measured slopes (every step) and the slow controller (every slope_every steps after the ramp)
-            beta = float(cfg['slope_ema_beta'])
-            sd = slope.detach()
-            ema = raw_net.slope_ema
-            upd = ok & torch.isfinite(sd)
-            first = upd & torch.isnan(ema)
-            ema.copy_(torch.where(first, sd, torch.where(upd, beta*ema + (1 - beta)*sd, ema)))
-            end = int(cfg['slope_start']) + int(cfg['slope_ramp'])
-            if (cfg['slope_mode'] == 'slow' and step >= end and step % int(cfg['slope_every']) == 0 and not bool(raw_net.ctl_frozen > 0)
-                    and float(cfg['w_slope']) > 0):
-                dl = float(cfg['slope_gain'])*((ema - 1).abs() - float(cfg['slope_tol']))
-                lam.copy_(torch.where(torch.isfinite(ema), (lam + dl).clamp(float(cfg['slope_lam_min']), float(cfg['slope_lam_max'])), lam))
-        ls = (lam.detach().clone()*(slope - 1.)**2*ok).sum()/ok.sum().clamp(min=1)
+        ls = step_slow_slope_controller(raw_net, slope, ok, step, cfg)
         loss = loss + ls
         parts['slope_loss'] = float(ls.detach())
         if self.stage == 'solve':
@@ -319,24 +348,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 res['val_pos_nll'] = float((0.5*(e[use]/s_c[use])**2 + np.log(s_c[use])).sum(1).mean())
                 res['val_stage1'] = res['val_nll']
                 res['val_nll'] = res['val_pos_nll'] + float(self.cfg.get('w_anchor', 0.5))*res['val_stage1']
-        # safety rule (on the training net's validation; pre_rms persisted as a model buffer so resume keeps it)
-        cfg = self.cfg
-        if net is ctl:
-            if self.cur_step <= int(cfg['slope_start']):
-                ctl.pre_rms.fill_(float(res['sum_rel_rmse']))
-            elif not bool(ctl.ctl_frozen > 0) and float(cfg['w_slope']) > 0:
-                why = []
-                if res['sum_ratio_lt02'] > float(cfg['freeze_lt02']):
-                    why.append(f"sum_ratio_lt02 {res['sum_ratio_lt02']:.3f} > {cfg['freeze_lt02']}")
-                pre = float(ctl.pre_rms)
-                if np.isfinite(pre) and res['sum_rel_rmse'] > (1 + float(cfg['freeze_rms_rise']))*pre:
-                    why.append(f"sum_rel_rmse {res['sum_rel_rmse']:.3f} > (1 + {cfg['freeze_rms_rise']}) x pre-slope {pre:.3f}")
-                if why:
-                    ctl.ctl_frozen.fill_(1.)
-                    print(f'[slope controller] FROZEN at step {self.cur_step}: ' + '; '.join(why) +
-                          f'; multipliers {[round(x, 3) for x in ctl.slope_lambda.tolist()]}', flush=True)
-        res['ctl_frozen'] = float(ctl.ctl_frozen)
-        res['pre_slope_sum_rms'] = float(ctl.pre_rms)
+        update_slope_freeze(net, ctl, res, self.cur_step, self.cfg)
         return res
 
     def format_eval(self, step, dt, lr, tr_nll, ev_best, ev_raw, ev_ema):

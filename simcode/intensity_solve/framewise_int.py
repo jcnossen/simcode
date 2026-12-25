@@ -22,7 +22,7 @@ import torch.utils.checkpoint
 import torch.nn.functional as F
 
 from . import direct_int as DI
-from .hybrid_int import UNet
+from .hybrid_int import UNet, decode_cov_head
 
 
 def gather_cl(field, b, ctr, K):
@@ -160,14 +160,7 @@ class FramewiseIntNet(nn.Module):
         feat = torch.cat([pooled, torch.log(I.detach().clamp(min=1.)/A[:, None]), torch.log(A/100.)[:, None], det['lsig'].float(),
                           det['p'].float()[:, None], off.float()], 1)
         qh = self.cov(feat)
-        Dg = torch.exp((qh[:, :T] - 1.5).clamp(-7., 3.))
-        N = torch.zeros(n, T, T, device=b.device)
-        N[:, self.tril[0], self.tril[1]] = qh[:, T:T + self.n_off]
-        ar = torch.arange(T, device=b.device)
-        N[:, ar, ar] = 1.
-        L = A[:, None, None]*Dg[:, :, None]*N
-        Cpl = A[:, None, None]*qh[:, T + self.n_off:].reshape(n, T, self.d)
-        sig = torch.sqrt((L*L).sum(-1) + (Cpl*Cpl).sum(-1))
+        L, Cpl, sig = decode_cov_head(qh, A, T, self.n_off, self.d, self.tril)
         return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid, em_s=emp)
 
     def forward(self, frames, rn2, det, Sf):
