@@ -191,6 +191,13 @@ def pattern_solve_all(I, Sig, r0, sp, pt, dr, Cj, kinetics=True, iters=30, box=0
                dof=torch.full((n,), float(max(Tn + 2 - nfree, 1)), device=dev))
     il_, _, _ = C.illum_at(ptr[pidx], P_[:, 0], P_[:, 1]); a_f, _, _ = C.onfrac(P_[:, 4], P_[:, 5], Tn)
     out['mu'] = (P_[:, 2:3] * a_f * il_).view(n, H, Tn)
+    # (widefield_diff, implicit gradients) the full parameter vector of every (row, start) optimum and its active box / clamp constraints
+    lo_s, hi_s = lo_xy[pidx], hi_xy[pidx]
+    act = torch.cat([(P_[:, :2] <= lo_s + 1e-6) | (P_[:, :2] >= hi_s - 1e-6), (P_[:, 2:3] <= 1.0 + 1e-6),
+                     (P_[:, 4:5] <= -1 + 1e-6) | (P_[:, 4:5] >= Tn - 0.25 - 1e-6),
+                     (P_[:, 5:6] <= P_[:, 4:5] + 0.25 + 1e-6) | (P_[:, 5:6] >= Tn + 1 - 1e-6)], 1)
+    out['p_full'] = torch.where(okr[:, None], P_, torch.full_like(P_, float('nan'))).view(n, H, 6)
+    out['active'] = act.view(n, H, 5); out['kinetic'] = kin
     if cmult > 0:
         c2 = torch.nan_to_num(chi2, nan=1e30)[pidx]
         out['chi2'] = torch.where(okr, c2, torch.full_like(c2, float('inf'))).view(n, H)
@@ -228,8 +235,10 @@ def model_average(models, temp=1.0, dedup=0.15):
     Q, Qr, R, S, MU, CH, KN, DF = (torch.cat(v, 1) for v in (Q, Qr, R, S, MU, CH, KN, DF))
     n = Q.shape[0]; ar = torch.arange(n, device=Q.device)
     q0, bm = Q.min(1)
-    w = torch.exp(-(Q - q0[:, None]) / (2 * temp)); w = torch.where(torch.isfinite(Q), w, torch.zeros_like(w))
-    w = w / w.sum(1, keepdim=True)
+    q0_safe = torch.where(torch.isfinite(q0), q0, torch.zeros_like(q0))
+    Q_safe = torch.where(torch.isfinite(Q), Q, q0_safe[:, None])
+    w = torch.where(torch.isfinite(Q), torch.exp(-(Q_safe - q0_safe[:, None]) / (2 * temp)), torch.zeros_like(Q))
+    w = w / w.sum(1, keepdim=True).clamp(min=1e-30)
     r_map = R[ar, bm]
     far = ((R - r_map[:, None]) ** 2).sum(-1).sqrt() >= dedup
     sec = torch.where(far, Q, torch.full_like(Q, float('inf'))).min(1).values

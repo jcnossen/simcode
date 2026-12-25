@@ -50,7 +50,7 @@ def prepare_4pi(S, A, sc, cfg, calibration):
     ie, ig = ie[keep], ig[keep]
     gi = lab['gi'][ig].long()
     mu_star = S.own_images(sc, gi, det['ctr'][ie])
-    return dict(img=sc['img'].float(), b0=b0, det=det, ie=ie, mu_star=mu_star, n_det=len(det['z']), n_gt=len(lab['x']))
+    return dict(img=sc['img'].float(), b0=b0, det=det, ie=ie, gi=gi, mu_star=mu_star, n_det=len(det['z']), n_gt=len(lab['x']))
 
 
 def prefetch_source(cfg, seed, batch, steps):

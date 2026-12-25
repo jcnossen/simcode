@@ -117,7 +117,7 @@ class SimWindow:
 
     def labels(self, scene, start=0):
         """Flat per-emitter labels of the centre window: dict fov, x, y, z, N, Ni [n, T], bg, onf, bgi [n, T] (per-frame bg at the pixel),
-        rn2 (read-noise variance at the pixel, e^2) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device).
+        rn2 (read-noise variance at the pixel, e^2), gi (index of the label in scene['gt'], as Sim4Pi) (+ N_model and psf_sum [n, T] with photon_label 'detected') (tensors on the scene's device).
         start (movie scenes): the labels of the window that begins `start` frames into the rendered part, by the same rule on that
         window's own T frames (photons, on-frames, psf_sum, background)."""
         g, h, T = scene['gt'], self.halo, self.T
@@ -142,7 +142,7 @@ class SimWindow:
         fov = sel(g['fov']).long()
         xi, yi = sel(xr).long().clamp(0, side - 1), sel(yr).long().clamp(0, side - 1)
         out = dict(fov=fov, x=sel(g['x']), y=sel(g['y']), z=sel(g['z']), N=sel(n), Ni=sel(phot), onf=sel(onf),
-                   bg=bgmap[fov, yi, xi])
+                   bg=bgmap[fov, yi, xi], gi=ki.float())
         # per-frame background at the emitter's pixel [n, 6] and the read-noise variance there [n] (the per-frame intensity CRLB of tb.py)
         out['bgi'] = bg_win[fov, :, yi, xi]
         if scene.get('rn') is not None:

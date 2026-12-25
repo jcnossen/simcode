@@ -165,7 +165,9 @@ class _DiskStream:
         self.paths.clear()
 
 
-def _stage_a_keys(wls_free, field):
+def _stage_a_keys(wls_free, field, has_cpl=False):
+    if wls_free and has_cpl:
+        return ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'Cpl', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
     if wls_free:
         return ('w', 'cx', 'cy', 'doff', 'Y', 'Lb', 'Wsum', 'ah', 'dxy', 'z', 'ls', 'I', 'pdet', 'nn', 'bgc')
     if field:
@@ -183,6 +185,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
     d = ctx.get('dev', dev)
     int_net = ctx.get('int_net')
     wls_free = bool(int_net is not None and getattr(int_net, 'wls_free', False))
+    is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
     field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
     sv = ctx['sv']
     P, XLIM, H, W, C = fr.P, fr.xlim, fr.H, fr.W, fr.C
@@ -191,7 +194,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
     jb = int(getattr(a, 'joint_batch', 4))
     if wls_free:
         jb = max(jb, 8)
-    keys = _stage_a_keys(wls_free, field)
+    keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
     acc = {k: [] for k in keys}
     luts_use = ctx.get('luts_use') or ([J.lut] if getattr(J, 'luts_angle', None) is None else list(J.luts_angle))
     with torch.no_grad():
@@ -206,7 +209,13 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
             Eb = En[s0:s0 + jb]; nb = len(Eb)
             X = Eb.reshape(nb * T, C, H, W)
             Rf = fr.registered_stack(X).reshape(nb, T * C, H, W) if stacked else fr.registered_sum(X).reshape(nb, T, H, W)
-            out = A(Rf)
+            if is_fw4:
+                sf = A.unet_shared(A.prepare_input(Rf).reshape(nb * T, 1, H, W))
+                out = A.to_global_coords(A.apply_output_scaling(A.head(A.unet_combiner(sf.reshape(nb, -1, H, W)))))
+                Sf = sf.reshape(nb, T, -1, H, W).detach()
+            else:
+                out = A(Rf)
+                Sf = None
             r = PI.calibrated_rows(out, A, p_nb, calib)
             if not len(r['p']):
                 continue
@@ -216,7 +225,37 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
             det = dict(b=b, x=x, y=y, dxy=torch.stack([x - cx.float(), y - cy.float()], 1), z=r['z'].float(), ctr=ctr.long(), doff=doff,
                        p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
             dd = nn_dist(b, cx, cy)
-            if wls_free:
+            if is_fw4:
+                from simcode.intensity_solve.framewise_int_4pi import splat_map_4pi
+                if grids is None:
+                    grids = fr.native_grids()
+                pre = (det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1)
+                kp_idx = torch.nonzero(pre)[:, 0]
+                if not len(kp_idx):
+                    continue
+                vread_arg = J.vread_map if getattr(J, 'vread_map', None) is not None else J.vread
+                splat = splat_map_4pi(nb, C, H, W, b, det['ctr'], det['p'])
+                fd = int_net.field(Eb, vread_arg, Sf, grids[None].expand(nb, -1, -1, -1, -1))
+                det_t = {kk: vv[kp_idx] for kk, vv in det.items()}
+                sig = torch.stack([det_t['sx'], det_t['sy'], det_t['sz']], 1).clamp(min=1e-4)
+                det_fw = dict(b=det_t['b'], ctr=det_t['ctr'], off=det_t['dxy'][:, None] + det_t['doff'],
+                              lsig=sig.log(), z=det_t['z'], p=det_t['p'], splat=splat)
+                ho = int_net.heads(fd, det_fw)
+                valid = ho['valid'].reshape(len(kp_idx), -1).all(1)
+                kp2 = valid & (ho['I'].sum((1, 2)) >= a.min_photons)
+                k = torch.nonzero(kp2)[:, 0]
+                if not len(k):
+                    continue
+                b_t, cx_t, cy_t, doff_t, dd_t = det_t['b'], cx[kp_idx], cy[kp_idx], det_t['doff'], dd[kp_idx]
+                c_idx = torch.arange(C, device=d)[None]
+                bgc = fd['bg'][b_t[:, None], :, c_idx, det_t['ctr'][:, :, 1].clamp(0, H - 1),
+                               det_t['ctr'][:, :, 0].clamp(0, W - 1)].mean(2)  # [m, C]
+                ah = torch.zeros(len(kp_idx), T + C * sv.K, device=d)
+                vals = (('w', b_t + s0 + a0 // T), ('cx', cx_t), ('cy', cy_t), ('doff', doff_t), ('ah', ah),
+                        ('dxy', det_t['dxy']), ('z', det_t['z']), ('ls', sig.log()), ('I', ho['I'].sum(2)),
+                        ('pdet', det_t['p']), ('nn', dd_t), ('bgc', bgc),
+                        ('Y', ho['I'][..., None]), ('Lb', ho['L']), ('Cpl', ho['Cpl']))
+            elif wls_free:
                 pre = (det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1)
                 kp_idx = torch.nonzero(pre)[:, 0]
                 if not len(kp_idx):
@@ -283,9 +322,14 @@ def _build_chunk_out(R, a, ctx, wls_free, field):
         if wls_free:
             dxy_ = g('dxy').float(); z_ = g('z').float()
             o = dict(bgc=g('bgc').float(), cs=torch.exp(g('ah').float()).mean(1))
-            return dict(Y=g('Y'), Lb=g('Lb'), dxy=dxy_, z=z_, ls=g('ls').float(),
-                        p0=torch.stack([dxy_[:, 0], dxy_[:, 1], z_], 1),
-                        Wsum=g('Wsum'), sb=torch.full((m, 4), a.sb, device=d)), o
+            out_d = dict(Y=g('Y'), Lb=g('Lb'), dxy=dxy_, z=z_, ls=g('ls').float(),
+                         p0=torch.stack([dxy_[:, 0], dxy_[:, 1], z_], 1))
+            if 'Cpl' in R:
+                out_d['C'] = g('Cpl').float()
+            else:
+                out_d['Wsum'] = g('Wsum')
+                out_d['sb'] = torch.full((m, 4), a.sb, device=d)
+            return out_d, o
         if field:
             Wx = g('Wq').float() * g('Wscale')[..., None, None]
             o = dict(bgc=g('bgc').float(), cs=torch.exp(g('ah').float()).mean(1))
@@ -312,6 +356,8 @@ def _run_solver(sv, int_net, a, wls_free, oo, *args, **kw):
             polish_iters = int(getattr(a, 'polish_iters', 3))
             return sv.solve_k3(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003),
                                ridge=getattr(int_net, 'ridge', 1e-6), **kw)
+        if getattr(int_net, 'arch', '') == 'framewise_int_4pi':
+            return sv.solve_flat(oo, *args, **kw)
         wcan_tau = getattr(int_net, 'tau', 0.003)
         wcan_ridge = getattr(int_net, 'ridge', 1e-6)
         polish_iters = int(getattr(a, 'polish_iters', 5))
@@ -366,7 +412,7 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free, k2=No
         'N': torch.where(usek, rk['th'][:, 3] * tw, ron['th'][:, 3] * T).cpu().numpy(),
         'ton': rk['th'][:, 4].cpu().numpy(),
         'toff': rk['th'][:, 5].cpu().numpy(),
-        'bg': (o['bgc'] + pick(rk['th'][:, -4:], ron['th'][:, -4:])).cpu().numpy(),
+        'bg': (o['bgc'] + pick(rk['th'][:, -4:], ron['th'][:, -4:]) if oo.get('Wsum') is not None else o['bgc']).cpu().numpy(),
         'cs': o['cs'].cpu().numpy(),
     }
 
@@ -424,12 +470,13 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
     pf = Prefetch(rd, plan)
     field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
-    keys = _stage_a_keys(wls_free, field)
+    is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
+    keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
     tmp_dir = os.environ.get('FOURPI_TMP_DIR') or getattr(a, 'tmp_dir', None)
     disk_keys = ('Wq', 'img', 'bt', 'Wp') if (tmp_dir and not wls_free) else ()
     dstream = _DiskStream(tmp_dir, f'{a.cell}_{fi}_{os.getpid()}', disk_keys) if disk_keys else None
     acc = {k: [] for k in keys if k not in disk_keys}
-    grids = None if wls_free else fr.native_grids()
+    grids = fr.native_grids() if (not wls_free or is_fw4) else None
     t0 = time.time()
     try:
         for a0, a1 in plan:
@@ -448,13 +495,13 @@ def process_file(rd, fr, ctx, a, fi, nfr):
             R.update(dstream.finalize())
         n = len(R['w'])
         tA = time.time() - t0
-        mem_keys = ('Y', 'Lb', 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
+        mem_keys = ('Y', 'Lb', 'Cpl' if is_fw4 else 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
         mem = sum(R[k].nbytes for k in mem_keys if k in R and k not in disk_keys) / 1e9
         tag_m = 'WLS-free' if wls_free else ('field' if field else 'local')
         print(f'{a.cell} {fi}: {n} candidates ({n / max(nfr // T, 1):.1f} per window), {tag_m} {mem:.2f} GB in RAM, read + detector + intensity {tA:.0f}s', flush=True)
 
         chunk_out = _build_chunk_out(R, a, ctx, wls_free, field)
-        K_out = int_net.K if wls_free else J.K
+        K_out = ctx['sv'].K if wls_free else J.K
         return solve_file(R, chunk_out, K_out, ctx, a, fi, nfr, t0, tA, (H, W), wls_free=wls_free)
     finally:
         if dstream is not None:
@@ -491,7 +538,8 @@ def solve_file(R, chunk_out, K, ctx, a, fi, nfr, t0, tA, HW=None, wls_free=False
         j = cand[i:i + a.batch]; oo, _ = chunk_out(j); jt = torch.tensor(j, device=d)
         rp = _run_solver(sv, int_net, a, wls_free, oo, torch.zeros(len(j), device=d), tdoff[jt], m[jt], psi[jt],
                          mode='free', fit_phi=True, iters=a.iters, Lam=a.z_period_um, k2=k2)
-        phi[i:i + len(j)] = rp['th'][:, -5].cpu().numpy(); sphi[i:i + len(j)] = rp['sig'][:, -5].cpu().numpy()
+        phi_col = -5 if oo.get('Wsum') is not None else -1
+        phi[i:i + len(j)] = rp['th'][:, phi_col].cpu().numpy(); sphi[i:i + len(j)] = rp['sig'][:, phi_col].cpu().numpy()
     gphi = sphi < 0.8
     f, diag = PP.phase_field(Xp[cand, 0], Xp[cand, 1], R['w'][cand], phi, gphi / np.maximum(sphi, 0.05) ** 2, tile=a.tile, tblk=a.tblk, H=H, Wd=W)
     Phi0 = torch.tensor(f(Xp[:, 0], Xp[:, 1], R['w']), device=d, dtype=torch.float32)
@@ -530,7 +578,8 @@ def _finalize_output(C, R, cx, cy, Xp, Tsum, Phi0_np, diag, patf, K, px, a, fi, 
     C['wrap'] = np.zeros(n, np.int8)
     if a.unwrap_r_px > 0:
         C['wrap'] = unwrap(C, cx, cy, R['z'], Tsum, a, resolve_fn, T)
-    nY = T * 4 * K; dof = np.where(C['kin'], nY - 10.0, nY - 8.0); good = C['chi2'] / dof < a.chi2_max
+    nY = T * 4 * K; nb_dof = 4.0 if 'Wsum' in R else 0.0
+    dof = np.where(C['kin'], nY - (6.0 + nb_dof), nY - (4.0 + nb_dof)); good = C['chi2'] / dof < a.chi2_max
     ss = a.sig_scale
     out = dict(x=cx + C['th'][:, 0], y=cy + C['th'][:, 1], z=C['th'][:, 2], sx=C['sig'][:, 0] * ss[0], sy=C['sig'][:, 1] * ss[1],
                sz=C['sig'][:, 2] * ss[2], N=C['N'], on=np.ones(n, bool), kin=C['kin'], ton=C['ton'], toff=C['toff'], chi2=C['chi2'],
@@ -567,7 +616,7 @@ def unwrap(C, cx, cy, zprior, Tsum, a, resolve, T):
         j = redo[i:i + a.batch]
         r, bgc = resolve(j, np.clip(z[j] + kk[j] * L, -0.98, 0.98))
         C['th'][j] = r['th'][:, :3]; C['sig'][j] = r['sig'][:, :3]; C['chi2'][j] = r['chi2']; C['chi2_on'][j] = r['chi2']
-        C['N'][j] = r['th'][:, 3] * T; C['bg'][j] = bgc + r['th'][:, -4:]
+        C['N'][j] = r['th'][:, 3] * T; C['bg'][j] = bgc + r['th'][:, -4:] if r['th'].shape[1] >= 8 else bgc
         k[j] = kk[j]
     print(f'{a.cell}: unwrap: {len(redo)} rows ({len(redo) / max(len(z), 1):.3f}) solved again one or more 4Pi periods over', flush=True)
     return k
@@ -587,9 +636,10 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
         int_net = ctx.get('int_net')
         J = ctx['J']
         wls_free = bool(int_net is not None and getattr(int_net, 'wls_free', False))
+        is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
         field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
-        K_out = int_net.K if wls_free else J.K
-        res_q.put(('init_ok', worker_id, dict(wls_free=wls_free, field=field, K=K_out, px_nm=ctx['px_nm'])))
+        K_out = ctx['sv'].K if wls_free else J.K
+        res_q.put(('init_ok', worker_id, dict(wls_free=wls_free, is_fw4=is_fw4, field=field, K=K_out, px_nm=ctx['px_nm'])))
 
         fr = None
         grids = None
@@ -604,7 +654,7 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                 if tag == 'set_file':
                     fi = cmd[1]
                     fr = S.front(c, fi, d)
-                    grids = None if wls_free else fr.native_grids()
+                    grids = fr.native_grids() if (not wls_free or is_fw4) else None
                     res_q.put(('file_ok', worker_id, (fr.H, fr.W)))
                     continue
                 if tag == 'stop':
@@ -643,7 +693,8 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                 psit = torch.tensor(psi_np, device=d)
                 rp = _run_solver(ctx['sv'], int_net, st, wls_free, oo, torch.zeros(len(idx), device=d), tdoff, mt, psit,
                                  mode='free', fit_phi=True, iters=st.iters, Lam=st.z_period_um, k2=k2)
-                res_q.put(('phase_done', bid, rp['th'][:, -5].cpu().numpy(), rp['sig'][:, -5].cpu().numpy()))
+                phi_col = -5 if oo.get('Wsum') is not None else -1
+                res_q.put(('phase_done', bid, rp['th'][:, phi_col].cpu().numpy(), rp['sig'][:, phi_col].cpu().numpy()))
             elif kind == 'solve':
                 _, bid, sub_R, phi0_np, m_np, psi_np, k2 = item
                 chunk_out = _build_chunk_out(sub_R, st, ctx, wls_free, field)
@@ -681,6 +732,53 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
                 shm.close()
             except Exception:
                 pass
+
+
+class _FilePrefetcher:
+    """Single-thread sequential chunk reader with bounded RAM queue for cross-file HDD overlap."""
+
+    def __init__(self, rd, nfr, chunk, max_chunks=8):
+        self.plan = [(a0, min(a0 + chunk, nfr)) for a0 in range(0, nfr, chunk)]
+        self.q = queue.Queue(maxsize=max(int(max_chunks), 1))
+        self._stop = threading.Event()
+        self._rd = rd
+        self._th = threading.Thread(target=self._run, daemon=True)
+        self._th.start()
+
+    def _run(self):
+        try:
+            for cid, (a0, a1) in enumerate(self.plan):
+                if self._stop.is_set():
+                    return
+                raw = np.ascontiguousarray(self._rd.read(a0, a1))
+                while not self._stop.is_set():
+                    try:
+                        self.q.put(('chunk', cid, a0, raw), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+            if not self._stop.is_set():
+                self.q.put(('done',))
+        except Exception:
+            self.q.put(('error', traceback.format_exc()))
+
+    def iter_chunks(self):
+        while True:
+            item = self.q.get()
+            if item[0] == 'done':
+                return
+            if item[0] == 'error':
+                raise RuntimeError(item[1])
+            yield item[1], item[2], item[3]
+
+    def close(self):
+        self._stop.set()
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+        self._th.join(timeout=5)
 
 
 class MultiGPUFourPiPool:
@@ -774,8 +872,11 @@ class MultiGPUFourPiPool:
     def _sub_dict(self, R, j, keys):
         return {k: np.ascontiguousarray(R[k][j]) for k in keys if k in R}
 
-    def process_file(self, rd, a, fi, nfr):
-        """Process one file with 1 sequential reader thread + N GPU workers (exact single-GPU parity)."""
+    def process_file(self, rd, a, fi, nfr, prefetcher=None, on_read_done=None):
+        """Process one file with 1 sequential reader thread + N GPU workers (exact single-GPU parity).
+        If `prefetcher` (_FilePrefetcher) is given, Stage A consumes its prefetched chunks;
+        `on_read_done` (optional callback) is invoked immediately after the last chunk of this file is read
+        so the caller can begin sequentially prefetching the next file during Stages B-E."""
         t0 = time.time()
         T = int(a.window)
         wls_free = self.meta['wls_free']
@@ -795,13 +896,16 @@ class MultiGPUFourPiPool:
         H, W = HW
 
         # Stage A: ONE sequential disk reader thread -> shared-memory slots -> N GPU workers
-        plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
+        plan = prefetcher.plan if prefetcher is not None else [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
         reader_err = []
 
         def _reader_thread():
             try:
-                for cid, (a0, a1) in enumerate(plan):
-                    raw = np.ascontiguousarray(rd.read(a0, a1))
+                if prefetcher is not None:
+                    src = prefetcher.iter_chunks()
+                else:
+                    src = ((cid, a0, np.ascontiguousarray(rd.read(a0, a1))) for cid, (a0, a1) in enumerate(plan))
+                for cid, a0, raw in src:
                     if cid == 0 or (self.shms and raw.nbytes > self.shms[0].size):
                         # First chunk initializes the ring; subsequent chunks are always <= first chunk size
                         self._ensure_shms(raw.nbytes)
@@ -824,14 +928,17 @@ class MultiGPUFourPiPool:
         rth.join()
         if reader_err:
             raise RuntimeError(f'Disk reader failed on file {fi}:\n{reader_err[0]}')
+        if on_read_done is not None:
+            on_read_done()
 
-        keys = _stage_a_keys(wls_free, field)
+        is_fw4 = bool(self.meta.get('is_fw4', False))
+        keys = _stage_a_keys(wls_free, field, has_cpl=is_fw4)
         valid_chunks = [cr for cr in chunk_results if cr is not None]
         R = {k: np.concatenate([cr[k] for cr in valid_chunks]) if valid_chunks else np.zeros(0) for k in keys}
         del chunk_results, valid_chunks
         n = len(R['w'])
         tA = time.time() - t0
-        mem_keys = ('Y', 'Lb', 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
+        mem_keys = ('Y', 'Lb', 'Cpl' if is_fw4 else 'Wsum') if wls_free else (('Y', 'Lb', 'Wq', 'Wscale', 'Wsum') if field else ('img', 'bt', 'Wp'))
         mem = sum(R[k].nbytes for k in mem_keys if k in R) / 1e9
         tag_m = 'WLS-free' if wls_free else ('field' if field else 'local')
         print(f'{a.cell} {fi} [1-reader x {self.n_workers}-GPU]: {n} candidates ({n / max(nfr // T, 1):.1f} per window), '
@@ -844,7 +951,7 @@ class MultiGPUFourPiPool:
         psi_t, m_t, patf, k2, selp = _estimate_pattern(R, Xp, cx, cy, self.pat0, a, fi, 'cpu')
         psi_np = psi_t.numpy(); m_np = m_t.numpy()
 
-        solve_keys = ('Y', 'Lb', 'Wsum', 'dxy', 'z', 'ls', 'doff', 'bgc', 'ah') if wls_free else tuple(R.keys())
+        solve_keys = ('Y', 'Lb', 'Cpl' if is_fw4 else 'Wsum', 'dxy', 'z', 'ls', 'doff', 'bgc', 'ah') if wls_free else tuple(R.keys())
 
         # Stage C: Phase field sharded across all N GPU workers
         cand = np.nonzero((Tsum > 800) & (R['nn'] > 4))[0]
@@ -958,21 +1065,47 @@ def main(argv=None):
     if gpus is not None and len(gpus) >= 2:
         todo = list(U.todo(files, order=c['fourpi']['order']))
         if todo:
+            prefetch_chunks = int(c['fourpi'].get('prefetch_chunks', 8))
             with MultiGPUFourPiPool(c, gpus) as pool:
-                for fi in todo:
-                    rd = S.reader(c, S.movie_file(c, fi))
-                    nfr = c['fourpi']['nframes'] or rd.n
-                    out, fld, summ = pool.process_file(rd, st, fi, nfr)
-                    try:
-                        import resource
-                        summ.update(cpu_maxrss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6)
-                    except ImportError:
-                        pass
-                    fo = U.save(fi, **out, **fld)
-                    U.record(fi, summ); merge_summary(U, files, fs)
-                    print(f'{st.cell} {fi}: good {summ["good_frac"]:.3f}, kinetics {summ["kin_frac"]:.3f}, chi2/dof median {summ["chi2_dof_median"]:.2f}, '
-                          f'sigma 2-4k e {np.round(summ["sig_med_nm_2_4k"], 2).tolist()} nm, total {summ["t_total"]:.0f}s -> {fo}', flush=True)
-                    del out, rd
+                cur_pf = None
+                cur_rd = None
+                cur_nfr = None
+                try:
+                    for idx_f, fi in enumerate(todo):
+                        if cur_pf is not None:
+                            rd, nfr, pf = cur_rd, cur_nfr, cur_pf
+                            cur_pf = cur_rd = cur_nfr = None
+                        else:
+                            rd = S.reader(c, S.movie_file(c, fi))
+                            nfr = c['fourpi']['nframes'] or rd.n
+                            pf = None
+
+                        next_box = [None, None, None]  # [rd_next, nfr_next, pf_next]
+
+                        def _start_next(i_next=idx_f + 1):
+                            if prefetch_chunks > 0 and i_next < len(todo):
+                                f_next = todo[i_next]
+                                rd_n = S.reader(c, S.movie_file(c, f_next))
+                                nfr_n = c['fourpi']['nframes'] or rd_n.n
+                                next_box[0] = rd_n
+                                next_box[1] = nfr_n
+                                next_box[2] = _FilePrefetcher(rd_n, nfr_n, st.chunk, max_chunks=prefetch_chunks)
+
+                        out, fld, summ = pool.process_file(rd, st, fi, nfr, prefetcher=pf, on_read_done=_start_next)
+                        cur_rd, cur_nfr, cur_pf = next_box
+                        try:
+                            import resource
+                            summ.update(cpu_maxrss_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6)
+                        except ImportError:
+                            pass
+                        fo = U.save(fi, **out, **fld)
+                        U.record(fi, summ); merge_summary(U, files, fs)
+                        print(f'{st.cell} {fi}: good {summ["good_frac"]:.3f}, kinetics {summ["kin_frac"]:.3f}, chi2/dof median {summ["chi2_dof_median"]:.2f}, '
+                              f'sigma 2-4k e {np.round(summ["sig_med_nm_2_4k"], 2).tolist()} nm, total {summ["t_total"]:.0f}s -> {fo}', flush=True)
+                        del out, rd, pf
+                finally:
+                    if cur_pf is not None:
+                        cur_pf.close()
             merge_summary(U, files, fs)
         return
 

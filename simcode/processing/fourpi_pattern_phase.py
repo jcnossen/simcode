@@ -21,16 +21,38 @@ def slot_z(I3, X, k):
 
 
 def refine_k(I3, X, k0, span=0.05, n=41, rounds=2):
+    """Exact separable BLAS-accelerated 2D grid search maximizing sum_j |slot_z(I3, X, k)|^2."""
     k = np.array(k0, float)
+    if len(X) == 0:
+        return k
+    r = (I3 / I3.mean(1, keepdims=True) - 1.0).astype(np.float32)
+    x0 = np.asarray(X[:, 0], np.float64)
+    x1 = np.asarray(X[:, 1], np.float64)
     for rd in range(rounds):
         sp = span / (8 ** rd)
-        best = (-1, k)
-        for dx in np.linspace(-sp, sp, n):
-            for dy in np.linspace(-sp, sp, n):
-                kk = k + [dx, dy]
-                s = (np.abs(slot_z(I3, X, kk)) ** 2).sum()
-                if s > best[0]: best = (s, kk)
-        k = best[1]
+        dgrid = np.linspace(-sp, sp, n)
+        step = float(dgrid[1] - dgrid[0]) if n > 1 else 0.0
+        # Multiplicative recurrence on complex64 BLAS GEMM: 3 trig calls per round instead of n*n
+        e_base = np.exp(-1j * (X @ (k - sp)))
+        sx = np.exp(-1j * (step * x0)).astype(np.complex64)
+        sy = np.exp(-1j * (step * x1)).astype(np.complex64)
+        Ey = np.empty((n, len(X)), dtype=np.complex64)
+        Ey[0] = 1.0
+        for iy in range(1, n):
+            Ey[iy] = Ey[iy - 1] * sy
+        re_cur = (r * e_base[:, None]).astype(np.complex64)
+        best_s = -1.0
+        best_ij = (0, 0)
+        for ix in range(n):
+            Z = Ey @ re_cur
+            sc = (Z.real * Z.real + Z.imag * Z.imag).sum(1)
+            iy = int(np.argmax(sc))
+            if float(sc[iy]) > best_s:
+                best_s = float(sc[iy])
+                best_ij = (ix, iy)
+            if ix + 1 < n:
+                re_cur *= sx[:, None]
+        k = k + np.array([dgrid[best_ij[0]], dgrid[best_ij[1]]])
     return k
 
 
@@ -127,18 +149,19 @@ def phase_field(X, Y, W, phi, wgt, tile=12.0, msmooth=1.0, tblk=50, nit=4, H=200
     from scipy import ndimage as ndi
     tx = np.clip((X / tile).astype(int), 0, int(Wd / tile)); ty = np.clip((Y / tile).astype(int), 0, int(H / tile))
     nx, ny = int(Wd / tile) + 1, int(H / tile) + 1
-    tb = (W // tblk).astype(int); nb = tb.max() + 1
+    tid = ty * nx + tx
+    tb = (W // tblk).astype(int); nb = int(tb.max()) + 1
     d = np.zeros(nb); M = np.zeros((ny, nx))
     z = np.exp(1j * phi) * wgt
     for _ in range(nit):
         r = z * np.exp(-1j * d[tb])
-        G = np.zeros((ny, nx), complex); np.add.at(G, (ty, tx), r)
-        G = ndi.gaussian_filter(G.real, msmooth) + 1j * ndi.gaussian_filter(G.imag, msmooth)
-        M = np.angle(G)
+        Gr = np.bincount(tid, weights=r.real, minlength=ny * nx).reshape(ny, nx)
+        Gi = np.bincount(tid, weights=r.imag, minlength=ny * nx).reshape(ny, nx)
+        M = np.angle(ndi.gaussian_filter(Gr, msmooth) + 1j * ndi.gaussian_filter(Gi, msmooth))
         r = z * np.exp(-1j * M[ty, tx])
-        B = np.zeros(nb, complex); np.add.at(B, tb, r)
-        Bs = ndi.gaussian_filter1d(B.real, 1.0) + 1j * ndi.gaussian_filter1d(B.imag, 1.0)
-        d = np.angle(Bs)
+        Br = np.bincount(tb, weights=r.real, minlength=nb)
+        Bi = np.bincount(tb, weights=r.imag, minlength=nb)
+        d = np.angle(ndi.gaussian_filter1d(Br, 1.0) + 1j * ndi.gaussian_filter1d(Bi, 1.0))
     res = np.angle(np.exp(1j * (phi - M[ty, tx] - d[tb])))
     R = float(np.abs(np.sum(wgt * np.exp(1j * res))) / np.sum(wgt))
 

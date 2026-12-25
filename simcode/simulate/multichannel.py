@@ -127,7 +127,7 @@ def perturbed_states(st, n, rng, gamma_rng=(0.75, 1.1)):
 class MultiChannelAcquisitionSim:
     def __init__(self, psf_state, H=64, W=64, cells=None, n_psf=6, P=17, dev='cuda', seed=0, wsd=1.0, sub=2,
                  patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6), work=None,
-                 gamma_rng=(0.75, 1.1), psf_state_angle1=None):
+                 gamma_rng=(0.75, 1.1), psf_state_angle1=None, rn_maps=None):
         """cells: list of CellSpec (or of cell names of the work folder), or None: the 4Pi-SIMFLUX cells of the 4Pi work folder `work` (fourpi_sf_cells); T frames
         per window (patterns: 6); zlut: z range of the PSF tables; gamma_rng: coherence factor range of the PSF bank
         (perturbed_states); psf_state_angle1: the PSF of the second SIM angle (an excitation-angle dependent PSF; its bank uses
@@ -168,8 +168,10 @@ class MultiChannelAcquisitionSim:
         self._reg_norm = torch.tensor([r.norm for r in regs], device=dev, dtype=torch.float32)  # [n_cells, 4]
         if self._reg_same_order and self.C > 1:
             self._reg_ci = torch.stack([torch.stack([r.ci[c] for c in range(1, self.C)], 0) for r in regs], 0).contiguous()  # [n_cells, NC-1, F, 2]
+            self._reg_cf = torch.stack([torch.stack([r.cf[c] for c in range(1, self.C)], 0) for r in regs], 0).contiguous()  # [n_cells, NC-1, F, 2]
         else:
             self._reg_ci = None
+            self._reg_cf = None
 
         # Pack all PSF variants & angles into one IndexedSplines bank for single-call batched evaluation
         from torch_psf.spline import IndexedSplines
@@ -182,7 +184,7 @@ class MultiChannelAcquisitionSim:
             all_splines += [lt.spline for lt in self.luts_a1]
         self._packed_bank = IndexedSplines(all_splines, axis='psf')
         # bank.spline_index has shape [n_members, 3 (phase), C]; permute -> [n_members, C, 3]
-        idx_mc = self._packed_bank.spline_index[:, :3, :self.C].permute(0, 2, 1)
+        idx_mc = self._packed_bank.spline.spline_index[:, :3, :self.C].permute(0, 2, 1)
         a_idxs = [idx_mc[n_psf_tot:] if (a == 1 and self.luts_a1 is not None) else idx_mc[:n_psf_tot] for a in angs]
         self._packed_sidx = torch.stack(a_idxs, dim=1).contiguous()                                # [n_psf, nA, C, 3]
         self._packed_spl = self._packed_bank.spline
@@ -193,6 +195,18 @@ class MultiChannelAcquisitionSim:
         )
         self._bg_yy = self._grid_yy / H
         self._bg_xx = self._grid_xx / W
+        self._rn_maps = None
+        if rn_maps:
+            paths = [rn_maps] if isinstance(rn_maps, (str, np.ndarray, torch.Tensor)) else list(rn_maps)
+            maps = []
+            for p in paths:
+                if isinstance(p, str):
+                    z = np.load(p)
+                    arr = z['readnoise_e'] if 'readnoise_e' in z else z['readnoise']
+                else:
+                    arr = np.asarray(p, dtype=np.float32)
+                maps.append(torch.as_tensor(arr, device=dev, dtype=torch.float32))
+            self._rn_maps = maps
 
     def _map_all_channels(self, ci_idx, x, y):
         """Batched nominal inverse map across cells and channels 0..C-1:
@@ -349,7 +363,7 @@ class MultiChannelAcquisitionSim:
 
     def sample(self, B=8, dens=(0.01, 2.0), zr=(-0.4, 0.4), F_med=450.0, F_rng=(60.0, 6000.0), p_through=0.5,
                rn=1.14, offerr=0.2, kind=None, delta_deg=None, ksum=1, F_sd=0.6, bg_rng=(0.5, 2.0), det=True, phase=None,
-               delta_rng=None, bg_angle_lr=None, bg_angle_scale=(-0.5, 1.5)):
+               delta_rng=None, bg_angle_lr=None, bg_angle_scale=(-0.5, 1.5), bright_jit=0.0, rn_map_prob=0.85):
         """vectorised over scenes: one LUT evaluation per (PSF variant, channel, angle), one scatter per (channel, frame).
         bg_rng: range of the log-uniform factor on the cell's background levels; det=False: no detector input;
         delta_rng (deg): uniform range of the per-scene 4Pi phase offset of angle 1 (default U(-16, -8); delta_deg fixes it);
@@ -439,7 +453,11 @@ class MultiChannelAcquisitionSim:
         pos_nc = torch.stack([dx_all, dy_all, z[:, None].expand(-1, NC)], -1)                  # [n, NC, 3]
         # pos_s0: [n, 1, NC, 1, 3] (stride-0 along nA and 3 components); sidx: [n, nA, NC, 3]
         sidx = self._packed_sidx[lut_i[sb]]
-        comps = self._packed_spl.evaluate_splines(pos_nc[:, None, :, None, :], sidx, False)    # [n, nA, NC, 3, P, P]
+        if getattr(self, 'fast_spline', True):      # bit-identical strided knot-window gather (simulate/spline_eval.py)
+            from .spline_eval import evaluate_values
+            comps = evaluate_values(self._packed_spl, pos_nc[:, None, :, None, :], sidx)        # [n, nA, NC, 3, P, P]
+        else:
+            comps = self._packed_spl.evaluate_splines(pos_nc[:, None, :, None, :], sidx, False)    # [n, nA, NC, 3, P, P]
         # Coherent 4Pi combination over angles: [n, nA, NC, P, P]
         a_off = torch.tensor([1.0 if a else 0.0 for a in angs], device=dev, dtype=torch.float32)  # [nA]
         ph = Phi[:, None] + delta[sb, None] * a_off[None, :]                                   # [n, nA]
@@ -452,8 +470,14 @@ class MultiChannelAcquisitionSim:
         ang_map = self._ang_map
         gs_a = g_own.sum((-1, -2))                                                             # [n, nA, NC]
         gw_a = (g_own * w_all[:, None]).sum((-1, -2))                                          # [n, nA, NC]
-        T = Nt[:, :, None] * gs_a[:, ang_map]                                                  # [n, T_, NC]
-        C = Nt[:, :, None] * gw_a[:, ang_map]                                                  # [n, T_, NC]
+        if bright_jit > 0:
+            bj = float(bright_jit)
+            jit_tc = torch.exp(bj * torch.randn(n, T_, NC, device=dev, generator=self.g) - 0.5 * bj * bj)
+            Nt_tc = Nt[:, :, None] * jit_tc                                                    # [n, T_, NC]
+        else:
+            Nt_tc = Nt[:, :, None].expand(n, T_, NC)
+        T = Nt_tc * gs_a[:, ang_map]                                                           # [n, T_, NC]
+        C = Nt_tc * gw_a[:, ang_map]                                                           # [n, T_, NC]
 
         # Single batched scatter_add_ over all (n, T_, NC, P, P)
         Yi = (iy_all.long() + pad)[:, :, None, None] + (o_[None, None, :, None] - h)           # [n, NC, P, 1]
@@ -464,7 +488,7 @@ class MultiChannelAcquisitionSim:
         t_idx = torch.arange(T_, device=dev)[None, :, None, None, None]
         b_idx = sb[:, None, None, None, None]
         flat_idx = ((((b_idx * T_ + t_idx) * NC + c_idx) * Hp * Wp) + sp_idx[:, None]).reshape(-1)
-        vals = (g_own[:, ang_map] * Nt[:, :, None, None, None] * okf[:, None]).reshape(-1)
+        vals = (g_own[:, ang_map] * Nt_tc[:, :, :, None, None] * okf[:, None]).reshape(-1)
         img.reshape(-1).scatter_add_(0, flat_idx, vals)
 
         img = img[..., pad:pad + H, pad:pad + W]
@@ -473,17 +497,46 @@ class MultiChannelAcquisitionSim:
         struct = 1 + a1 * torch.sin(2 * math.pi * a3 * xx + a2) * torch.cos(2 * math.pi * a3 * yy)
         fl = 1 + 0.05 * torch.randn(B, T_, NC, 1, 1, device=dev, generator=self.g)
         lam = img + bgt[:, :, :, None, None] * struct * fl
-        obs = torch.poisson(lam.clamp(min=0), generator=self.g) + rn * torch.randn(lam.shape, device=dev, generator=self.g) \
-            + offerr * torch.randn(B, 1, NC, H, W, device=dev, generator=self.g)
+        rn2_out = None
+        if self._rn_maps:
+            rn_px = torch.empty(B, NC, H, W, device=dev, dtype=torch.float32)
+            for b_i in range(B):
+                if float(self._cpu_rng.random()) < float(rn_map_prob):
+                    mp = self._rn_maps[int(self._cpu_rng.integers(0, len(self._rn_maps)))]
+                    _, Hm, Wm = mp.shape
+                    y0 = int(self._cpu_rng.integers(0, max(1, Hm - H + 1)))
+                    x0 = int(self._cpu_rng.integers(0, max(1, Wm - W + 1)))
+                    crop = mp[:, y0:y0 + H, x0:x0 + W]
+                    if bool(self._cpu_rng.integers(0, 2)):
+                        crop = torch.flip(crop, (-1,))
+                    if bool(self._cpu_rng.integers(0, 2)):
+                        crop = torch.flip(crop, (-2,))
+                    rn_px[b_i] = crop
+                else:
+                    vals_c = torch.as_tensor(self._cpu_rng.uniform(0.7, 2.0, NC).astype(np.float32), device=dev)
+                    rn_px[b_i] = vals_c[:, None, None]
+            if ksum != 1:
+                rn_px = rn_px * math.sqrt(ksum)
+            obs = torch.poisson(lam.clamp(min=0), generator=self.g) + rn_px[:, None] * torch.randn(lam.shape, device=dev, generator=self.g) \
+                + offerr * torch.randn(B, 1, NC, H, W, device=dev, generator=self.g)
+            rn2_out = rn_px * rn_px + offerr * offerr
+        else:
+            obs = torch.poisson(lam.clamp(min=0), generator=self.g) + rn * torch.randn(lam.shape, device=dev, generator=self.g) \
+                + offerr * torch.randn(B, 1, NC, H, W, device=dev, generator=self.g)
         det_in = self.register_sum(obs, origin, ox, oy, cell) if det else None
         inside = (x >= 0) & (x < W) & (y >= 0) & (y < H)
         G = dict(b=sb[inside], x=x[inside], y=y[inside], z=z[inside], Nt=Nt[inside], q=q[inside], Phi=Phi[inside], T=T[inside],
                  C=C[inside], lx=lx[inside], ly=ly[inside], delta=delta[sb[inside]], psi=psi[sb[inside]], k=k0[sb[inside]],
                  m=mdep[sb[inside]], X=X[inside], Y=Y[inside], F=Fr[inside], g_own=g_own[inside])
+        if bright_jit > 0:
+            G['Nt_tc'] = Nt_tc[inside]
         scene = dict(k=k0, psi=psi, m=mdep, cxy=cxy, phi_off=phi_off, delta=delta, lut_i=lut_i)
         if not self.patterns: G['m'] = torch.zeros_like(G['m'])
-        return dict(img=obs, mu=lam, origin=origin, ox=ox, oy=oy, cell=cell, ci=ci, det_in=det_in, gt=G, dens=dsc, bg=bgl, scene=scene,
-                    bgmap=bgt[:, :, :, None, None] * struct * fl)
+        out_d = dict(img=obs, mu=lam, origin=origin, ox=ox, oy=oy, cell=cell, ci=ci, det_in=det_in, gt=G, dens=dsc, bg=bgl, scene=scene,
+                     bgmap=bgt[:, :, :, None, None] * struct * fl)
+        if rn2_out is not None:
+            out_d['rn2'] = rn2_out
+        return out_d
 
     def candidate_patches(self, S, P=15, jit=0.35, min_photons=150.0, nb_r=7.0, max_n=None):
         """emitter-network training samples from a scene batch S (sample()): every GT emitter inside the scene with >=

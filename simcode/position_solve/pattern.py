@@ -16,11 +16,11 @@ def illum_at(pt, X, Y):
 
 def onfrac(ton, toff, T):
     """on-fraction of frames [t, t+1) for an on-interval [ton, toff] and its derivatives (piecewise linear)."""
-    fr = torch.arange(T, device=ton.device, dtype=torch.float32)[None]
+    fr = torch.arange(T, device=ton.device, dtype=ton.dtype)[None]
     a_ = (torch.minimum(toff[:, None], fr + 1) - torch.maximum(ton[:, None], fr)).clamp(0, 1)
     pos = a_ > 0
-    d_on = -((ton[:, None] >= fr) & (ton[:, None] < fr + 1) & pos).float()
-    d_off = ((toff[:, None] > fr) & (toff[:, None] <= fr + 1) & pos).float()
+    d_on = -((ton[:, None] >= fr) & (ton[:, None] < fr + 1) & pos).to(ton.dtype)
+    d_off = ((toff[:, None] > fr) & (toff[:, None] <= fr + 1) & pos).to(ton.dtype)
     return a_, d_on, d_off
 
 
@@ -117,7 +117,7 @@ def angle_k(pt):
     n_ang = max(int(ang.max().item()) + 1 if ang.numel() else 2, 2)
     ks = []
     for a_ in range(n_ang):
-        m_ = (ang == a_).float()
+        m_ = (ang == a_).to(pt.dtype)
         ks.append((pt[..., :2] * m_[..., None]).sum(1) / m_.sum(1).clamp(min=1)[:, None])
     return torch.stack(ks, 1), ang
 
@@ -134,7 +134,7 @@ def fringe_shifts(Km, nf=1):
         best_a = 1 + int(max(range(len(dets)), key=lambda i: dets[i]))
         K2 = Km[:, [0, best_a]]
     nn_ = torch.tensor([[i, j] for i in range(-nf, nf + 1) for j in range(-nf, nf + 1)], device=Km.device,
-                       dtype=torch.float32) * 2 * math.pi
+                       dtype=Km.dtype) * 2 * math.pi
     H = len(nn_)
     return torch.linalg.solve(K2[:, None].expand(n, H, 2, 2), nn_[None].expand(n, H, 2)[..., None])[..., 0]
 

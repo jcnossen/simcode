@@ -86,7 +86,7 @@ def labels_head(S, scene):
     fov = g['fov'][keep].long()
     xi, yi = xr[keep].long().clamp(0, side - 1), yr[keep].long().clamp(0, side - 1)
     out = dict(fov=fov, x=g['x'][keep], y=g['y'][keep], z=g['z'][keep], N=n[keep], Ni=phot[keep], onf=onf[keep],
-               bg=bgmap[fov, yi, xi])
+               bg=bgmap[fov, yi, xi], gi=torch.nonzero(keep)[:, 0].float())
     out['bgi'] = bg_win[fov, :, yi, xi]
     if scene.get('rn') is not None:
         out['rn2'] = scene['rn'][fov, 0, yi, xi].float()**2

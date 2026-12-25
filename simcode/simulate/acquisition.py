@@ -24,7 +24,9 @@ editing it. Everything is taken from existing calibration / summary files only (
             pinned at the fit limits) sets z instead: piecewise-linear inverse CDF of its quantiles (height_quantiles),
             clipped to its emitter_z_range_um (the v2 calibrations: 0-0.40 um), render range widened to it, no TIRF factor
             (tirf_factor); the read-noise map is the calibration's camera map]
-            (log-sd 0.18), per-emitter per-step factor (sd 0.05), per-frame multiplicative jitter (sd 0.03);
+            (log-sd ang_sd: 0.14 0.5nM / 0.20 2.5nM / U(0.14, 0.20) wide; normalised over the two angles), per-emitter per-step factor
+            (sd step_sd 0.07), per-frame multiplicative jitter (sd frame_sd 0.10) [the values of iteration 27 below; the original
+            0.18 / 0.05 / 0.03 were superseded; batches.TrainingBatches bnoise replaces them by a measured c, c_a];
             geometry: uniform or microtubule-like smooth filaments (fraction per preset)
 Ground truth gt['phot'] [N,T] = the actual per-frame photons (all factors included).
 Presets: '0.5nM' (0.5 nM / 1809_2-like, low density), '2.5nM' (2.5 nM movie-2-like); 'wide' (2026-11-26, opt-in): per-FOV draws
@@ -148,6 +150,14 @@ class AcquisitionSim:
         self.record_psf_sum = False
         self.render_slice = render_slice
         self.fast_scatter = bool(fast_scatter)
+        # record_psf (opt-in, eval only, no extra random draws): scene() also returns gt['psf_img'] [N, R, R], the rendered (unit-photon)
+        # PSF stamp of every emitter as put into the image (bank variant and halo jitter included; centred on round(x), round(y); zero for
+        # emitters not on in the rendered frames), and gt['psf_img1'] for the second pattern angle of a per-angle PSF (else = psf_img):
+        # the noiseless own image in frame t = gt['phot'][:, t] x that frame's stamp (direct intensity estimator CRLB)
+        self.record_psf = False
+        # record_em (opt-in, no extra random draws): scene() also returns 'em' [nb, T_r, H, W], the noiseless all-emitter light of the
+        # rendered frames (photoelectrons; the noiseless frame is em + bg)
+        self.record_em = False
         self.zmin, self.zmax = self.sim.zmin, self.sim.zmax; self.focus = self.sim.focus
         # per-pixel read noise: the calibration's camera maps when it has them (2026-11-15, as its gain / offset), else the preset's
         self.rn_map = (self.sim.rn_map.float() if self.sim.rn_map is not None
@@ -575,6 +585,31 @@ class AcquisitionSim:
         self._packed_bank = bank
         return bank
 
+    def _packed_eval(self, pos, member):
+        """the packed bank's PSF stamps of positions pos [..., 3] for bank members member (broadcast) = bank.evaluate(pos, member),
+        bit for bit; with fast_spline (default True) through simulate.spline_eval (strided knot-window gather, ~1.5x faster on
+        the S = 4 TIRF banks), the member -> knot-volume map and the default-response volumes built once and cached."""
+        bank, _ = self._packed_bank
+        if not getattr(self, 'fast_spline', True):
+            return bank.evaluate(pos, member)
+        fe = getattr(self, '_fast_eval', None)
+        if fe is None:
+            from .spline_eval import supported
+            spl = bank.spline
+            if not supported(spl):
+                fe = False
+            elif all(m.spline_index.numel() == 1 for m in bank.members):
+                fe = (spl, spl.knots.contiguous(), bank.starts + torch.stack([m.spline_index.reshape(()) for m in bank.members]))
+            else:          # = IndexedSplines.evaluate's bank of default-response volumes (constant: built once)
+                vol = torch.stack([m.default_volume(spl.knots[sl]) for m, sl in zip(bank.members, bank.slices)]).contiguous()
+                fe = (spl, vol, torch.arange(len(bank.members), device=spl.knots.device))
+            self._fast_eval = fe
+        if fe is False:
+            return bank.evaluate(pos, member)
+        from .spline_eval import evaluate_values
+        spl, K, mp = fe
+        return evaluate_values(spl, pos, mp[member], K)
+
     @staticmethod
     def _add_stamps(img, cx, cy, fov, phot, steps, psf, psf1=None, fast_scatter=False):
         """Add overlapping emitter stamps to their camera frames on GPU."""
@@ -645,6 +680,9 @@ class AcquisitionSim:
         img = torch.zeros(nb, T_r, H + 2 * (margin + hr) + 2, W + 2 * (margin + hr) + 2, device=dev)
         xr_, yr_ = x, y
         psf_sum_out = torch.zeros(N, T_r, device=dev) if self.record_psf_sum else None
+        rec = bool(getattr(self, 'record_psf', False))
+        psf_img_out = torch.zeros(N, sim.R, sim.R, device=dev) if rec else None
+        psf_img1_out = torch.zeros(N, sim.R, sim.R, device=dev) if rec else None
         if N > 0:
             act_idx = torch.nonzero(onf_r.sum(1) > 0)[:, 0] if fr_sl is not None else None
             if act_idx is not None:
@@ -662,10 +700,10 @@ class AcquisitionSim:
                     with torch.no_grad():
                         if is_ang:
                             idx_ab = torch.stack([2 * grp, 2 * grp + 1], 1)
-                            out_p = bank.evaluate(pos[:, None, :], idx_ab)
+                            out_p = self._packed_eval(pos[:, None, :], idx_ab)
                             psf, psf1 = out_p[:, 0], out_p[:, 1]
                         else:
-                            psf = bank.evaluate(pos, grp)
+                            psf = self._packed_eval(pos, grp)
                             psf1 = None
                 else:
                     psf = torch.zeros(Na, R, R, device=dev)
@@ -684,6 +722,9 @@ class AcquisitionSim:
                     hh = hmax * torch.rand(Na, 1, 1, device=dev)
                     psf = (1 - hh) * psf + hh * gb
                     if ang: psf1 = (1 - hh) * psf1 + hh * gb
+                if rec:
+                    ia = act_idx if act_idx is not None else slice(None)
+                    psf_img_out[ia] = psf; psf_img1_out[ia] = psf1 if ang else psf
                 if self.record_psf_sum:
                     ps_a = psf.sum((1, 2))[:, None].expand(Na, T_r)
                     if ang:
@@ -697,6 +738,7 @@ class AcquisitionSim:
                                  fast_scatter=bool(self.fast_scatter))
         off = margin + hr + 1
         img = img[:, :, off:off + H, off:off + W]
+        em_img = img if getattr(self, 'record_em', False) else None
         bgt, bst = self.background(nb, steps_r, mode=bgmode, **bgkw)
         mu = img + bgt
         Hm, Wm = self.rn_map.shape
@@ -714,10 +756,14 @@ class AcquisitionSim:
         gt = dict(fov=fov, x=x, y=y, z=z, bright=bright, t0=t0, t1=t1, onf=onf, phot=phot)
         if self.record_psf_sum:
             gt['psf_sum'] = psf_sum_out.contiguous()
+        if rec:
+            gt['psf_img'], gt['psf_img1'] = psf_img_out, psf_img1_out
         out = dict(frames=frames, illum=mk(patt[:, fr_sl] if fr_sl is not None else patt),
                    illum_est=mk(P['patt_est'][:, fr_sl] if fr_sl is not None else P['patt_est']),
                    patt=patt, patt_est=P['patt_est'], shift_est=P['shift_est'],
                    rn=rn, bg=bgt, bg_static=bst, steps=steps, gt=gt, nb=nb)
         if fr_sl is not None:
             out['render_slice'] = fr_sl
+        if em_img is not None:          # record_em (opt-in, no extra draws): noiseless light of ALL emitters [nb, T_r, H, W] (e-), mu = em + bg
+            out['em'] = em_img
         return out

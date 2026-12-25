@@ -251,6 +251,18 @@ def build_intensity_net(arch, **kwargs):
                          "commit 5cef8bd4 is the last one that has it")
     if arch == 'intensity_unet':
         return IntensityUNet(**kwargs)
+    if arch == 'direct_int':
+        from .direct_int import DirectIntNet
+        return DirectIntNet(**kwargs)
+    if arch == 'hybrid_int':
+        from .hybrid_int import HybridIntNet
+        return HybridIntNet(**kwargs)
+    if arch == 'framewise_int':
+        from .framewise_int import FramewiseIntNet
+        return FramewiseIntNet(**kwargs)
+    if arch == 'framewise_int_4pi':
+        from .framewise_int_4pi import FramewiseIntNet4Pi
+        return FramewiseIntNet4Pi(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

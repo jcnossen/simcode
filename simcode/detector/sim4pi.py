@@ -227,7 +227,32 @@ class Sim4Pi:
     def native_grids(self, scene):
         """[B, C, H, W, 2] grid_sample grids: every native pixel of channel c -> its ch0 scene position (forward map), normalised"""
         img = scene['img']; B, _, C, H, Wd = img.shape; dev = img.device
-        yy, xx = torch.meshgrid(torch.arange(H, device=dev, dtype=torch.float32), torch.arange(Wd, device=dev, dtype=torch.float32), indexing='ij')
+        yy = self.sim._grid_yy if (H == self.sim.H and Wd == self.sim.W) else torch.arange(H, device=dev, dtype=torch.float32)[:, None].expand(H, Wd)
+        xx = self.sim._grid_xx if (H == self.sim.H and Wd == self.sim.W) else torch.arange(Wd, device=dev, dtype=torch.float32)[None].expand(H, Wd)
+        if 'ci' in scene and getattr(self.sim, '_reg_cf', None) is not None and C > 1:
+            ci_idx = scene['ci']                                                                   # [B]
+            norm = self.sim._reg_norm[ci_idx].view(B, 1, 1, 1, 4)                                  # [B, 1, 1, 1, 4]
+            xc = xx[None, None] + scene['origin'][:, :, 0, None, None]                             # [B, C, H, W]
+            yc = yy[None, None] + scene['origin'][:, :, 1, None, None]
+            # ch0: identity map
+            x0_0 = (xc[:, :1] - scene['ox'][:, None, None, None]) / (Wd - 1) * 2 - 1
+            y0_0 = (yc[:, :1] - scene['oy'][:, None, None, None]) / (H - 1) * 2 - 1
+            g0 = torch.stack([x0_0, y0_0], -1)                                                     # [B, 1, H, W, 2]
+            # ch1..C-1: batched forward polynomial map
+            u = (xc[:, 1:] - norm[..., 0]) / norm[..., 2]                                          # [B, C-1, H, W]
+            v = (yc[:, 1:] - norm[..., 1]) / norm[..., 3]
+            if self.sim._reg_order == 2:
+                feats = torch.stack([torch.ones_like(u), v, v * v, u, u * v, u * u], -1)
+            elif self.sim._reg_order == 1:
+                feats = torch.stack([torch.ones_like(u), v, u], -1)
+            else:
+                feats = torch.stack([u ** i * v ** j for i in range(self.sim._reg_order + 1)
+                                     for j in range(self.sim._reg_order + 1 - i)], -1)
+            cf = self.sim._reg_cf[ci_idx]                                                          # [B, C-1, F, 2]
+            xy0 = torch.einsum('bchwf,bcfk->bchwk', feats, cf)                                     # [B, C-1, H, W, 2]
+            gx = (xy0[..., 0] - scene['ox'][:, None, None, None]) / (Wd - 1) * 2 - 1
+            gy = (xy0[..., 1] - scene['oy'][:, None, None, None]) / (H - 1) * 2 - 1
+            return torch.cat([g0, torch.stack([gx, gy], -1)], dim=1)
         G = torch.zeros(B, C, H, Wd, 2, device=dev)
         for b in range(B):
             reg = self.sim.reg[scene['cell'][b]]
@@ -248,6 +273,7 @@ class Sim4Pi:
             o = torch.arange(P, device=dev) - h
             rx = torch.round(G['lx'][gi]).long(); ry = torch.round(G['ly'][gi]).long()
             g_all = G['g_own'][gi]                                                                 # [n, nA, C, Pl, Pl]
+            nt_tc = G.get('Nt_tc')
             angs = sorted(set(sim.ang))
             ni = torch.arange(n, device=dev)[:, None, None]
             for c in range(C):
@@ -259,7 +285,8 @@ class Sim4Pi:
                 for ai, a in enumerate(angs):
                     gimg = g_all[:, ai, c][ni, iy_c, ix_c] * msk
                     for t in [t for t in range(T_) if sim.ang[t] == a]:
-                        out[:, t, c] = G['Nt'][gi, t, None, None] * gimg
+                        nt_t = nt_tc[gi, t, c, None, None] if nt_tc is not None else G['Nt'][gi, t, None, None]
+                        out[:, t, c] = nt_t * gimg
             return out
         bi = G['b'][gi]; o = torch.arange(P, device=dev) - h
         lx, ly, z = G['lx'][gi], G['ly'][gi], G['z'][gi]
@@ -282,7 +309,8 @@ class Sim4Pi:
                     ph = (G['Phi'][gi][k] + (G['delta'][gi][k] if a else 0.0))[:, None, None]
                     gimg = (inc + torch.cos(ph)*cr - torch.sin(ph)*cim)[ix]*msk
                     for t in [t for t in range(T_) if sim.ang[t] == a]:
-                        out[k, t, c] = G['Nt'][gi][k, t, None, None]*gimg
+                        nt_t = G['Nt_tc'][gi][k, t, c, None, None] if 'Nt_tc' in G else G['Nt'][gi][k, t, None, None]
+                        out[k, t, c] = nt_t*gimg
         return out
 
 

@@ -60,6 +60,7 @@ def prepare_4pi_direct(S, A, sc, cfg, calibration):
         cand=det,
         mu_star=mu_star,
         nn=dd[ie],
+        gi=gi,
         n_det=len(det['z']),
         n_gt=len(lab['x']),
     )
