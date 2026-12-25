@@ -54,10 +54,10 @@ def apply(S, d):
 # ---------------------------------------------------------------------------------------------------- fit
 def calibration_batches(source, nb, seed, dev, net, plain, label_min):
     if plain:
-        from simcode.simulate.live import packet
+        from simcode.plain.simulate import plain_packet
         from .train import packet_to_batch, plain_labels
         for q in source.packets(nb, seed=seed):
-            frames, targets = packet_to_batch(packet(q, label_min), label_min, dev)
+            frames, targets = packet_to_batch(plain_packet(q, label_min), label_min, dev)
             yield frames, plain_labels(targets, net.param_names)
     else:
         use_rn = bool(getattr(net, 'use_rn', False))
@@ -164,8 +164,8 @@ def main(argv=None):
                     live_spec.setdefault('sample', {})['rn_map_prob'] = float(cfg_m['rn_map_prob'])
         S_src = Sim4Pi(live_spec, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
     elif plain:
-        from simcode.simulate.live import Live
-        S_src = Live(a.live, a.seed, 16, size=40, halo=0)
+        from simcode.plain.simulate import PlainSMLMStream
+        S_src = PlainSMLMStream(a.live, a.seed, 16, size=40, halo=0)
     else:
         S_src = SimWindow(a.live, a.seed, 16, size=40, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'model'))
     zr = tuple(float(v) for v in (a.zr or ('-0.45,0.45' if fourpi else '0,0.45')).split(','))

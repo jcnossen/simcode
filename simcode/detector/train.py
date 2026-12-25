@@ -5,7 +5,7 @@
 Scene mode (automatic from live args json or cfg['scene']):
   - Widefield SIM (default): live args -> SimWindow (any number of excitation pattern frames T)
   - 4Pi (live json has "scene": "fourpi"): Sim4Pi (registered sum or stacked channels, any T)
-  - Plain SMLM (cfg['scene'] == 'plain'): simulate.live.Live stream (3-frame or T-frame packets)
+  - Plain SMLM (cfg['scene'] == 'plain'): plain.simulate.PlainSMLMStream (3-frame or T-frame packets)
 """
 import argparse
 import functools
@@ -87,11 +87,11 @@ def make_sim(cfg, seed, batch):
 def prefetch_source(cfg, seed, batch, steps, start=0):
     """Prefetch worker generator yielding (frames_or_pair, targets) for SIM/4Pi or plain SMLM."""
     if cfg.get('scene') == 'plain':
-        from simcode.simulate.live import Live, packet
-        live = Live(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
+        from simcode.plain.simulate import PlainSMLMStream, plain_packet
+        stream = PlainSMLMStream(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
         torch.manual_seed(seed + 1000 * start)
-        for q in live.packets(len(steps), seed=seed + 1000 * start):
-            yield packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')
+        for q in stream.packets(len(steps), seed=seed + 1000 * start):
+            yield packet_to_batch(plain_packet(q, cfg['label_min']), cfg['label_min'], 'cuda')
     else:
         use_rn = bool(cfg.get('model', {}).get('use_rn', False))
         S = make_sim(cfg, seed, batch)
@@ -138,12 +138,12 @@ def main(argv=None):
     dev = 'cuda'
     seed = ctx.seed(cfg['seed'])
     if plain:
-        from simcode.simulate.live import Live, packet
-        live = Live(cfg['live'], seed, ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'])
+        from simcode.plain.simulate import PlainSMLMStream, plain_packet
+        live = PlainSMLMStream(cfg['live'], seed, ctx.batch(cfg), size=cfg['size'], halo=cfg['halo'])
         S = Sv = None
         if ctx.main:
-            valid = Live(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
-            vb = [packet_to_batch(packet(v, cfg['label_min']), cfg['label_min'], dev)
+            valid = PlainSMLMStream(cfg['live'], cfg['seed'] + 7, cfg['batch'], size=cfg['size'], halo=cfg['halo'])
+            vb = [packet_to_batch(plain_packet(v, cfg['label_min']), cfg['label_min'], dev)
                   for v in valid.packets(cfg['val_batches'], seed=valid.generator_seed)]
             vl = None
     else:
