@@ -377,7 +377,7 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free, k2=No
     n_j = len(Phi0_j)
     arg = (Phi0_j, tdoff_j, m_j, psi_j)
     ron = _run_solver(sv, int_net, a, wls_free, oo, *arg, mode='on', iters=a.iters, Lam=a.z_period_um, zstarts=tuple(a.zstarts), k2=k2)
-    if T > 1:
+    if T > 1 and float(a.dnll) < 1e6 and str(getattr(a, 'solve_mode', 'auto')) != 'on':
         o2 = dict(oo, z0=ron['th'][:, 2], xy0=ron['th'][:, :2])
         k1, _ = kin_starts({'th': torch.cat([ron['th'][:, :3], oo['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)}, m_j, psi_j, sv, k2=k2)
         ton_def = torch.full((n_j, 1), -0.5, device=d)
@@ -579,7 +579,7 @@ def _finalize_output(C, R, cx, cy, Xp, Tsum, Phi0_np, diag, patf, K, px, a, fi, 
     n = len(cx)
     C['wrap'] = np.zeros(n, np.int8)
     if a.unwrap_r_px > 0:
-        C['wrap'] = unwrap(C, cx, cy, R['z'], Tsum, a, resolve_fn, T)
+        C['wrap'] = unwrap(C, cx, cy, R['z'], Tsum, a, resolve_fn, T, chi2_cap=max(nY - (4.0 + nb_dof), 1.0) * a.chi2_max)
     nY = T * 4 * K; nb_dof = 4.0 if 'Wsum' in R else 0.0
     dof = np.where(C['kin'], nY - (6.0 + nb_dof), nY - (4.0 + nb_dof)); good = C['chi2'] / dof < a.chi2_max
     ss = a.sig_scale
@@ -598,8 +598,8 @@ def _finalize_output(C, R, cx, cy, Xp, Tsum, Phi0_np, diag, patf, K, px, a, fi, 
     return out, dict(M=diag['M'], d=diag['d']), summ
 
 
-def unwrap(C, cx, cy, zprior, Tsum, a, resolve, T):
-    """4Pi period unwrapping from local structure."""
+def unwrap(C, cx, cy, zprior, Tsum, a, resolve, T, chi2_cap=float('inf'), z_lim=(-0.58, 0.58)):
+    """4Pi period unwrapping from local structure (bounded to LUT z-range with chi2 check)."""
     from scipy.spatial import cKDTree
     th = C['th']; X = cx + th[:, 0]; Y = cy + th[:, 1]; z = th[:, 2]; L = a.z_period_um
     ref = (np.abs(z - zprior) < a.unwrap_tol) & (Tsum > 1000) & ~C['kin']
@@ -616,10 +616,16 @@ def unwrap(C, cx, cy, zprior, Tsum, a, resolve, T):
     redo = np.nonzero((kk != 0) & ~C['kin'] & (np.abs(z - zprior) > a.unwrap_tol))[0]
     for i in range(0, len(redo), a.batch):
         j = redo[i:i + a.batch]
-        r, bgc = resolve(j, np.clip(z[j] + kk[j] * L, -0.98, 0.98))
-        C['th'][j] = r['th'][:, :3]; C['sig'][j] = r['sig'][:, :3]; C['chi2'][j] = r['chi2']; C['chi2_on'][j] = r['chi2']
-        C['N'][j] = r['th'][:, 3] * T; C['bg'][j] = bgc + r['th'][:, -4:] if r['th'].shape[1] >= 8 else bgc
-        k[j] = kk[j]
+        r, bgc = resolve(j, np.clip(z[j] + kk[j] * L, z_lim[0], z_lim[1]))
+        ok_u = np.isfinite(r['chi2']) & np.isfinite(r['th'][:, :3]).all(1) & (r['chi2'] < chi2_cap)
+        if not np.any(ok_u):
+            continue
+        ja = j[ok_u]
+        C['th'][ja] = r['th'][ok_u, :3]; C['sig'][ja] = r['sig'][ok_u, :3]
+        C['chi2'][ja] = r['chi2'][ok_u]; C['chi2_on'][ja] = r['chi2'][ok_u]
+        C['N'][ja] = r['th'][ok_u, 3] * T
+        C['bg'][ja] = (bgc[ok_u] + r['th'][ok_u, -4:]) if r['th'].shape[1] >= 8 else bgc[ok_u]
+        k[ja] = kk[ja]
     print(f'{a.cell}: unwrap: {len(redo)} rows ({len(redo) / max(len(z), 1):.3f}) solved again one or more 4Pi periods over', flush=True)
     return k
 

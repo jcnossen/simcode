@@ -60,18 +60,24 @@ class UNet(nn.Module):
         return self.out(x)
 
 
-def decode_cov_head(qh, A, M, n_off, d, tril):
-    """Decode covariance + position-coupling MLP output qh [n, M + n_off + M*d] -> (L [n, M, M], Cpl [n, M, d], sig [n, M])."""
+def decode_cov_head(qh, A, M, n_off, d, tril, diag_cov=False, no_coupling=False):
+    """Decode covariance + position-coupling MLP output qh -> (L [n, M, M], Cpl [n, M, d], sig [n, M])."""
     n = qh.shape[0]
     dev = qh.device
     Dg = torch.exp((qh[:, :M] - 1.5).clamp(-7., 3.))
-    N = torch.zeros(n, M, M, device=dev)
-    N[:, tril[0], tril[1]] = qh[:, M:M + n_off]
-    ar = torch.arange(M, device=dev)
-    N[:, ar, ar] = 1.
     Af = A[:, None, None]
-    L = Af * (Dg[:, :, None] * N)
-    Cpl = Af * qh[:, M + n_off:].reshape(n, M, d)
+    if diag_cov:
+        L = torch.diag_embed(A[:, None] * Dg)
+    else:
+        N = torch.zeros(n, M, M, device=dev)
+        N[:, tril[0], tril[1]] = qh[:, M:M + n_off]
+        ar = torch.arange(M, device=dev)
+        N[:, ar, ar] = 1.
+        L = Af * (Dg[:, :, None] * N)
+    if no_coupling:
+        Cpl = qh.new_zeros(n, M, d)
+    else:
+        Cpl = Af * qh[:, M + n_off:].reshape(n, M, d)
     sig = torch.sqrt((L * L).sum(-1) + (Cpl * Cpl).sum(-1))
     return L, Cpl, sig
 

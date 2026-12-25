@@ -199,14 +199,15 @@ class WidefieldFront:
         timing = timing if timing is not None else {}
         sync = (lambda: torch.cuda.synchronize()) if str(dev).startswith('cuda') else (lambda: None)
         X0, Y0, S = region(movie, crop, margin)
-        if S % self.stride:
-            raise ValueError(f'DetectorNet requires sensor-clipped crop including margin to be divisible by {self.stride} (got {S} px)')
+        pad_s = (-S) % self.stride
         own0, own1 = f0, min(f1, movie.n)
         l0 = max(f0 - pad, 0) // T * T; l1 = min(own1 + pad, movie.n)
         t_ = time.time()
         mov = movie.read(l0, l1, Y0, X0, S)
         off = torch.tensor(cal['offset'][Y0:Y0 + S, X0:X0 + S], device=dev)
         frames = (torch.tensor(mov, device=dev) - off) * cal['gain']
+        if pad_s:
+            frames = torch.nn.functional.pad(frames[:, None], (0, pad_s, 0, pad_s), mode='replicate')[:, 0]
         sync(); timing['read'] = timing.get('read', 0) + time.time() - t_
         F = frames.shape[0]
         starts = list(range(0, F - T + 1, step))
@@ -216,7 +217,10 @@ class WidefieldFront:
         tc_mid = 0.5 * (T - 1)
         tc_lo, tc_hi = tc_mid - 0.5 * step, tc_mid + 0.5 * step
         rows = []
-        ctx = dict(rn2=torch.tensor(cal['rn2'][Y0:Y0 + S, X0:X0 + S], device=dev), X0=X0, Y0=Y0)
+        rn2_t = torch.tensor(cal['rn2'][Y0:Y0 + S, X0:X0 + S], device=dev)
+        if pad_s:
+            rn2_t = torch.nn.functional.pad(rn2_t[None, None], (0, pad_s, 0, pad_s), mode='replicate')[0, 0]
+        ctx = dict(rn2=rn2_t, X0=X0, Y0=Y0)
         t_net = time.time()
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]

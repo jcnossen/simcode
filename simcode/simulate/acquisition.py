@@ -359,8 +359,11 @@ class AcquisitionSim:
             ok = (sa[j] <= t0c[todo]) & (sb[j] > t0c[todo]) & (sfov[j] == fb)
             site[todo[ok]] = j[ok]
         miss = site < 0
-        if miss.any():      # no active site found: nearest-in-time active-window site of the FOV (rare)
-            j = torch.randint(0, M, (int(miss.sum()),), device=dev); site[miss] = j
+        if miss.any():      # no active site found: fallback strictly within each emitter's own FOV (rare)
+            idx_m = torch.nonzero(miss)[:, 0]; fb_m = fov[idx_m]
+            off_m = (g(len(idx_m)) * n_s[fb_m].float()).long().clamp(min=0)
+            off_m = torch.minimum(off_m, (n_s[fb_m] - 1).clamp(min=0))
+            site[idx_m] = (first[fb_m] + off_m).clamp(max=M - 1)
         jit = p.get('site_jit', 0.0) / PX_NM
         x = sx[site] + jit * torch.randn(N, device=dev); y = sy[site] + jit * torch.randn(N, device=dev)
         z_site = self.draw_z(M)

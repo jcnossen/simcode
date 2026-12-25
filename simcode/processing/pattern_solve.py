@@ -1,5 +1,5 @@
 """Explicit widefield position solve on stored pass-1 rows (stage pass1_solve of processing/run_uncalibrated.py)."""
-import json, time
+import json, os, time
 import numpy as np, torch
 from simcode.processing.common import pattern_frames
 
@@ -44,7 +44,7 @@ def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch
         o = dict(I=G['I'][sl], L=G['L'][sl], C=G['C'][sl], x=G['x'][sl] - X0, y=G['y'][sl] - Y0, lsxy=torch.log(torch.stack([G['sx'][sl], G['sy'][sl]], 1)),
                  x_det=G['x_det'][sl] - X0, y_det=G['y_det'][sl] - Y0, z=G['z'][sl], lsz=G['lsz'][sl], bz=G['bz'][sl])
         if RG is not None: o['relg'] = RG[sl]
-        so = PS.solve_emitters(o, PW, binv[sl], cal, compile=compile)
+        so = PS.solve_emitters(o, PW, binv[sl], cal, kin=cal.get('kin', os.environ.get('SIMCODE_SOLVE_KIN', 'average')), compile=compile)
         so.update(PS.z_columns(o, so))
         if 'dnll' not in so: so['dnll'] = torch.full_like(so['q'], float('nan'))
         for k in acc: acc[k].append(so.get(k, so['r']))

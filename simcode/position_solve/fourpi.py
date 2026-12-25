@@ -585,7 +585,8 @@ class FourPiSolve:
                 st = torch.nan_to_num(st, nan=0.0, posinf=0.0, neginf=0.0)     # a non-finite step is a rejected step (identity for finite steps)
                 th_a = th[act]
                 tn_a = th_a + st
-                tn_a[:, 2] = tn_a[:, 2].clamp(z_lo, z_hi); tn_a[:, :2] = tn_a[:, :2].clamp(-3, 3)
+                xy_lim = float(self.tab_lim[0]) if self.tab_lim is not None else 3.0
+                tn_a[:, 2] = tn_a[:, 2].clamp(z_lo, z_hi); tn_a[:, :2] = tn_a[:, :2].clamp(-xy_lim, xy_lim)
                 if mode == 'kin':
                     tn_a[:, 3] = tn_a[:, 3].clamp(min=1.0); tn_a[:, 4] = tn_a[:, 4].clamp(-1.0, T - 0.1)
                     tn_a[:, 5] = torch.maximum(tn_a[:, 5].clamp(0.1, T + 1.0), tn_a[:, 4] + 0.1)
@@ -630,7 +631,10 @@ class FourPiSolve:
         th, obj = best
         _, J, chi2 = resid(th)
         H = torch.einsum('nmp,nmq->npq', J, J)
-        cov = torch.linalg.pinv(H)
+        diag = torch.diagonal(H, dim1=1, dim2=2).clamp(min=1e-30)
+        inv_s = diag.rsqrt()
+        Hn = H * (inv_s[:, :, None] * inv_s[:, None, :])
+        cov = torch.linalg.pinv(Hn) * (inv_s[:, :, None] * inv_s[:, None, :])
         res = dict(th=th, obj=obj, chi2=chi2, sig=torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2).clamp(min=0)))
         if return_top2 and second is not None:
             res['th2'] = second[0]

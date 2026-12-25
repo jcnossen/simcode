@@ -44,7 +44,7 @@ class FramewiseIntNet(nn.Module):
     arch = 'framewise_int'
 
     def __init__(self, T=6, K=41, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=32, d=2, own_mode='free', A_floor=50., bf16=True,
-                 cov_hidden=128, chunk=256, dil=1):
+                 cov_hidden=128, chunk=256, dil=1, diag_cov=False, no_coupling=False, red_blocks=0, m_ch=32):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
@@ -52,12 +52,18 @@ class FramewiseIntNet(nn.Module):
         self.T, self.K, self.cs, self.cf, self.hc, self.d, self.own_mode, self.A_floor, self.bf16 = \
             int(T), int(K), int(cs), int(cf), int(hc), int(d), own_mode, float(A_floor), bool(bf16)
         self.kw = dict(T=T, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d, own_mode=own_mode, A_floor=A_floor, bf16=bf16,
-                       cov_hidden=cov_hidden, chunk=chunk, dil=dil)
+                       cov_hidden=cov_hidden, chunk=chunk, dil=dil, diag_cov=bool(diag_cov), no_coupling=bool(no_coupling))
+        self.red_blocks = int(red_blocks); self.m_ch = int(m_ch)
+        if self.red_blocks: self.kw['red_blocks'] = self.red_blocks
+        if self.m_ch != 32: self.kw['m_ch'] = self.m_ch
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
+        self.red_res = nn.ModuleList([nn.Sequential(nn.Conv2d(cs, cs, 3, padding=1), nn.GELU(), nn.Conv2d(cs, cs, 3, padding=1)) for _ in range(self.red_blocks)])
         self.comb = UNet(T*cp, cf, tuple(ch))
-        self.m1 = nn.Conv2d(cp + cf, 32, 3, padding=1); self.m2 = nn.Conv2d(32, 2, 1)
+        self.m1 = nn.Conv2d(cp + cf, self.m_ch, 3, padding=1)
+        self.m_res = nn.Sequential(nn.Conv2d(self.m_ch, self.m_ch, 3, padding=1), nn.GELU(), nn.Conv2d(self.m_ch, self.m_ch, 3, padding=1)) if self.red_blocks else None
+        self.m2 = nn.Conv2d(self.m_ch, 2, 1)
         with torch.no_grad():          # start near 'no emitter light' (softplus(-4) = 0.018 s^2 per pixel)
             self.m2.bias[1].fill_(-4.0)
         hin = cf + cp + 2 + 4                                 # F, dx, dy, splat of the others, in-FOV mask, P_t, bg_t / s^2, em_t / s^2
@@ -68,10 +74,12 @@ class FramewiseIntNet(nn.Module):
         if own_mode == 'free':         # start near 'no own light' (softplus(-4) s^2 per pixel), not 0.69 s^2 on every support pixel
             with torch.no_grad():
                 self.h3.bias.fill_(-4.0)
-        nT = T*(T - 1)//2
-        self.n_off = nT
+        self.diag_cov = bool(diag_cov)
+        self.no_coupling = bool(no_coupling)
+        self.n_off = 0 if self.diag_cov else T*(T - 1)//2
+        self.n_cpl = 0 if self.no_coupling else T*d
         self.cov = nn.Sequential(nn.Linear(hc + T + 1 + d + 1 + 2, cov_hidden), nn.GELU(), nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
-                                 nn.Linear(cov_hidden, T + nT + T*d))
+                                 nn.Linear(cov_hidden, T + self.n_off + self.n_cpl))
         nn.init.zeros_(self.cov[-1].weight); nn.init.zeros_(self.cov[-1].bias)
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
         nb = len(DI.SLOPE_BINS)
@@ -92,12 +100,15 @@ class FramewiseIntNet(nn.Module):
         s = self.field_scale(frames.float(), rn2.float())
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and frames.is_cuda):
             r = self.red(Sf.reshape(B*T, -1, H, W).to(self.red.weight.dtype if not frames.is_cuda else Sf.dtype))
+            for blk in self.red_res: r = r + blk(r)
             yv = (frames.float()/s[:, None, None, None]).reshape(B*T, 1, H, W)
             rv = (rn2.float()/s[:, None, None]**2)[:, None].expand(B, T, H, W).reshape(B*T, 1, H, W)
             P = torch.cat([r, yv.to(r.dtype), rv.to(r.dtype)], 1)                                     # [B*T, cp, H, W]
             Fw = self.comb(P.reshape(B, T*self.cp, H, W))                                              # [B, cf, H, W]
             Fx = Fw[:, None].expand(B, T, self.cf, H, W).reshape(B*T, self.cf, H, W)
-            z = self.m2(F.gelu(self.m1(torch.cat([P, Fx.to(P.dtype)], 1))))
+            hm = F.gelu(self.m1(torch.cat([P, Fx.to(P.dtype)], 1)))
+            if self.m_res is not None: hm = hm + self.m_res(hm)
+            z = self.m2(hm)
         z = z.float().reshape(B, T, 2, H, W)
         s2 = (s**2)[:, None, None, None]
         return dict(bg=F.softplus(z[:, :, 0])*s2, em=F.softplus(z[:, :, 1])*s2, F=Fw.float(), P=P.float().reshape(B, T, self.cp, H, W), s=s)
@@ -160,7 +171,8 @@ class FramewiseIntNet(nn.Module):
         feat = torch.cat([pooled, torch.log(I.detach().clamp(min=1.)/A[:, None]), torch.log(A/100.)[:, None], det['lsig'].float(),
                           det['p'].float()[:, None], off.float()], 1)
         qh = self.cov(feat)
-        L, Cpl, sig = decode_cov_head(qh, A, T, self.n_off, self.d, self.tril)
+        L, Cpl, sig = decode_cov_head(qh, A, T, self.n_off, self.d, self.tril,
+                                      diag_cov=self.diag_cov, no_coupling=self.no_coupling)
         return dict(own=own, I=I[:, :, None], L=L, Cpl=Cpl, sig=sig[:, :, None], A=A, valid=valid, em_s=emp)
 
     def forward(self, frames, rn2, det, Sf):

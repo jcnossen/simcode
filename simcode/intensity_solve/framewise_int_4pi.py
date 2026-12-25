@@ -68,7 +68,8 @@ class FramewiseIntNet4Pi(nn.Module):
     wls_free = True
 
     def __init__(self, T=6, C=4, K=17, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=64, d=3,
-                 own_mode='free', A_floor=50., bf16=True, cov_hidden=256, chunk=256, dil=2, per_ch_scale=False):
+                 own_mode='free', A_floor=50., bf16=True, cov_hidden=256, chunk=256, dil=2, per_ch_scale=False,
+                 diag_cov=False, no_coupling=False, red_blocks=0, m_ch=32):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
@@ -81,14 +82,25 @@ class FramewiseIntNet4Pi(nn.Module):
                        own_mode=own_mode, A_floor=A_floor, bf16=bf16, cov_hidden=cov_hidden, chunk=chunk, dil=dil)
         if self.per_ch_scale:
             self.kw['per_ch_scale'] = True
+        self.diag_cov = bool(diag_cov)
+        if self.diag_cov:
+            self.kw['diag_cov'] = True
+        self.no_coupling = bool(no_coupling)
+        if self.no_coupling:
+            self.kw['no_coupling'] = True
+        self.red_blocks = int(red_blocks); self.m_ch = int(m_ch)
+        if self.red_blocks: self.kw['red_blocks'] = self.red_blocks
+        if self.m_ch != 32: self.kw['m_ch'] = self.m_ch
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
+        self.red_res = nn.ModuleList([nn.Sequential(nn.Conv2d(cs, cs, 3, padding=1), nn.GELU(), nn.Conv2d(cs, cs, 3, padding=1)) for _ in range(self.red_blocks)])
         self.ch_emb = nn.Parameter(torch.zeros(self.C, cs))
         nn.init.normal_(self.ch_emb, std=0.02)
         self.comb = UNet(self.T * cp, cf, tuple(ch))
-        self.m1 = nn.Conv2d(cp + cf, 32, 3, padding=1)
-        self.m2 = nn.Conv2d(32, 2, 1)
+        self.m1 = nn.Conv2d(cp + cf, self.m_ch, 3, padding=1)
+        self.m_res = nn.Sequential(nn.Conv2d(self.m_ch, self.m_ch, 3, padding=1), nn.GELU(), nn.Conv2d(self.m_ch, self.m_ch, 3, padding=1)) if self.red_blocks else None
+        self.m2 = nn.Conv2d(self.m_ch, 2, 1)
         with torch.no_grad():
             self.m2.bias[1].fill_(-4.0)
         # Per-channel gathered features stacked across all C channels for joint 4-channel disambiguation
@@ -102,11 +114,12 @@ class FramewiseIntNet4Pi(nn.Module):
                 self.h3.bias.fill_(-4.0)
         M = self.T * self.C
         self.M = M
-        self.n_off = M * (M - 1) // 2
+        self.n_off = 0 if self.diag_cov else M * (M - 1) // 2
+        self.n_cpl = 0 if self.no_coupling else M * self.d
         self.cov = nn.Sequential(
             nn.Linear(hc + M + 1 + self.d + 1 + 1 + 2, cov_hidden), nn.GELU(),
             nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
-            nn.Linear(cov_hidden, M + self.n_off + M * self.d),
+            nn.Linear(cov_hidden, M + self.n_off + self.n_cpl),
         )
         nn.init.zeros_(self.cov[-1].weight)
         nn.init.zeros_(self.cov[-1].bias)
@@ -136,6 +149,7 @@ class FramewiseIntNet4Pi(nn.Module):
         s2_rn = (s[:, :, None, None] ** 2) if self.per_ch_scale else (s[:, None, None, None] ** 2)
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=self.bf16 and img.is_cuda):
             r0 = self.red(Sf.reshape(B * T, -1, H, W).to(self.red.weight.dtype if not img.is_cuda else Sf.dtype))
+            for blk in self.red_res: r0 = r0 + blk(r0)
             r0 = r0.reshape(B, T, self.cs, H, W)
             r_nat = warp_ch0_to_native(r0, grids) + self.ch_emb[None, None, :, :, None, None].to(r0.dtype)
             yv = (img.float() / s_bc).to(r_nat.dtype)
@@ -145,7 +159,9 @@ class FramewiseIntNet4Pi(nn.Module):
             Fw = self.comb(P_comb).reshape(B, C, self.cf, H, W)                           # [B, C, cf, H, W]
             Fx = Fw[:, None].expand(B, T, C, self.cf, H, W).reshape(B * T * C, self.cf, H, W)
             Px = P.reshape(B * T * C, self.cp, H, W)
-            z = self.m2(F.gelu(self.m1(torch.cat([Px, Fx.to(Px.dtype)], dim=1))))
+            hm = F.gelu(self.m1(torch.cat([Px, Fx.to(Px.dtype)], dim=1)))
+            if self.m_res is not None: hm = hm + self.m_res(hm)
+            z = self.m2(hm)
         z = z.float().reshape(B, T, C, 2, H, W)
         s2 = s_bc ** 2
         return dict(bg=F.softplus(z[:, :, :, 0]) * s2, em=F.softplus(z[:, :, :, 1]) * s2,
@@ -241,7 +257,8 @@ class FramewiseIntNet4Pi(nn.Module):
         feat = torch.cat([pooled, torch.log(If.clamp(min=1.) / A[:, None]), torch.log(A / 100.)[:, None],
                           det['lsig'].float(), z_in, det['p'].float()[:, None], off[:, 0].float()], dim=1)
         qh = self.cov(feat)
-        L, Cpl, sig = decode_cov_head(qh, A, M, self.n_off, self.d, self.tril)
+        L, Cpl, sig = decode_cov_head(qh, A, M, self.n_off, self.d, self.tril,
+                                      diag_cov=self.diag_cov, no_coupling=self.no_coupling)
         return dict(own=own, I=I, L=L, Cpl=Cpl, sig=sig.reshape(n, T, C), A=A, valid=valid_all, em_s=emp)
 
     def forward(self, img, rn2, det, Sf, grids):
