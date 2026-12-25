@@ -19,6 +19,12 @@ Config keys: those of train_hybrid (model = FramewiseIntNet kwargs) + slope_mode
 slope_ramp (2000), slope_gain (0.01), slope_every (10), slope_ema_beta (0.99), slope_tol (0.03), slope_lam_min (0.2), slope_lam_max (5),
 freeze_lt02 (0.03), freeze_rms_rise (0.15), map_norm ('sum': own / others map terms summed over the support pixels
 per frame; 'mean': per pixel as tirf_h1).
+
+Optional solve-stage mix: set "iso_fraction": 0.2 to reserve ~20% of each batch for isolated emitters.
+iso_photons [200, 4000] is the log-uniform range of detected photons per six-frame window. iso_z_um (0.15)
+is the known height. iso_weight (1) multiplies the isolated mean squared xy error / ground-truth CRLB variance
+before blending with the dense objective. iso_val_per_bin (32) sets the fixed validation count in each of four
+log bins. The default iso_fraction of zero preserves dense-only training and checkpoint selection.
 """
 import argparse
 import json
@@ -31,6 +37,7 @@ from simcode.detector.infer import load_base
 from simcode.detector.sigma_scale import load as load_scale
 from . import direct_int as DI
 from . import hybrid_int as HI
+from . import isolated_crlb as ISO
 from .framewise_int import FramewiseIntNet
 from .train_hybrid import HybridIntensityTask, make_sim
 from .train_loop import run_intensity_training
@@ -43,7 +50,8 @@ DEFAULTS = dict(seed=20261208, batch=16, val_batch=16, val_batches=12, size=64, 
                 freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
                 slope_floor=0.1, keep_checkpoints=True,
                 stage='intensity', init_from=None, w_anchor=0.5, solve_cmult=0.15, solve_polish=3, max_solve=512,
-                solve_kin='average', solve_sig_floor=0.02, px_nm=108.33, val_solve=None)
+                solve_kin='average', solve_sig_floor=0.02, px_nm=108.33, val_solve=None,
+                iso_fraction=0., iso_weight=1., iso_photons=[200., 4000.], iso_z_um=0.15, iso_val_per_bin=32)
 
 
 def prepare(cfg, S, A, sc, p_min, cal, cats=False):
@@ -120,6 +128,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
     def setup(self, cfg, di):
         dev = di['dev']
         self.cfg = cfg
+        self.dense_batch, self.iso_batch = ISO.split_batch(cfg)
         self.A, _ = load_base(cfg['base'], dev)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
         net = FramewiseIntNet(**cfg['model']).to(dev)
@@ -144,6 +153,8 @@ class FramewiseIntensityTask(HybridIntensityTask):
                     base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
                     modality='tirf', p_val=cfg['p_val'], photon_label=cfg['photon_label'], label_min=cfg['label_min'], calib=cfg.get('calib'),
                     units='I [T]: photoelectrons of the emitter inside the K x K support (and the FOV) per frame')
+        if self.iso_batch:
+            meta['isolated'] = {k: v for k, v in cfg.items() if k.startswith('iso_')}
         return net, meta
 
     def build_val_data(self, cfg, di):
@@ -171,12 +182,26 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 cbd[~okc] = float('nan')
                 v['cbd'] = cbd
             out.append(v)
+        if self.iso_batch:
+            sim = S.live.gen.all_rs()[0].sim
+            self.iso_val = []
+            # Multiples of four keep the log bins balanced, even in the final batch.
+            chunk = max(1, int(cfg['val_batch']) // 4)
+            for i in range(0, cfg['iso_val_per_bin'], chunk):
+                n = 4 * min(chunk, cfg['iso_val_per_bin'] - i)
+                self.iso_val.append(ISO.prepare(sim, out[0]['frames'].shape[-1], self.A, self.cal, cfg,
+                                                int(cfg['seed']) + 7919 + i, n, validation=True))
         return out
 
     def train_stream(self, cfg, di, start_step, steps):
-        S = make_sim(cfg, int(cfg['seed']) + di['rank']*100003, cfg['batch'])
+        seed = int(cfg['seed']) + di['rank']*100003
+        S = make_sim(cfg, seed, self.dense_batch)
         for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
             v = prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
+            if self.iso_batch:
+                sim = S.live.gen.all_rs()[0].sim
+                v['iso'] = ISO.prepare(sim, v['frames'].shape[-1], self.A, self.cal, cfg,
+                                       seed + 0x71a1 + s_idx * 0x9e3779b1, self.iso_batch)
             v['step'] = s_idx
             yield s_idx, v
 
@@ -185,7 +210,11 @@ class FramewiseIntensityTask(HybridIntensityTask):
 
     def step_loss(self, net, raw_net, v, cfg):
         step = int(v.get('step', 0)); self.cur_step = step
-        fd, ho = net(v['frames'], v['rn2'], v['det'], v['S'])
+        iso = v.get('iso')
+        if iso is None:
+            fd, ho = net(v['frames'], v['rn2'], v['det'], v['S'])
+        else:
+            fd, ho, iso_ho = ISO.mixed_forward(net, v, iso)
         loss, parts = HI.hybrid_loss(fd, ho, v, self.w, None, None, self.slope_cfg, map_norm=cfg['map_norm'])
         o = HI.matched_outputs(ho, v)
         sc = self.slope_cfg
@@ -199,10 +228,19 @@ class FramewiseIntensityTask(HybridIntensityTask):
             lpos, ppos = self._solve_loss(o, v, cfg)
             parts.update(ppos, stage1=float(loss.detach()))
             loss = lpos + float(cfg.get('w_anchor', 0.5))*loss
+            if iso is not None and len(iso['ie']):
+                err2 = ISO.errors(iso_ho, iso, cfg, training=True)
+                aux = (err2 / iso['var']).mean()
+                parts.update(iso_loss=float(aux.detach()), dense_loss=float(loss.detach()))
+                loss = self._blend(loss, aux)
         if not torch.isfinite(loss):
             raise ValueError('non-finite loss')
         parts.update({f'lam_b{i}': float(x) for i, x in enumerate(raw_net.slope_lambda.tolist())})
         return loss, dict(parts, nll=float(loss.detach()))
+
+    def _blend(self, dense, isolated):
+        f = self.cfg['iso_fraction']
+        return (1 - f) * dense + f * self.cfg['iso_weight'] * isolated
 
     def _solve_loss(self, o, v, cfg):
         """Stage-2 production-solve loss through widefield_diff.solve_emitters_diff:
@@ -282,6 +320,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
                     rec['POS_CBD'] = c(v['cbd'])
             for k, x in rec.items():
                 acc.setdefault(k, []).append(x)
+        iso_metrics = ISO.evaluate(net, self.iso_val, self.cfg) if self.iso_batch else {}
         if was:
             net.train()
         D = {k: np.concatenate(x) for k, x in acc.items()}
@@ -348,6 +387,10 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 res['val_pos_nll'] = float((0.5*(e[use]/s_c[use])**2 + np.log(s_c[use])).sum(1).mean())
                 res['val_stage1'] = res['val_nll']
                 res['val_nll'] = res['val_pos_nll'] + float(self.cfg.get('w_anchor', 0.5))*res['val_stage1']
+        if iso_metrics:
+            res.update(iso_metrics, val_dense_nll=res['val_nll'])
+            if 'iso_loss' in iso_metrics:
+                res['val_nll'] = self._blend(res['val_dense_nll'], res['iso_loss'])
         update_slope_freeze(net, ctl, res, self.cur_step, self.cfg)
         return res
 
@@ -364,7 +407,9 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 f'depth_bias={g("depth_bias"):+.3f}'
                 + (f' | pos_rmse={g("pos_xy_rmse_nm"):.2f}nm (on={g("pos_xy_rmse_on_nm"):.2f}) bias={g("pos_bias_x_nm"):+.2f}/{g("pos_bias_y_nm"):+.2f}nm '
                    f'ratio+det={g("pos_ratio_bound_det"):.3f} z_rms={g("pos_cal_z_rms"):.2f} wf={g("pos_wrong_fringe"):.3f}'
-                   if self.val_solve else ''))
+                   if self.val_solve else '')
+                + (f' | isolated={g("iso_n")}/{g("iso_total")} RMSE/CRLB={g("iso_ratio"):.3f} '
+                   f'bins=[{",".join(format(g(f"iso_ratio_b{i}"), ".2f") for i in range(4))}]' if self.iso_batch else ''))
 
 
 def main(argv=None):

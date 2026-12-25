@@ -2,11 +2,15 @@
 gather_cl matches direct_int.gather_patches (values, valid mask, and backward), forward + checkpointed chunked backward
 with gradients to all stages, zero-detection handling, and persistent pre_rms / ctl_frozen buffer state across reload."""
 import math
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from simcode.intensity_solve import direct_int as DI
 from simcode.intensity_solve import framewise_int as FI
 from simcode.intensity_solve import hybrid_int as HI
+from simcode.intensity_solve import isolated_crlb as ISO
 from simcode.intensity_solve import train_framewise as TF
 
 
@@ -123,6 +127,86 @@ def test_framewise_stage2_widefield_diff_step_and_grad():
     for name in ('h3.weight', 'cov.0.weight', 'red.weight'):
         p = dict(net.named_parameters())[name]
         assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
+
+
+def test_isolated_config_and_fisher():
+    assert ISO.split_batch(TF.DEFAULTS) == (16, 0)
+    cfg = dict(TF.DEFAULTS, stage='solve', iso_fraction=.2, batch=10)
+    assert ISO.split_batch(cfg) == (8, 2)
+    for bad in (dict(stage='intensity'), dict(batch=1), dict(iso_fraction=1),
+                dict(iso_photons=[4000, 200]), dict(iso_weight=-1), dict(photon_label='model')):
+        with pytest.raises(ValueError):
+            ISO.split_batch(dict(cfg, **bad))
+
+    # Compare weighted centering against the full nine-parameter Fisher inverse.
+    rng = torch.Generator().manual_seed(7)
+    signal, dx, dy = torch.rand(3, 5, 6, 8, 8, generator=rng, dtype=torch.double)
+    bg = torch.rand(5, 6, generator=rng, dtype=torch.double) + 1
+    jac = torch.stack((dx, dy, signal), -1).flatten(2, 3)
+    offsets = torch.eye(6, dtype=torch.double)[None, :, None, :].expand(5, 6, 64, 6)
+    jac = torch.cat((jac, offsets), -1).flatten(1, 2)
+    mu = (signal + bg[:, :, None, None]).flatten(1)
+    full = torch.linalg.inv(jac.transpose(1, 2) @ (jac / mu[..., None]))
+    torch.testing.assert_close(ISO.poisson_variance(signal, dx, dy, bg),
+                               full.diagonal(dim1=1, dim2=2)[:, :2].float())
+
+
+def test_isolated_scenes_and_matching(monkeypatch):
+    from torch_psf.gaussian import GaussianPSF
+    cfg = dict(TF.DEFAULTS, stage='solve', iso_fraction=.2)
+    sim = SimpleNamespace(dev='cpu', zmin=0., zmax=.7,
+                          psf_angle=[GaussianPSF(41, s, device='cpu') for s in (1.3, 1.5)])
+    # Recreate the same validation truth to inject duplicates and missed fields.
+    g = torch.Generator().manual_seed(9)
+    ph = 200 * 20**((torch.arange(4) + torch.rand(4, generator=g)) / 4)
+    frames, xy, pt, var = ISO.simulate(sim, 32, ph, cfg, g)
+    assert frames.shape == (4, 6, 32, 32)
+    assert (var > 0).all() and torch.isfinite(var).all()
+
+    def rows(*args, **kwargs):
+        b = torch.tensor([0, 0, 1, 3])
+        x, y = xy[b].unbind(1)
+        p = torch.ones(4)
+        return dict(b=b, x=x + torch.tensor([.6, .1, 1.1, 0.]), y=y, p=p, sx=p/10, sy=p/10), None
+
+    monkeypatch.setattr(DI, 'detector_rows', rows)
+    v = ISO.prepare(sim, 32, None, None, cfg, 9, 4, validation=True)
+    assert torch.equal(v['frames'], frames)
+    assert v['ie'].tolist() == [1, 3] and v['match'].tolist() == [0, 3]
+    assert torch.equal(v['pt'], pt[[0, 3]]) and torch.equal(v['var'], var[[0, 3]])
+    assert v['bins'].tolist() == [0, 1, 2, 3]
+    monkeypatch.setattr(ISO, 'errors', lambda *args: 4 * v['var'])
+    stats = ISO.evaluate(lambda *args: (None, {}), [v], cfg)
+    assert stats['iso_n'] == 2 and stats['iso_total'] == 4 and stats['iso_loss'] == 4.
+    assert stats['iso_ratio'] == 2. and 'iso_ratio_b1' not in stats
+
+
+def test_isolated_mixed_loss_and_gradient():
+    torch.manual_seed(7)
+    dense, iso = _batch(n=5), _batch(n=3, seed=2)
+    # One isolated detection is sufficient for its own loss.
+    for v in (dense, iso):
+        pt = torch.zeros(len(v['ie']), 6, 5)
+        pt[:, :3, 0] = pt[:, 3:, 1] = 3.
+        pt[:, :, 2] = torch.arange(3).repeat(2) * (2 * math.pi / 3)
+        pt[:, :, 3], pt[:, :, 4] = .9, 1/6
+        v['pt'] = pt
+    iso['var'] = torch.tensor([[.003, .005]])
+    net = FI.FramewiseIntNet(K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    cfg = dict(TF.DEFAULTS, stage='solve', iso_fraction=.2, iso_weight=1.5, solve_kin='none', w_slope=0.)
+    task = TF.FramewiseIntensityTask()
+    task.cfg, task.stage = cfg, 'solve'
+    task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
+    task.w = dict(slope=0., ratio=0.)
+    base, _ = task.step_loss(net, net, dense, cfg)
+    loss, parts = task.step_loss(net, net, dict(dense, iso=iso), cfg)
+    torch.testing.assert_close(loss, .8*base + .3*parts['iso_loss'])
+    grad = torch.autograd.grad(loss - .8*base, net.h3.weight)[0]
+    assert torch.isfinite(grad).all() and grad.abs().sum() > 0
+    # A missing detection cannot dilute the dense objective or produce NaNs.
+    iso['ie'] = torch.empty(0, dtype=torch.long)
+    fallback, _ = task.step_loss(net, net, dict(dense, iso=iso), cfg)
+    torch.testing.assert_close(fallback, base)
 
 
 def test_widefield_front_framewise_int(tmp_path):
