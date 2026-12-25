@@ -20,19 +20,21 @@ centre contrast).
 import math
 import torch
 from simcode.psf import fourpi_channel
-from simcode.simulate.common import sample_kinetics
+from simcode.simulate.sample import SampleSim, DEFAULT_TAU
 
-K_PAT = (3.839, 3.851)            # rad/px (MT; NPC 3.826 / 3.845)
+DEFAULT_K_PAT = (3.84, 3.84)      # rad/px (override via k_pat in constructor)
 DELTA_A = (0.0, math.radians(-12.0))
 
 
 class FourPiPatchSim:
-    def __init__(self, lut, P=15, wsd=1.0, dev='cuda', seed=0, T=6, pattern=True):
+    def __init__(self, lut, P=15, wsd=1.0, dev='cuda', seed=0, T=6, pattern=True, k_pat=DEFAULT_K_PAT):
         if pattern and T != 6: raise ValueError('FourPiPatchSim: the SIM pattern needs T = 6 (2 angles x 3 steps)')
         self.lut, self.P, self.wsd, self.dev, self.T, self.with_pattern = lut, P, wsd, dev, T, pattern
+        self.k_pat = tuple(float(v) for v in k_pat)
         self.ang = (0, 0, 0, 1, 1, 1) if pattern else (0,) * T          # angle index of every frame
         self.delta = DELTA_A if pattern else (0.0,)                       # 4Pi phase offset per angle
         self.g = torch.Generator(device=dev).manual_seed(seed)
+        self._sample = SampleSim(P, P, T=T, margin=0, px_um=0.128, dev=dev, generator=self.g)
         o = torch.arange(P, device=dev, dtype=torch.float32) - (P - 1) / 2
         self.oy, self.ox = torch.meshgrid(o, o, indexing='ij')
 
@@ -42,9 +44,9 @@ class FourPiPatchSim:
     def lu(self, n, lo, hi):
         return torch.exp(self.u(n, math.log(lo), math.log(hi)))
 
-    def kinetics(self, n, p_on=0.6):
-        """q [n,T]: on fraction per frame; on-through with prob p_on, else a start or end inside the window"""
-        return sample_kinetics(n, self.T, p_on, self.dev, self.g)
+    def kinetics(self, n, tau=DEFAULT_TAU):
+        """q [n,T]: per-frame on-fractions from exact stationary exponential on-times (mean tau frames)."""
+        return self._sample.sample_blinking_fixed_n(n, tau=tau)[2]
 
     def pattern(self, x, y, m, eps):
         """[n,T] modulation factor 1 + m cos(k r - psi_s - eps_a) (plain 4Pi: 1)"""
@@ -53,7 +55,7 @@ class FourPiPatchSim:
         for a in range(2):
             r = x if a == 0 else y
             for s in range(3):
-                out.append(1 + m * torch.cos(K_PAT[a] * r - 2 * math.pi * s / 3 - eps[:, a]))
+                out.append(1 + m * torch.cos(self.k_pat[a] * r - 2 * math.pi * s / 3 - eps[:, a]))
         return torch.stack(out, 1)
 
     def render_ch(self, pos, Phi, c):
@@ -65,14 +67,14 @@ class FourPiPatchSim:
         return torch.stack([self.lut.evaluate(pos, Phi + self.delta[a]) for a in range(len(self.delta))], 1)
 
     def sample(self, n, F=(60.0, 2500.0), zr=(-0.45, 0.45), bg=(0.2, 2.0), p_nb=0.5, nb_max=3, jit=0.35,
-               m=(0.6, 0.95), rn=1.14, offerr=0.2, p_on=0.6, eps_range=0.3):
+               m=(0.6, 0.95), rn=1.14, offerr=0.2, tau=DEFAULT_TAU, eps_range=0.3):
         d, P, T = self.dev, self.P, self.T
         x = torch.randn(n, device=d, generator=self.g) * jit
         y = torch.randn(n, device=d, generator=self.g) * jit
         z = self.u(n, *zr)
         Phi0 = self.u(n, 0, 2 * math.pi)
         Fm = self.lu(n, *F)
-        q = self.kinetics(n, p_on)
+        q = self.kinetics(n, tau)
         mm = self.u(n, *m) if self.with_pattern else torch.zeros(n, device=d)
         # per-window pattern phase offset at the patch centre. eps_range = pi makes it arbitrary, as in a movie (the
         # candidate pixel's pattern phase k . r is arbitrary); the default 0.3 rad (v1/v2 training) lets the head learn a
@@ -105,7 +107,7 @@ class FourPiPatchSim:
             r = self.lu(k, 0.6, 7.0); th = self.u(k, 0, 2 * math.pi)
             xn = x[sel] + r * torch.cos(th); yn = y[sel] + r * torch.sin(th)
             zn = (z[sel] + 0.15 * torch.randn(k, device=d, generator=self.g)).clamp(*zr)
-            Fn = self.lu(k, *F); qn = self.kinetics(k, p_on)
+            Fn = self.lu(k, *F); qn = self.kinetics(k, tau)
             Ntn = Fn[:, None] * qn * self.pattern(xn, yn, mm[sel], eps[sel])
             Phin = Phi0[sel] + 0.05 * torch.randn(k, device=d, generator=self.g)
             for c in range(4):

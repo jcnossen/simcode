@@ -154,7 +154,7 @@ class DirectIntensityTask:
         if crxy:     # position bound at the truth: eval_position.consistent_bound (crlb_full + the simulator's brightness noise, pattern
             from .eval_direct import tirf_extras, sim_ang_sd, sim_step_frame_sd      # only: the validation solve's weak prior is not in it);
             from . import eval_position as EP                                       # record_psf / record_em: no extra draws
-            for rs in S.live.gen.all_rs():
+            for rs in S.gen.all_rs():
                 rs.record_psf = True; rs.record_em = True
         out = []
         for sc in S.scenes(int(cfg['val_batches']), seed=int(cfg['seed']) + 7):

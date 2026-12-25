@@ -6,7 +6,7 @@ Live args json (the 4Pi counterpart of the widefield live args; one wide preset,
   {"scene": "fourpi", "psf": <4Pi PSF json or name>, "work": <4Pi work folder with smlm/reg/reg_insitu_{MT,NPC}.json>,
    "input": "sum" | "stacked", "min_on": 1.0,
    "sim": {MultiChannelAcquisitionSim kwargs: n_psf, gamma_rng, reg_shift_sd, reg_lin_sd, phase_field_deg, zlut, P},
-   "sample": {sample() kwargs: dens, zr, F_med, F_sd, F_rng, p_through, bg_rng, rn, offerr}}
+   "sample": {sample() kwargs: dens, zr, F_med, F_sd, F_rng, tau, bg_rng, rn, offerr}}
 Detection-network input (frames): 'sum' = the registered 4-channel sum per frame [B, 6, H, W] (the det4pi input, ChannelFront.registered_sum);
 'stacked' = the 4 registered channels per frame [B, 24, H, W] (plane t * 4 + c). The per-frame background target (bg_frames) is the
 registered true background in the same layout. Units: detected photoelectrons; x, y ch0 px of the scene (pixel centre = integer),
@@ -66,10 +66,14 @@ class Sim4Pi:
         for k in ('gamma_rng', 'zlut'):
             if k in sim: sim[k] = tuple(sim[k])
         pa1 = fourpi_state(a['psf_angle1'], a.get('work')) if a.get('psf_angle1') else None      # excitation-angle dependent PSF
+        if 'cells' in a and 'cells' not in sim:
+            sim['cells'] = a['cells']
         self.sim = MultiChannelAcquisitionSim(fourpi_state(a['psf'], a.get('work')), H=side, W=side, seed=self.seed, dev=device,
-                                              work=a['work'], psf_state_angle1=pa1, **sim)
+                                              psf_state_angle1=pa1, **sim)
         self.T = int(getattr(self.sim, 'T', 6))
         self.smp = {k: (tuple(v) if isinstance(v, list) else v) for k, v in a.get('sample', {}).items()}
+        if 'tau' not in self.smp or self.smp['tau'] in (None, ''):
+            raise ValueError("Sim4Pi: explicit 'tau' (frames, scalar or [lo, hi]) is required in sample config")
         self.n_planes = self.T * (4 if self.input == 'stacked' else 1)
 
     def window_frames(self, scene):
@@ -347,33 +351,19 @@ def scene_source(args_json, seed, batch, **kw):
     return SimWindow(args_json, seed, batch, **kw)
 
 
-# per-angle (photoselected) 4Pi PSF of NPC Cell07, model Ct (analysis/fourpi_psf_angle, RESULT 2026-11-27): to be used ONLY with delta 2.85 deg
-# and coherence 1.221 (the production -13.9 deg stood in for the missing photoselection)
-PSF_ANGLE = ('/mnt/data/dmdsf/simcode2_out/fourpi_psf_angle/psf/NPC_pol_angCt_a0.json', '/mnt/data/dmdsf/simcode2_out/fourpi_psf_angle/psf/NPC_pol_angCt_a1.json')
-DELTA_ANGLE_DEG, COH_ANGLE = 2.846, 1.2209
-# photoselected background (RESULT 2026-11-27, NPC): log(angle-1 / angle-0 level) per channel (pol-0 = channels 0, 2; pol-1 = 1, 3)
-BG_ANGLE_LR = (math.log(0.36/0.45), math.log(0.99/0.91), math.log(0.43/0.53), math.log(1.13/1.05))
-
-
-def wide_preset(psf, work, input='sum', psf_angle1=None, coh=1.3, delta_deg=None):
-    """the wide 4Pi preset (DESIGN_4PI_v2 section 2) as a live args dict. psf_angle1: the second SIM angle's PSF (per-angle,
-    photoselected PSF: then delta_deg is the PSF's fitted offset and the per-angle background shift is drawn). The coherence factor
-    range of the PSF bank keeps its placement relative to the real in-situ contrast coh: (0.75, 1.4) x coh / 1.3 (coh 1.3: the original
-    range; per-angle PSF coh 1.221: (0.70, 1.32)); the 4Pi offset delta is drawn in delta_deg +- 4 deg (default -12 +- 4, the original)."""
-    sc = coh/1.3
-    sample = dict(dens=[0.03, 0.8], zr=[-0.5, 0.5], F_med=450.0, F_sd=0.6, F_rng=[60.0, 6000.0], p_through=0.5,
+def wide_preset(psf, cells, input='sum', psf_angle1=None, coh=1.3, delta_deg=None, bg_angle_lr=None, tau=(15.0, 80.0)):
+    """Build a dataset-agnostic 4Pi live args dict from explicit PSF path(s) and CellSpec/dict list."""
+    sc = coh / 1.3
+    sample = dict(dens=[0.03, 0.8], zr=[-0.5, 0.5], F_med=450.0, F_sd=0.6, F_rng=[60.0, 6000.0], tau=list(tau),
                   bg_rng=[0.5, 2.0], rn=1.14, offerr=0.2)
     if delta_deg is not None:
         sample['delta_rng'] = [delta_deg - 4.0, delta_deg + 4.0]
-    if psf_angle1:
-        sample.update(bg_angle_lr=list(BG_ANGLE_LR), bg_angle_scale=[-0.5, 1.5])
-    out = dict(scene='fourpi', psf=psf, work=work, input=input, min_on=1.0,
-               sim=dict(n_psf=6, gamma_rng=[round(0.75*sc, 3), round(1.4*sc, 3)], reg_shift_sd=0.05, reg_lin_sd=0.02, phase_field_deg=60.0,
-                        zlut=[-0.6, 0.6]),
-               sample=sample,
-               _note='4Pi wide preset (DESIGN_4PI_v2 section 2): densest measured NPC tile 0.62 candidates / um^2 / window; coherence bank '
-                     f'(0.75, 1.4) x coh / 1.3 around the in-situ contrast coh {coh}' + (
-                         f'; per-angle PSF ({psf_angle1}) with delta {delta_deg} +- 4 deg and photoselected background' if psf_angle1 else ''))
+    if bg_angle_lr is not None:
+        sample.update(bg_angle_lr=list(bg_angle_lr), bg_angle_scale=[-0.5, 1.5])
+    out = dict(scene='fourpi', psf=psf, cells=cells, input=input, min_on=1.0,
+               sim=dict(n_psf=6, gamma_rng=[round(0.75 * sc, 3), round(1.4 * sc, 3)], reg_shift_sd=0.05, reg_lin_sd=0.02,
+                        phase_field_deg=60.0, zlut=[-0.6, 0.6]),
+               sample=sample)
     if psf_angle1:
         out['psf_angle1'] = psf_angle1
     return out

@@ -67,9 +67,10 @@ def z_target_px(z_um, sim):
 
 class TrainingBatches:
     def __init__(self, H=64, W=64, T=6, seed=0, calib=None, p_std=None, bnoise=None, photon_scale=1., bright_tail=True, bgr=None,
-                 preset=None, pattern_frames=None):
-        if preset not in (None, 'wide'): raise ValueError(f"preset {preset!r}: None (the two presets) or 'wide'")
-        self.preset = preset
+                 preset='wide', pattern_frames=None, photon_med=None, k=None):
+        if not calib:
+            raise ValueError('TrainingBatches: explicit calib path(s) are required')
+        self.preset = 'wide'
         self.pattern_frames = [[int(v) for v in row] for row in pattern_frames] if pattern_frames is not None else None
         if self.pattern_frames is not None:
             self.n_frames = sum(len(row) for row in self.pattern_frames)
@@ -87,39 +88,24 @@ class TrainingBatches:
         if not math.isfinite(self.photon_scale) or self.photon_scale <= 0:
             raise ValueError("photon_scale must be finite and positive")
         self.bright_tail = bright_tail
-        # calib (2026-11-11 psf3d retrain; None = the presets' PSF): list of in-situ calib jsons (e.g. the averaged
-        # *_psf3d_avg.json of a movie) replacing the presets' PSF; one is drawn uniformly per batch (o['calib_i']), the
-        # preset (pattern / camera / emitter model) is drawn as before. Both presets of one calib share its Simulator / PSF bank.
-        self.calibs = None
-        if calib:
-            self.calibs = list(calib); self.rsm = []
-            for c in self.calibs:
-                d_ = {p: AcquisitionSim(p, H, W, T, seed=seed, calib=c, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF) for p in ('0.5nM', '2.5nM')}
-                d_['2.5nM'].sim = d_['0.5nM'].sim; d_['2.5nM'].psfs = d_['0.5nM'].psfs
-                if preset == 'wide':
-                    d_['wide'] = AcquisitionSim('wide', H, W, T, seed=seed, calib=c, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF)
-                    d_['wide'].sim = d_['0.5nM'].sim; d_['wide'].psfs = d_['0.5nM'].psfs
-                self.rsm.append(d_)
-            torch.cuda.empty_cache()
-            self.rs = self.rsm[0]; self.ci = 0
-        else:
-            self.rs = {p: AcquisitionSim(p, H, W, T, seed=seed, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF) for p in ('0.5nM', '2.5nM')}
-            if preset == 'wide':
-                self.rs['wide'] = AcquisitionSim('wide', H, W, T, seed=seed, zmax=Z_RANGE_UM[1], z_unif=Z_UNIF)
-                self.rs['wide'].sim = self.rs['0.5nM'].sim; self.rs['wide'].psfs = self.rs['0.5nM'].psfs
+        self.photon_med = tuple(float(v) for v in photon_med) if photon_med is not None else PHOTON_MED
+        self.calibs = [calib] if isinstance(calib, str) else list(calib)
+        sim_over = dict(zmax=Z_RANGE_UM[1], z_unif=Z_UNIF)
+        if k is not None:
+            sim_over['k'] = k
+        self.sims = [AcquisitionSim(calib=c, H=H, W=W, T=T, seed=seed, **sim_over) for c in self.calibs]
+        torch.cuda.empty_cache()
+        self.rs = self.sims[0]; self.ci = 0
         if self.pattern_frames is not None:
             for rs in self.all_rs():
                 rs.p['pattern_frames'] = self.pattern_frames
         self.H, self.W, self.T = H, W, T
         self.p_std = p_std
-        if p_std is not None:      # pass-2 setup (illumination_batch)
-            # p_std = 1: every FOV keeps the SIMCODE pattern (the dedicated pass-2 draw, reference detectors; 2026-11-15)
-            if not 0.0 <= p_std <= 1.0: raise ValueError(f'p_std {p_std}: the share of SIMCODE-pattern FOVs must be in [0, 1]')
+        if p_std is not None:
+            if not 0.0 <= p_std <= 1.0: raise ValueError(f'p_std {p_std}: the share of standard-pattern FOVs must be in [0, 1]')
             for rs in self.all_rs():
                 rs.p['frame_sd'] = 0.09
-                rs.p_std = float(p_std)      # generic pattern draw (simulate/acquisition.AcquisitionSim._generic) in a share 1 - p_std of the FOVs
-        # measured brightness noise (c, c_a) of a dataset (module doc): replaces the presets' / pass-2 frame_sd, step_sd, ang_sd
-        # c may be a range (c_lo, c_hi): drawn uniformly per batch in pick (self.c_range)
+                rs.p_std = float(p_std)
         self.bnoise, self.c_range = None, None
         if bnoise is not None:
             c0 = bnoise[0]
@@ -130,103 +116,60 @@ class TrainingBatches:
                 rs.p['frame_sd'], rs.p['step_sd'], rs.p['ang_sd'] = self.bnoise[0], 0.0, self.bnoise[1]
 
     def heights(self):
-        """the emitter-height draw per calibration (for the run record): 'presets' or the calibration's quantile nodes (um)"""
+        """Emitter-height draw per calibration (for the run record)."""
         out = []
-        for r in ([d_['0.5nM'] for d_ in self.rsm] if self.calibs else [self.rs['0.5nM']]):
-            out.append('presets' if r.zq is None else dict(p=[round(float(v), 4) for v in r.zq[0]], z_um=[round(float(v), 4) for v in r.zq[1]],
-                                                           clip_um=r.zclip, z_render_um=[round(r.zmin, 3), round(r.zmax, 3)]))
+        for r in self.sims:
+            out.append('lognormal' if r.zq is None else dict(p=[round(float(v), 4) for v in r.zq[0]], z_um=[round(float(v), 4) for v in r.zq[1]],
+                                                             clip_um=r.zclip, z_render_um=[round(r.zmin, 3), round(r.zmax, 3)]))
         return out
 
     def all_rs(self):
-        return [r for d_ in self.rsm for r in d_.values()] if self.calibs else list(self.rs.values())
+        return list(self.sims)
 
-    def pick(self, pre):
-        """AcquisitionSim of preset `pre`; with a calib mixture, first draws the calib of this batch (self.ci, one extra draw);
-        with a brightness-noise range (self.c_range) the batch's c (frame_sd of every preset; one extra draw, before the calib's)"""
+    def pick(self):
+        """Pick an AcquisitionSim (sampling calib when multiple are given and drawing per-batch c when c_range is set)."""
         if self.c_range is not None:
             c = self.c_range[0] + (self.c_range[1] - self.c_range[0]) * torch.rand(1).item()
             for rs in self.all_rs(): rs.p['frame_sd'] = c
-        if self.calibs:
-            self.ci = int(torch.randint(0, len(self.calibs), (1,)).item()); self.rs = self.rsm[self.ci]
-        return self.rs[pre]
+        if len(self.sims) > 1:
+            self.ci = int(torch.randint(0, len(self.sims), (1,)).item())
+        else:
+            self.ci = 0
+        self.rs = self.sims[self.ci]
+        return self.rs
 
     def _scene(self, rs, nb, em, **background):
-        # Scale the final brightness after any clipping, paper draw and tail replacement.
         if self.photon_scale != 1.:
             em['bright'] = em['bright'] * self.photon_scale
         return rs.scene(nb, em=em, **background)
 
-    def emitter_batch(self, nb, dens=(0.0005, 0.06), photons=(40.0, 6000.0), pair_frac=0.25, bgr=None, pair_curr=False,
-              med_photons=None, em_photons=None, paper=False, tau_r=(2.0, 80.0), bright_tail=None, preset=None):
-        # bright_tail (iteration 31, critic 30 #5): (frac, lo, hi) -> that fraction of the emitters gets log-uniform lo-hi
-        # fully-on window photons (x the TIRF factor) after the paper draw
-        # med_photons: per-FOV median range (default = photons); em_photons: per-emitter draw range (default = photons)
-        # (the defaults reproduce the earlier fixed-range batches exactly)
-        if self.preset == 'wide':
-            if preset not in (None, 'wide'): raise ValueError("TrainingBatches(preset='wide'): no per-batch preset (mix_presets)")
-            return self._emitter_batch_wide(nb, dens, photons, pair_frac, bgr, pair_curr, med_photons, em_photons, paper, tau_r, bright_tail)
-        pre = preset if preset is not None else ('0.5nM' if torch.rand(1).item() < 0.5 else '2.5nM')
-        rs = self.pick(pre)
-        g = lambda *s: torch.rand(*s, device=dev)
-        d = lu(*dens, nb); tau = lu(*tau_r, nb)
-        med = lu(*(med_photons or photons), nb)
-        em = rs.emitters(nb, dens=d, tau=tau, bright=med, pair_frac=pair_frac, pair_curr=pair_curr)
-        N = len(em['fov'])
-        per_em = (g(nb) < 0.5)[em['fov']]
-        b_em = lu(*(em_photons or photons), N) * rs.tirf_factor(em['z'])
-        em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
-        if paper:      # iteration 30b (user): paper-matched photons, replaces both draws above
-            em['bright'] = paper_bright(pre, nb, em['fov'], em['z'], rs)
-        if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
-            sel = torch.rand(N, device=dev) < bright_tail[0]
-            bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])
-            em['bright'] = torch.where(sel, bt, em['bright'])
-        u = torch.rand(1).item()
-        mode = 'flat' if u < 0.2 else ('struct' if u < 0.5 else 'fluct')
-        b0 = lu(*(bgr or self.bgr or BGR), nb)
-        sdf = 0.4 * g(nb)
-        dep = 0.5 + 0.5 * torch.rand(1).item()
-        save = dict(rs.p)
-        rs.p['depth'] = (dep, min(1.0, dep + 0.03))
-        try:
-            o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0,
-                         fluct=1.5 * torch.rand(1).item() * (b0 / 11.7).sqrt())
-        finally:
-            rs.p.clear(); rs.p.update(save)
-        o['preset'] = pre; o['bgmode'] = mode
-        if self.calibs: o['calib_i'] = self.ci
-        return o
-
-
-    def _emitter_batch_wide(self, nb, dens, photons, pair_frac, bgr, pair_curr, med_photons, em_photons, paper, tau_r, bright_tail):
-        """emitter_batch of the 'wide' preset: the same recipe, with every setting that differs between the presets or is drawn once
-        per batch there drawn per FOV: acquisition.WIDE (AcquisitionSim.wide_draw), depth U(0.5, 1.0) (+ 0.03 for angle 1), background
-        mode flat / struct / fluct (20 / 30 / 50 %), fluctuation amplitude 1.5 U(0, 1) sqrt(b0 / 11.7), paper photon median
-        log-uniform WIDE_PAPER_MED (the presets' 450 / 800)"""
-        rs = self.pick('wide')
+    def emitter_batch(self, nb, dens=(0.0005, 0.06), photons=(40.0, 6000.0), bgr=None,
+              med_photons=None, em_photons=None, paper=False, tau_r=(15.0, 80.0), bright_tail=None, preset=None):
+        """Unified per-FOV wide training batch (uniform 2D emitter positions, stationary exponential blinking)."""
+        rs = self.pick()
         g = lambda *s: torch.rand(*s, device=dev)
         save = dict(rs.p)
         over = rs.wide_draw(nb)
-        if self.bnoise is not None: over.pop('ang_sd')       # the measured brightness noise sets ang_sd (module doc)
+        if self.bnoise is not None: over.pop('ang_sd')
         dep = 0.5 + 0.5 * g(nb)
         over['depth'] = (dep, (dep + 0.03).clamp(max=1.0))
         rs.p.update(over)
         try:
             d = lu(*dens, nb); tau = lu(*tau_r, nb)
             med = lu(*(med_photons or photons), nb)
-            em = rs.emitters(nb, dens=d, tau=tau, bright=med, pair_frac=pair_frac, pair_curr=pair_curr)
+            em = rs.emitters(nb, dens=d, tau=tau, bright=med)
             N = len(em['fov'])
             per_em = (g(nb) < 0.5)[em['fov']]
             b_em = lu(*(em_photons or photons), N) * rs.tirf_factor(em['z'])
             em['bright'] = torch.where(per_em, b_em, em['bright']).clamp(photons[0] * 0.3, photons[1] * 3)
             if paper:
-                em['bright'] = paper_bright('wide', nb, em['fov'], em['z'], rs, med0=lu(*WIDE_PAPER_MED, nb))
+                em['bright'] = window_bright(nb, em['fov'], em['z'], rs, med0=lu(*self.photon_med, nb))
             if self.bright_tail and bright_tail is not None and bright_tail[0] > 0:
                 sel = torch.rand(N, device=dev) < bright_tail[0]
                 bt = lu(bright_tail[1], bright_tail[2], N) / 6.0 * rs.tirf_factor(em['z'])
                 em['bright'] = torch.where(sel, bt, em['bright'])
             u = g(nb)
-            mode = (u >= 0.2).long() + (u >= 0.5).long()         # 0 flat, 1 struct, 2 fluct (the per-batch split of emitter_batch)
+            mode = (u >= 0.2).long() + (u >= 0.5).long()         # 0 flat, 1 struct, 2 fluct
             b0 = lu(*(bgr or self.bgr or BGR), nb)
             sdf = 0.4 * g(nb)
             o = self._scene(rs, nb, em, bgmode=mode, bg=b0, bg_sd=sdf * b0, bg_hp=0.05 * g(nb) * b0, fluct=1.5 * g(nb) * (b0 / 11.7).sqrt())
@@ -234,24 +177,24 @@ class TrainingBatches:
             rs.p.clear(); rs.p.update(save)
         o['preset'] = 'wide'; o['bgmode'] = 'per-FOV'; o['bgmode_fov'] = mode
         o['wide'] = {k: v for k, v in over.items() if torch.is_tensor(v)}
-        if self.calibs: o['calib_i'] = self.ci
+        if len(self.sims) > 1: o['calib_i'] = self.ci
         return o
 
 
-WIDE_PAPER_MED = (450.0, 800.0)        # 'wide' preset: per-FOV paper median, log-uniform over the two presets' values
-PAPER_MED = {'0.5nM': 450.0, '2.5nM': 800.0}     # window photons (6 frames, fully on), SIMCODE paper data p50 ~ 640 / 940
-PAPER_SD, PAPER_CLIP = 0.55, (80.0, 5000.0)
+PHOTON_MED = (450.0, 800.0)
+PHOTON_SD, PHOTON_CLIP = 0.55, (80.0, 5000.0)
 
 
-def paper_bright(pre, nb, fov, z, rs, jitter=(0.7, 1.4), med0=None, sd=None):
-    """per-frame brightness from a per-emitter log-normal of the 6-frame (fully-on) window photons: median PAPER_MED[pre]
-    x a per-window jitter (log-uniform 0.7-1.4), log-sd 0.55, clipped to [80, 5000], then x the TIRF factor
-    exp(-(z - z_med) / tirf)"""
-    m0 = PAPER_MED[pre] if med0 is None else med0
-    sd = PAPER_SD if sd is None else sd
-    med = m0 * lu(*jitter, nb) if jitter else torch.full((nb,), m0, device=dev)
+def window_bright(nb, fov, z, rs, jitter=(0.7, 1.4), med0=None, sd=None):
+    """Per-frame brightness from a per-emitter log-normal 6-frame window photon draw."""
+    m0 = lu(*PHOTON_MED, nb) if med0 is None else med0
+    sd = PHOTON_SD if sd is None else sd
+    med = m0 * lu(*jitter, nb) if jitter else (m0 if torch.is_tensor(m0) else torch.full((nb,), m0, device=dev))
     N = len(fov)
-    W = (med[fov] * torch.exp(sd * torch.randn(N, device=dev))).clamp(*PAPER_CLIP)
+    W = (med[fov] * torch.exp(sd * torch.randn(N, device=dev))).clamp(*PHOTON_CLIP)
     return W / 6.0 * rs.tirf_factor(z)
+
+
+paper_bright = window_bright
 
 

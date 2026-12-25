@@ -36,7 +36,7 @@ self.luts_angle (optional, per-frame windows only): one LUT per SIM angle (an ex
 """
 import math
 import torch
-from simcode.simulate.fourpi_patches import DELTA_A, K_PAT
+from simcode.simulate.fourpi_patches import DELTA_A, DEFAULT_K_PAT
 from simcode.psf import fourpi_component
 
 WINDOWS_TC = (('mf', 0.003), ('gauss', 1.0))
@@ -79,7 +79,7 @@ def psi_from_eps(eps, pattern_frames=None):
 
 
 class FourPiSolve:
-    def __init__(self, lut, wins=WINDOWS_TC, wsd=1.0, P=15, k=K_PAT, delta=DELTA_A, dev='cuda', ang=ANG, zr=(-0.6, 0.6),
+    def __init__(self, lut, wins=WINDOWS_TC, wsd=1.0, P=15, k=DEFAULT_K_PAT, delta=DELTA_A, dev='cuda', ang=ANG, zr=(-0.6, 0.6),
                  coh_scale=1.0, luts_angle=None, k2=None):
         """k: SIM wave numbers per angle (None: no pattern); delta: 4Pi phase offset per angle; ang: angle of every frame
         (T = len(ang)); zr: z range of the solve (um)"""

@@ -39,14 +39,14 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from simcode.psf import fourpi_spline, fourpi_component
+from simcode.simulate.sample import SampleSim, DEFAULT_TAU
 
 
 
 @dataclass
 class CellSpec:
-    """one acquisition (cell) of the scene simulator: registration map json and the crop size it was made for, the field
-    [x0, x1) x [y0, y1) (ch0 crop px) the scene origin is drawn in, the measured background per channel (e/px/frame),
-    the SIM wave vectors per angle (rad/px; None without patterns)"""
+    """One acquisition geometry of the multichannel scene simulator: registration map json, crop size,
+    illuminated region [x0, x1) x [y0, y1) (ch0 px), per-channel background (e/px/frame), and optional SIM wave vectors."""
     name: str
     regmap: str
     W: int
@@ -56,13 +56,20 @@ class CellSpec:
     bg: tuple
     k0: tuple = None
 
-
-def fourpi_sf_cells(work):
-    """the 4Pi-SIMFLUX cells (MT = Cell03, NPC = Cell07): in-situ maps of the 4Pi work folder `work`, 360 x 200 crops"""
-    P4 = work
-    BG = {'MT': (0.42, 1.06, 0.54, 1.17), 'NPC': (0.41, 0.93, 0.51, 1.15)}
-    K0 = {'MT': ((3.839, -0.024), (0.003, 3.851)), 'NPC': ((3.826, -0.028), (0.013, 3.845))}
-    return [CellSpec(c, f'{P4}/smlm/reg/reg_insitu_{c}.json', 360, 200, (60, 300), (0, 200), BG[c], K0[c]) for c in ('MT', 'NPC')]
+    @classmethod
+    def from_dict(cls, d):
+        if isinstance(d, cls):
+            return d
+        return cls(
+            name=str(d['name']),
+            regmap=str(d['regmap']),
+            W=int(d['W']),
+            H=int(d['H']),
+            xlim=tuple(d['xlim']),
+            ylim=tuple(d['ylim']),
+            bg=tuple(float(v) for v in d['bg']),
+            k0=tuple(tuple(float(v) for v in row) for row in d['k0']) if d.get('k0') is not None else None,
+        )
 
 
 class TorchMap:
@@ -126,27 +133,25 @@ def perturbed_states(st, n, rng, gamma_rng=(0.75, 1.1)):
 
 class MultiChannelAcquisitionSim:
     def __init__(self, psf_state, H=64, W=64, cells=None, n_psf=6, P=17, dev='cuda', seed=0, wsd=1.0, sub=2,
-                 patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6), work=None,
-                 gamma_rng=(0.75, 1.1), psf_state_angle1=None, rn_maps=None):
-        """cells: list of CellSpec (or of cell names of the work folder), or None: the 4Pi-SIMFLUX cells of the 4Pi work folder `work` (fourpi_sf_cells); T frames
-        per window (patterns: 6); zlut: z range of the PSF tables; gamma_rng: coherence factor range of the PSF bank
-        (perturbed_states); psf_state_angle1: the PSF of the second SIM angle (an excitation-angle dependent PSF; its bank uses
-        the same perturbation draws), None = one PSF for both angles"""
-        if cells is None and not work: raise ValueError('MultiChannelAcquisitionSim: give cells, or work (the 4Pi work folder) for the 4Pi-SIMFLUX cells')
+                 patterns=True, phase_field_deg=60.0, reg_shift_sd=0.0, reg_lin_sd=0.0, T=6, zlut=(-0.6, 0.6),
+                 gamma_rng=(0.75, 1.1), psf_state_angle1=None, rn_maps=None, px_um=0.128, **_):
+        """cells: list of CellSpec or config dicts {name, regmap, W, H, xlim, ylim, bg, k0} (required, no hardcoded dataset cells);
+        T frames per window (patterns: 6); zlut: z range of the PSF tables; gamma_rng: coherence factor range of the PSF bank;
+        psf_state_angle1: optional PSF of the second SIM angle."""
+        if not cells:
+            raise ValueError('MultiChannelAcquisitionSim: explicit cells list (CellSpec or dict) is required')
         if patterns and T != 6: raise ValueError('MultiChannelAcquisitionSim: the SIM pattern needs T = 6 (2 angles x 3 steps)')
         self.H, self.W, self.dev, self.P, self.wsd, self.T = H, W, dev, P, wsd, T
         self.g = torch.Generator(device=dev).manual_seed(seed)
         self._cpu_rng = np.random.default_rng(seed)
+        self._sample = SampleSim(H, W, T=T, margin=4, px_um=float(px_um), dev=dev, generator=self.g)
         rng = np.random.default_rng(seed)
         self.luts = [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev, backend='sep')
                      for s in perturbed_states(psf_state, n_psf, rng, gamma_rng)]
         self.luts_a1 = None if psf_state_angle1 is None else \
             [fourpi_spline(s, P, z_range=tuple(zlut), oversample=sub, device=dev, backend='sep')
              for s in perturbed_states(psf_state_angle1, n_psf, np.random.default_rng(seed), gamma_rng)]
-        if cells is not None and all(isinstance(c, str) for c in cells):     # names: the work folder's cells of these names
-            names = list(cells); cells = [c for c in fourpi_sf_cells(work) if c.name in names]
-            if len(cells) != len(names): raise ValueError(f'MultiChannelAcquisitionSim: cells {names} not all in {work}')
-        cells = fourpi_sf_cells(work) if cells is None else list(cells)
+        cells = [CellSpec.from_dict(c) for c in cells]
         self.spec = {c.name: c for c in cells}
         self.cells = [c.name for c in cells]
         self.reg = {c.name: cell_map(c, dev) for c in cells}
@@ -237,71 +242,6 @@ class MultiChannelAcquisitionSim:
         yc = torch.cat([y.unsqueeze(-1), xy13[..., 1]], -1)
         return xc, yc
 
-    def _emitters_cpu(self, n_scene, dens_np, zr, kind=None):
-        """Zero-sync emitter coordinate generator in NumPy -> single H2D transfer (x, y, z, sb) on self.dev."""
-        rng = self._cpu_rng
-        H, W = self.H, self.W
-        area = H * W * 0.128 ** 2
-        zr0, zr1 = float(zr[0]), float(zr[1])
-        kd = {'uniform': 0.1, 'filament': 0.5, 'ring': 0.75, 'pair': 0.9}.get(kind, None) if kind else None
-        ns = rng.poisson(dens_np * area * 1.6) + 1
-        kinds = rng.random(n_scene) if kd is None else np.full(n_scene, kd)
-        xs, ys, zs, sbs = [], [], [], []
-        for b in range(n_scene):
-            n = int(ns[b])
-            ku = float(kinds[b])
-            if kind == 'npc':
-                npore = int(rng.poisson(2.3 * area)) + 1
-                cx = rng.uniform(-2, W + 2, npore); cy = rng.uniform(-2, H + 2, npore)
-                cz = rng.uniform(zr0 + 0.03, zr1 - 0.03, npore)
-                k = rng.integers(0, 16, n); p = rng.integers(0, npore, n)
-                a = 2 * math.pi * (k % 8) / 8 + (k // 8) * 0.12 + 0.05 * rng.standard_normal(n)
-                r = 0.0537 / 0.128
-                x = cx[p] + r * np.cos(a); y = cy[p] + r * np.sin(a); z = cz[p] + np.where(k // 8 == 0, -0.025, 0.025)
-            elif ku < 0.35:
-                x = rng.uniform(-4, W + 4, n); y = rng.uniform(-4, H + 4, n); z = rng.uniform(zr0, zr1, n)
-            elif ku < 0.65:
-                nf = int(rng.uniform(1, 5))
-                fx, fy, fz = [], [], []
-                k = max(1, n // nf)
-                rr = 0.020 / 0.128
-                mHW = max(H, W)
-                for _ in range(nf):
-                    x0 = rng.uniform(0, W); y0 = rng.uniform(0, H); th = rng.uniform(0, math.pi)
-                    s = rng.uniform(-1.0, 1.0, k) * mHW
-                    za, zb_ = rng.uniform(zr0, zr1, 2)
-                    ang = rng.uniform(0, 2 * math.pi, k)
-                    ct, st_ = math.cos(th), math.sin(th)
-                    ca, sa = np.cos(ang), np.sin(ang)
-                    fx.append(x0 + s * ct - rr * ca * st_)
-                    fy.append(y0 + s * st_ + rr * ca * ct)
-                    fz.append(za + (zb_ - za) * (s / mHW + 1.0) * 0.5 + 0.020 * sa)
-                x, y, z = np.concatenate(fx), np.concatenate(fy), np.concatenate(fz)
-            elif ku < 0.85:
-                npore = max(1, n // 6)
-                cx = rng.uniform(0, W, npore); cy = rng.uniform(0, H, npore)
-                cz = rng.uniform(zr0 + 0.03, zr1 - 0.03, npore)
-                k = rng.integers(0, 16, n); p = rng.integers(0, npore, n)
-                a = 2 * math.pi * (k % 8) / 8 + (k // 8) * 0.12 + 0.05 * rng.standard_normal(n)
-                r = 0.0537 / 0.128
-                x = cx[p] + r * np.cos(a); y = cy[p] + r * np.sin(a); z = cz[p] + np.where(k // 8 == 0, -0.025, 0.025)
-            else:
-                m = max(1, n // 2)
-                x0 = rng.uniform(0, W, m); y0 = rng.uniform(0, H, m); z0 = rng.uniform(zr0, zr1, m)
-                d = np.exp(rng.uniform(math.log(0.3), math.log(3.0), m))
-                th = rng.uniform(0, 2 * math.pi, m)
-                dz = rng.uniform(-0.3, 0.3, m)
-                x = np.concatenate([x0, x0 + d * np.cos(th)])
-                y = np.concatenate([y0, y0 + d * np.sin(th)])
-                z = np.concatenate([z0, np.clip(z0 + dz, zr0, zr1)])
-            xs.append(x); ys.append(y); zs.append(np.clip(z, zr0, zr1))
-            sbs.append(np.full(len(x), b, dtype=np.int64))
-        xyz = np.stack([np.concatenate(xs), np.concatenate(ys), np.concatenate(zs)], 1).astype(np.float32)
-        sb_np = np.concatenate(sbs)
-        xyz_t = torch.from_numpy(xyz).to(self.dev, non_blocking=True)
-        sb_t = torch.from_numpy(sb_np).to(self.dev, non_blocking=True)
-        return xyz_t[:, 0], xyz_t[:, 1], xyz_t[:, 2], sb_t
-
     # ---- random helpers
     def u(self, n, lo=0.0, hi=1.0):
         return lo + (hi - lo) * torch.rand(n, device=self.dev, generator=self.g)
@@ -309,80 +249,28 @@ class MultiChannelAcquisitionSim:
     def lu(self, n, lo, hi):
         return torch.exp(self.u(n, math.log(lo), math.log(hi)))
 
-    def emitters(self, n_scene, dens, zr, kind=None):
-        """emitter positions per scene: list of (x, y, z) tensors (ch0 px within the scene, um)"""
-        H, W = self.H, self.W
-        area = H * W * 0.128 ** 2
-        out = []
-        for b in range(n_scene):
-            n = int(torch.poisson(torch.tensor(float(dens[b]) * area * 1.6, device=self.dev), generator=self.g).item()) + 1
-            kd = {'uniform': 0.1, 'filament': 0.5, 'ring': 0.75, 'pair': 0.9}.get(kind, None) if kind else None
-            kind_u = self.u(1).item() if kd is None else kd
-            if kind == 'npc':      # real NPC geometry: pores at 2.3 / um^2 (v5 NPC footprint), the ON emitters on random corners of them
-                npore = int(torch.poisson(torch.tensor(2.3 * area, device=self.dev), generator=self.g).item()) + 1
-                cx, cy, cz = self.u(npore, -2, W + 2), self.u(npore, -2, H + 2), self.u(npore, zr[0] + 0.03, zr[1] - 0.03)
-                k = torch.randint(0, 16, (n,), device=self.dev, generator=self.g); p = torch.randint(0, npore, (n,), device=self.dev, generator=self.g)
-                a = 2 * math.pi * (k % 8) / 8 + (k // 8) * 0.12 + 0.05 * torch.randn(n, device=self.dev, generator=self.g)
-                r = 0.0537 / 0.128
-                x = cx[p] + r * torch.cos(a); y = cy[p] + r * torch.sin(a); z = cz[p] + torch.where(k // 8 == 0, -0.025, 0.025)
-            elif kind_u < 0.35:      # uniform
-                x = self.u(n, -4, W + 4); y = self.u(n, -4, H + 4); z = self.u(n, *zr)
-            elif kind_u < 0.65:    # filaments
-                nf = int(self.u(1, 1, 5).item())
-                xs, ys, zs = [], [], []
-                for f in range(nf):
-                    k = max(1, n // nf)
-                    x0, y0 = self.u(1, 0, W).item(), self.u(1, 0, H).item(); th = self.u(1, 0, math.pi).item()
-                    s = self.u(k, -1.0, 1.0) * max(H, W)
-                    za, zb_ = self.u(2, *zr).tolist()
-                    ang = self.u(k, 0, 2 * math.pi); rr = 0.020 / 0.128
-                    xs.append(x0 + s * math.cos(th) - rr * torch.cos(ang) * math.sin(th))
-                    ys.append(y0 + s * math.sin(th) + rr * torch.cos(ang) * math.cos(th))
-                    zs.append(za + (zb_ - za) * (s / max(H, W) + 1) / 2 + 0.020 * torch.sin(ang))
-                x, y, z = torch.cat(xs), torch.cat(ys), torch.cat(zs)
-            elif kind_u < 0.85:    # NPC-like rings
-                npore = max(1, n // 6)
-                cx, cy, cz = self.u(npore, 0, W), self.u(npore, 0, H), self.u(npore, zr[0] + 0.03, zr[1] - 0.03)
-                k = torch.randint(0, 16, (n,), device=self.dev, generator=self.g); p = torch.randint(0, npore, (n,), device=self.dev, generator=self.g)
-                a = 2 * math.pi * (k % 8) / 8 + (k // 8) * 0.12 + 0.05 * torch.randn(n, device=self.dev, generator=self.g)
-                r = 0.0537 / 0.128
-                x = cx[p] + r * torch.cos(a); y = cy[p] + r * torch.sin(a); z = cz[p] + torch.where(k // 8 == 0, -0.025, 0.025)
-            else:                # close pairs
-                m = max(1, n // 2)
-                x0, y0, z0 = self.u(m, 0, W), self.u(m, 0, H), self.u(m, *zr)
-                d = self.lu(m, 0.3, 3.0); th = self.u(m, 0, 2 * math.pi)
-                dz = self.u(m, -0.3, 0.3)
-                x = torch.cat([x0, x0 + d * torch.cos(th)]); y = torch.cat([y0, y0 + d * torch.sin(th)])
-                z = torch.cat([z0, (z0 + dz).clamp(*zr)])
-            out.append((x, y, z.clamp(*zr)))
-        return out
-
-    def kinetics(self, n, p_through):
-        from simcode.simulate.common import sample_kinetics
-        return sample_kinetics(n, self.T, p_through, self.dev, self.g)
-
-    def sample(self, B=8, dens=(0.01, 2.0), zr=(-0.4, 0.4), F_med=450.0, F_rng=(60.0, 6000.0), p_through=0.5,
-               rn=1.14, offerr=0.2, kind=None, delta_deg=None, ksum=1, F_sd=0.6, bg_rng=(0.5, 2.0), det=True, phase=None,
+    def sample(self, B=8, dens=(0.01, 2.0), zr=(-0.4, 0.4), F_med=450.0, F_rng=(60.0, 6000.0), tau=DEFAULT_TAU,
+               rn=1.14, offerr=0.2, delta_deg=None, ksum=1, F_sd=0.6, bg_rng=(0.5, 2.0), det=True, phase=None,
                delta_rng=None, bg_angle_lr=None, bg_angle_scale=(-0.5, 1.5), bright_jit=0.0, rn_map_prob=0.85):
         """vectorised over scenes: one LUT evaluation per (PSF variant, channel, angle), one scatter per (channel, frame).
         bg_rng: range of the log-uniform factor on the cell's background levels; det=False: no detector input;
+        tau: mean exponential on-time in frames (scalar or (lo, hi) log-uniform range, default (2, 80), shared with TIRF via SampleSim);
         delta_rng (deg): uniform range of the per-scene 4Pi phase offset of angle 1 (default U(-16, -8); delta_deg fixes it);
         bg_angle_lr (4 values, 2026-11-27): photoselected background, log(angle-1 / angle-0 level) per channel, scaled per scene by
         U(bg_angle_scale) and split symmetrically (angle 0: exp(-a lr / 2), angle 1: exp(+a lr / 2)); None: the same level for both angles;
         phase = dict(phi_off (rad), cxy (4)): the same 4Pi phase field in every scene (simulated movies; drawn otherwise)"""
         dev, H, W, P, NC, T_ = self.dev, self.H, self.W, self.P, self.C, self.T
         h = P // 2; pad = h + 2
-        # Draw per-scene cell index, density, and emitter coordinates on CPU -> ZERO CUDA->CPU syncs!
-        dsc_np = np.exp(self._cpu_rng.uniform(math.log(dens[0]), math.log(dens[1]), B)).astype(np.float32)
         ci_np = self._cpu_rng.integers(0, len(self.cells), B, dtype=np.int64)
-        dsc = torch.from_numpy(dsc_np).to(dev, non_blocking=True)
         ci = torch.from_numpy(ci_np).to(dev, non_blocking=True)
         cell = [self.cells[int(c)] for c in ci_np]
         lo_x, hi_x = self._xlim_lo[ci], self._xlim_hi[ci]
         ox = (lo_x + (hi_x - lo_x) * torch.rand(B, device=dev, generator=self.g)).floor()
         lo_y, hi_y = self._ylim_lo[ci], self._ylim_hi[ci]
         oy = (lo_y + (hi_y - lo_y) * torch.rand(B, device=dev, generator=self.g)).floor()
-        x, y, z, sb = self._emitters_cpu(B, dsc_np, zr, kind)
+        bl = self._sample.sample_blinking(B, dens, tau=tau, T=T_, dens_unit='um', min_per_fov=1)
+        sb, q, dsc = bl['fov'], bl['onf'], bl['dens_px'] / (self._sample.px_um ** 2)
+        x, y, z = self._sample.sample_positions_3d(len(sb), zr)
         n = len(x)
         # per-scene parameters
         k0 = self._k0_cells[ci] * (1 + self.u(B * 2, -0.003, 0.003)).reshape(B, 2, 1)
@@ -413,8 +301,7 @@ class MultiChannelAcquisitionSim:
             Pt = 1 + mdep[sb, None] * torch.cos(kk[..., 0] * X[:, None] + kk[..., 1] * Y[:, None] - psi[sb][:, ang, st])
         else:
             Pt = torch.ones(n, T_, device=dev)                                                 # plain 4Pi (no SIM)
-        q = self.kinetics(n, p_through)
-        Fr = (F_med * torch.exp(F_sd * torch.randn(n, device=dev, generator=self.g))).clamp(*F_rng)
+        Fr = self._sample.sample_brightness(sb, F_med, F_sd, F_rng=F_rng)
         Nt = Fr[:, None] * q * Pt
         c4 = cxy[sb]
         Phi = phi_off[sb] + math.radians(self.phase_field_deg) * (c4[:, 0] * x / W + c4[:, 1] * y / H + c4[:, 2] * (x / W) * (y / H))
@@ -525,7 +412,8 @@ class MultiChannelAcquisitionSim:
                 + offerr * torch.randn(B, 1, NC, H, W, device=dev, generator=self.g)
         det_in = self.register_sum(obs, origin, ox, oy, cell) if det else None
         inside = (x >= 0) & (x < W) & (y >= 0) & (y < H)
-        G = dict(b=sb[inside], x=x[inside], y=y[inside], z=z[inside], Nt=Nt[inside], q=q[inside], Phi=Phi[inside], T=T[inside],
+        G = dict(b=sb[inside], x=x[inside], y=y[inside], z=z[inside], Nt=Nt[inside], q=q[inside],
+                 t0=bl['t0'][inside], t1=bl['t1'][inside], Phi=Phi[inside], T=T[inside],
                  C=C[inside], lx=lx[inside], ly=ly[inside], delta=delta[sb[inside]], psi=psi[sb[inside]], k=k0[sb[inside]],
                  m=mdep[sb[inside]], X=X[inside], Y=Y[inside], F=Fr[inside], g_own=g_own[inside])
         if bright_jit > 0:

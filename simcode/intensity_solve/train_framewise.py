@@ -183,7 +183,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 v['cbd'] = cbd
             out.append(v)
         if self.iso_batch:
-            sim = S.live.gen.all_rs()[0].sim
+            sim = S.gen.all_rs()[0].sim
             self.iso_val = []
             # Multiples of four keep the log bins balanced, even in the final batch.
             chunk = max(1, int(cfg['val_batch']) // 4)
@@ -199,7 +199,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
         for s_idx, sc in enumerate(S.training_scenes(steps - start_step, start=start_step), start=start_step):
             v = prepare(cfg, S, self.A, sc, cfg['p_min_train'], self.cal)
             if self.iso_batch:
-                sim = S.live.gen.all_rs()[0].sim
+                sim = S.gen.all_rs()[0].sim
                 v['iso'] = ISO.prepare(sim, v['frames'].shape[-1], self.A, self.cal, cfg,
                                        seed + 0x71a1 + s_idx * 0x9e3779b1, self.iso_batch)
             v['step'] = s_idx

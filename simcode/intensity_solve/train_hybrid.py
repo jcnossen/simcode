@@ -45,7 +45,7 @@ DEFAULTS = dict(seed=20261208, batch=11, val_batch=16, val_batches=12, size=64, 
 def make_sim(cfg, seed, batch):
     from simcode.detector.sim import SimWindow
     S = SimWindow(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'], label_min=cfg['label_min'], photon_label=cfg['photon_label'])
-    for rs in S.live.gen.all_rs():
+    for rs in S.gen.all_rs():
         rs.record_psf = True; rs.record_em = True
     return S
 

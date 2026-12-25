@@ -224,13 +224,13 @@ class FourPiSetup(Setup):
 
 # training recipe of the plain-4Pi networks (scene simulator MultiChannelAcquisitionSim with patterns=False; trainers
 # analysis/fourpi/train_det4pi.py / train_head4pi_w.py --acq <config>): emitters log-normal F_med (sd log F_sd, clipped
-# to F_rng) e per full frame, on-through with p_through else starting / ending inside the frame; density log-uniform
+# to F_rng) e per full frame, stationary exponential on-times (mean tau frames); density log-uniform
 # dens / um^2 / frame (uniform, filaments, NPC-like rings, close pairs); z uniform in zr (um) with the PSF tables over
 # zlut and the networks' prior range +-zmax; background bg (e/px per channel) x log-uniform bg_rng, structured;
 # read noise camera.readnoise_e, offset error offerr (e); registration error per scene (shift / linear, px); PSF bank
 # of n_psf variants of the fitted state (simulate/multichannel.perturbed_states)
 TRAIN_DEFAULTS = dict(bg=None, dens=[0.005, 0.5], zr=[-0.9, 0.6], zlut=[-1.0, 1.0], zmax=1.0, F_med=2500.0, F_sd=0.75,
-                      F_rng=[150.0, 30000.0], p_through=0.5, offerr=0.2, bg_rng=[0.4, 2.0], reg_shift_sd=0.08, reg_lin_sd=0.05,
+                      F_rng=[150.0, 30000.0], tau=[2.0, 80.0], offerr=0.2, bg_rng=[0.4, 2.0], reg_shift_sd=0.08, reg_lin_sd=0.05,
                       n_psf=6, det_steps=30000, det_init='pretrain_detector_pass1.pt', emitter_steps=25000, emitter_scenes=48, emitter_size=64)
 
 
@@ -257,8 +257,9 @@ class FourPiPlainSetup(FourPiSetup):
         t = c['fourpi_train']
         init = dict(cells=[self.cell_spec(c)], patterns=False, T=c['fourpi']['window'], zlut=tuple(t['zlut']),
                     reg_shift_sd=t['reg_shift_sd'], reg_lin_sd=t['reg_lin_sd'], n_psf=t['n_psf'])
+        tau_v = tuple(t['tau']) if isinstance(t['tau'], (list, tuple)) else t['tau']
         smp = dict(dens=tuple(t['dens']), zr=tuple(t['zr']), F_med=t['F_med'], F_sd=t['F_sd'], F_rng=tuple(t['F_rng']),
-                   p_through=t['p_through'], rn=c['camera']['readnoise_e'], offerr=t['offerr'], bg_rng=tuple(t['bg_rng']))
+                   tau=tau_v, rn=c['camera']['readnoise_e'], offerr=t['offerr'], bg_rng=tuple(t['bg_rng']))
         return init, smp
 
     def validate(self, c):

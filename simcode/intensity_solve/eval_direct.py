@@ -454,13 +454,13 @@ def sim_ang_sd(S, sc):
     w = sc.get('wide') or {}
     if torch.is_tensor(w.get('ang_sd')):
         return w['ang_sd'].float().cpu()
-    rs = next(iter(S.live.gen.all_rs()))
+    rs = next(iter(S.gen.all_rs()))
     return torch.full((sc['frames'].shape[0],), float(rs.p['ang_sd']))
 
 
 def sim_step_frame_sd(S):
     """(step_sd, frame_sd) of the simulator (identical in every preset / AcquisitionSim of the source)"""
-    v = {(float(rs.p['step_sd']), float(rs.p['frame_sd'])) for rs in S.live.gen.all_rs()}
+    v = {(float(rs.p['step_sd']), float(rs.p['frame_sd'])) for rs in S.gen.all_rs()}
     if len(v) != 1:
         raise ValueError(f'step_sd / frame_sd differ between the presets: {v}')
     return v.pop()
@@ -606,7 +606,7 @@ def main(argv=None):
     solve_cfg = dict(cov=a.solve_cov, prior_sig=a.solve_prior_sig, iters=a.solve_iters, cmult=a.solve_cmult) if solve else None
     S = TD.make_sim(cfg, a.seed, a.batch)
     if not fourpi:
-        for rs in S.live.gen.all_rs():
+        for rs in S.gen.all_rs():
             rs.record_psf = True
             rs.record_em = True          # hybrid_int truth maps (no extra random draws)
     ref, per, ng = {}, {n: {} for n, _ in models}, 0

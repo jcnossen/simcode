@@ -174,15 +174,49 @@ def test_refit_lutpsf_xy_limit_and_support():
         assert m.xy_lim <= lut.L[15].xy_limit
 
 
-def test_sample_kinetics_arbitrary_T():
-    from simcode.simulate.common import sample_kinetics
+def test_sample_sim_exponential_blinking_and_geometries():
+    from simcode.simulate.sample import SampleSim, frame_on_fractions
 
     g = torch.Generator().manual_seed(7)
-    q = sample_kinetics(64, 30, 0.5, device='cpu', generator=g)
-    assert q.shape == (64, 30)
-    assert (q >= 0.0).all() and (q <= 1.0).all()
-    # On-through emitters must be 1.0 across all 30 frames (including frames >= 20)
-    assert (q.sum(1) == 30.0).any()
+    s = SampleSim(H=64, W=64, T=6, margin=4, px_um=0.128, dev='cpu', generator=g)
+
+    # 1. Exact stationarity & theoretical on-through fraction for stationary Exp(tau) over T=6
+    tau = 10.0
+    dens_px = 0.01
+    nb = 400
+    bl = s.sample_blinking(nb, dens=dens_px, tau=tau, T=6, margin=4, dens_unit='px')
+    q = bl['onf']
+    assert q.shape[1] == 6 and (q >= 0.0).all() and (q <= 1.0).all()
+    assert (q.sum(1) > 0).all()
+    area = (64 + 8) * (64 + 8)
+    expected_per_frame = dens_px * area
+    per_frame_mean = q.sum(0) / nb
+    assert torch.allclose(per_frame_mean, torch.full((6,), expected_per_frame), rtol=0.05), (
+        f'non-stationary mean per frame: {per_frame_mean.tolist()} vs {expected_per_frame}'
+    )
+    emp_through = (q.sum(1) >= 6.0 - 1e-6).float().mean().item()
+    theo_through = math.exp(-6.0 / tau) / (1.0 + 6.0 / tau)
+    assert abs(emp_through - theo_through) < 0.015, f'through {emp_through:.4f} vs {theo_through:.4f}'
+
+    # 2. Fixed-n conditional blinking matches the same exact on-through fraction & supports arbitrary T=30
+    _, _, q_fix = s.sample_blinking_fixed_n(20000, tau=tau, T=6)
+    emp_fix = (q_fix.sum(1) >= 6.0 - 1e-6).float().mean().item()
+    assert abs(emp_fix - theo_through) < 0.015, f'fixed-n through {emp_fix:.4f} vs {theo_through:.4f}'
+    _, _, q30 = s.sample_blinking_fixed_n(128, tau=40.0, T=30)
+    assert q30.shape == (128, 30) and (q30 >= 0.0).all() and (q30 <= 1.0).all() and (q30.sum(1) == 30.0).any()
+
+    # 3. Purely uniform 2D/3D positions and brightness (no structure priors)
+    bl_um = s.sample_blinking(8, dens=(0.05, 0.5), tau=(15.0, 80.0), T=6, dens_unit='um', min_per_fov=2)
+    N = len(bl_um['fov'])
+    x2, y2 = s.sample_positions_2d(N, margin=4)
+    assert x2.shape == (N,) and y2.shape == (N,)
+    assert (x2 >= -4.0).all() and (x2 <= 68.0).all() and (y2 >= -4.0).all() and (y2 <= 68.0).all()
+    x3, y3, z3 = s.sample_positions_3d(N, (-0.5, 0.5), margin=4)
+    assert x3.shape == (N,) and y3.shape == (N,) and z3.shape == (N,)
+    assert (z3 >= -0.5).all() and (z3 <= 0.5).all()
+    assert frame_on_fractions(bl_um['t0'], bl_um['t1'], 6).shape == (N, 6)
+    br = s.sample_brightness(bl_um['fov'], 450.0, 0.5, F_rng=(60.0, 6000.0))
+    assert (br >= 60.0).all() and (br <= 6000.0).all()
 
 
 def test_fourpi_all_three_wls_free_unets_parity_and_backward():
