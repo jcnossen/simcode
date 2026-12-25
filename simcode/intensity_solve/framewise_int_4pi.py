@@ -275,7 +275,8 @@ def prepare_4pi(S, A, sc, p_min, K=17, calibration=None):
     img = sc['img'].float()                                                               # [B, T, C, H, W] native
     B, T, C, H, W = img.shape
     dev = img.device
-    r, Sf = DI.detector_rows(A, frames_det, p_min, calibration, return_feats=True)
+    rn2_det = S.window_rn2(sc) if getattr(A, 'use_rn', False) else None
+    r, Sf = DI.detector_rows(A, frames_det, p_min, calibration, return_feats=True, rn2=rn2_det)
     grids = S.native_grids(sc)                                                            # [B, C, H, W, 2]
     ie, ig = match_rows(r, lab)
     ie = torch.as_tensor(ie, device=dev, dtype=torch.long)

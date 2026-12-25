@@ -63,6 +63,13 @@ class SimWindow:
             return scene['frames'][:, start:start + self.T].float()
         return scene['frames'][:, self.mid * self.T + start:(self.mid + 1) * self.T + start].float()
 
+    def window_rn2(self, scene):
+        """Per-pixel read-noise variance map [B, H, W] (float32, e^2) of a simulated scene."""
+        f = self.window_frames(scene)
+        if scene.get('rn') is not None:
+            return scene['rn'][:, 0].float() ** 2
+        return torch.zeros(f.shape[0], f.shape[-2], f.shape[-1], device=f.device, dtype=torch.float32)
+
     def seeded_scene(self, n, seed):
         """One simulator call of n scenes on its own seeded CPU / CUDA stream (the caller's RNG state is restored)."""
         with torch.random.fork_rng():
@@ -186,10 +193,11 @@ class SimWindow:
         h = self.halo
         return tensor[..., h:-h, h:-h] if h else tensor
 
-    def make(self, scene):
-        """-> (frames [B, T, H, W], targets (x, y, z, bg, N))"""
+    def make(self, scene, return_rn=False):
+        """-> (frames [B, T, H, W] or (frames, rn2 [B, H, W]), targets (x, y, z, bg, N))"""
         lab = self.labels(scene)
         frames = self.window_frames(scene)
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
-        return frames, build_targets(act, xyz, p['bg'], p['N'])
+        inp = (frames, self.window_rn2(scene)) if return_rn else frames
+        return inp, build_targets(act, xyz, p['bg'], p['N'])

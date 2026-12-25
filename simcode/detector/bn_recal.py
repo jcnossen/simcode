@@ -68,17 +68,19 @@ def sha256(path):
     return h.hexdigest()
 
 
-def calib_batches(S, n_scenes, seed, mix, dev, presets):
-    """frames of n_scenes fresh scene batches (fixed seed), `mix` scene batches per forward batch"""
-    buf = []
+def calib_batches(S, n_scenes, seed, mix, dev, presets, use_rn=False):
+    """frames (or (frames, rn2)) of n_scenes fresh scene batches (fixed seed), `mix` scene batches per forward batch"""
+    buf_f, buf_r = [], []
     for sc in S.scenes(n_scenes, seed=seed):
         presets[str(sc.get('preset', '?'))] = presets.get(str(sc.get('preset', '?')), 0) + 1
-        f = S.window_frames(sc).to(dev)
-        buf.append(f)
-        if len(buf) == mix:
-            yield torch.cat(buf); buf = []
-    if buf:
-        yield torch.cat(buf)
+        buf_f.append(S.window_frames(sc).to(dev))
+        if use_rn:
+            buf_r.append(S.window_rn2(sc).to(dev))
+        if len(buf_f) == mix:
+            yield (torch.cat(buf_f), torch.cat(buf_r)) if use_rn else torch.cat(buf_f)
+            buf_f, buf_r = [], []
+    if buf_f:
+        yield (torch.cat(buf_f), torch.cat(buf_r)) if use_rn else torch.cat(buf_f)
 
 
 def main(argv=None):
@@ -111,11 +113,11 @@ def main(argv=None):
     net = DetectorNet(**meta['model']).to(dev)
     net.load_state_dict(torch.load(src, map_location=dev))
     ref = copy.deepcopy(net.state_dict())
-    from .sim4pi import scene_source
-    S = scene_source(cfg['live'], a.seed, cfg.get('batch', 16), size=cfg.get('size', 40), halo=cfg.get('halo', 0), label_min=cfg.get('label_min'),
-             photon_label=cfg.get('photon_label', 'model'))
+    from .train import make_sim
+    S = make_sim(dict(cfg, size=cfg.get('size', 40), halo=cfg.get('halo', 0), label_min=cfg.get('label_min'),
+                      photon_label=cfg.get('photon_label', 'model')), a.seed, cfg.get('batch', 16))
     presets = {}
-    net, nf = recalibrate(net, calib_batches(S, a.n_scenes, a.seed, a.mix, dev, presets))
+    net, nf = recalibrate(net, calib_batches(S, a.n_scenes, a.seed, a.mix, dev, presets, use_rn=bool(getattr(net, 'use_rn', False))))
     sd = net.state_dict()
     bufs = {n for n, _ in net.named_buffers()}
     for k, v in ref.items():

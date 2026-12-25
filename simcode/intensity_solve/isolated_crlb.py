@@ -103,7 +103,9 @@ def prepare(sim, size, detector, calibration, cfg, seed, n, validation=False):
     photons = lo * (hi / lo)**u
     frames, xy, pt, var = simulate(sim, size, photons, cfg, gen)
     threshold = cfg['p_val'] if validation else cfg['p_min_train']
-    rows, feats = DI.detector_rows(detector, frames, threshold, calibration, return_feats=True)
+    rn2 = frames.new_zeros(n, size, size)
+    rows, feats = DI.detector_rows(detector, frames, threshold, calibration, return_feats=True,
+                                   rn2=rn2 if getattr(detector, 'use_rn', False) else None)
     b = rows['b'].long()
     pos = torch.stack([rows['x'], rows['y']], 1).float()
     ctr = pos.round().long()

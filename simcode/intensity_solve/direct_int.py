@@ -351,20 +351,17 @@ def centre_values(field, b, ctr):
     return field[b[:, None, None], torch.arange(T, device=field.device)[None, :, None], ch[None, None, :], cy[:, None, :], cx[:, None, :]]
 
 
-def detector_rows(A, frames, p_min, calibration=None, return_feats=False):
+def detector_rows(A, frames, p_min, calibration=None, return_feats=False, rn2=None):
     """frozen DetectorNet (bf16 autocast on CUDA, as train_emitter.prepare_scene) -> calibrated detection rows at p >= p_min.
-    return_feats: also the detector's shared per-frame U-Net features [B, T, C_s, H, W] (bf16 on CUDA, detached) of the same pass
-    (A.forward = to_global_coords(apply_output_scaling(head(unet_combiner(unet_shared(per-frame input))))), identical output)."""
+    return_feats: also the detector's shared per-frame U-Net features [B, T, C_s, H, W] (bf16 on CUDA, detached) of the same pass."""
     from .templates import calibrated_rows
     with torch.no_grad():
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=frames.is_cuda):
             if return_feats:
-                B, T, H, W = frames.shape
-                sf = A.unet_shared(A.prepare_input(frames).reshape(B*T, 1, H, W))
-                out = A.to_global_coords(A.apply_output_scaling(A.head(A.unet_combiner(sf.reshape(B, -1, H, W)))))
-                feats = sf.reshape(B, T, -1, H, W).detach()
+                out, feats = A.forward_with_features(frames, rn2)
+                feats = feats.detach()
             else:
-                out = A(frames)
+                out = A(frames, rn2)
         out = out.float()
     r = calibrated_rows(out, A, p_min, calibration)
     return (r, feats) if return_feats else r
@@ -383,7 +380,8 @@ def prepare_tirf(S, A, sc, p_min, P=17, calibration=None, keep_all=False):
     from .templates import match_rows
     lab = S.labels(sc)
     frames = S.window_frames(sc)
-    r = detector_rows(A, frames, p_min, calibration)
+    rn2_det = S.window_rn2(sc) if getattr(A, 'use_rn', False) else None
+    r = detector_rows(A, frames, p_min, calibration, rn2=rn2_det)
     ie, ig = match_rows(r, lab)
     dev = frames.device
     ie = torch.as_tensor(ie, device=dev, dtype=torch.long); ig = torch.as_tensor(ig, device=dev, dtype=torch.long)

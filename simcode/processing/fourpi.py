@@ -206,17 +206,29 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
         nW = E.shape[0] // T
         if nW == 0:
             return None
+        rn2_det_base = None
+        if getattr(A, 'use_rn', False):
+            v4 = (J.vread_map if getattr(J, 'vread_map', None) is not None
+                  else torch.full((C, H, W), float(J.vread), device=d, dtype=torch.float32)).to(device=d, dtype=torch.float32)
+            w_ch = torch.as_tensor(fr.weights, device=d, dtype=torch.float32).view(1, C, 1, 1)
+            if stacked:
+                rn2_det_base = fr.registered_stack(v4[None] * w_ch)[0]                         # [C, H, W] (var scaled by w^2)
+            else:
+                rn2_det_base = fr.registered_sum(v4[None] * w_ch)[0]                           # [H, W]
         En = E[:nW * T].reshape(nW, T, C, H, W)
         for s0 in range(0, nW, jb):
             Eb = En[s0:s0 + jb]; nb = len(Eb)
             X = Eb.reshape(nb * T, C, H, W)
             Rf = fr.registered_stack(X).reshape(nb, T * C, H, W) if stacked else fr.registered_sum(X).reshape(nb, T, H, W)
+            rn2_det = None
+            if rn2_det_base is not None:
+                rn2_det = (rn2_det_base[None, None].expand(nb, T, C, H, W).reshape(nb, T * C, H, W)
+                           if stacked else rn2_det_base)
             if is_fw4:
-                sf = A.unet_shared(A.prepare_input(Rf).reshape(nb * T, 1, H, W))
-                out = A.to_global_coords(A.apply_output_scaling(A.head(A.unet_combiner(sf.reshape(nb, -1, H, W)))))
-                Sf = sf.reshape(nb, T, -1, H, W).detach()
+                out, Sf = A.forward_with_features(Rf, rn2_det)
+                Sf = Sf.detach()
             else:
-                out = A(Rf)
+                out = A(Rf, rn2_det)
                 Sf = None
             r = PI.calibrated_rows(out, A, p_nb, calib)
             if not len(r['p']):

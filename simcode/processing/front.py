@@ -102,14 +102,13 @@ class WidefieldFront:
                     from simcode.intensity_solve import templates as PI
                     self.tmpl = PI.PSFTemplate(psf_path, P=self.int_net.P, device=dev)
 
-    def _detector_forward(self, frames):
+    def _detector_forward(self, frames, rn2=None):
         """Run DetectorNet; for framewise_int also return shared per-frame U-Net features [B, T, C_s, H, W] from the same pass."""
+        rn2_arg = rn2 if getattr(self.net, 'use_rn', False) else None
         if self.cfg['mode'] == 'framewise_int':
-            B, T, H, W = frames.shape
-            sf = self.net.unet_shared(self.net.prepare_input(frames).reshape(B * T, 1, H, W))
-            out = self.net.to_global_coords(self.net.apply_output_scaling(self.net.head(self.net.unet_combiner(sf.reshape(B, -1, H, W)))))
-            return out, sf.reshape(B, T, -1, H, W).detach()
-        return self.net(frames), None
+            out, sf = self.net.forward_with_features(frames, rn2_arg)
+            return out, sf.detach()
+        return self.net(frames, rn2_arg), None
 
     def _solve_intensities(self, frames, bgA, p_map, d, d_raw, rn2, S_feats=None):
         n = len(d['b']); dev = frames.device; T = frames.shape[1]
@@ -174,7 +173,7 @@ class WidefieldFront:
         S_feats = (ctx.get('S_feats') if ctx.get('S_feats') is not None else ctx.pop('_S_feats', None)) if isinstance(ctx, dict) else None
         mode = self.cfg['mode']
         if bgA is None or (mode == 'intensity_unet' and p_map is None) or (mode == 'framewise_int' and S_feats is None):
-            out, sf = self._detector_forward(frames)
+            out, sf = self._detector_forward(frames, ctx['rn2'] if isinstance(ctx, dict) else None)
             if bgA is None:
                 bgA = self._extract_bgA(out, frames)
             if p_map is None:
@@ -225,7 +224,7 @@ class WidefieldFront:
         for bi in range(0, len(starts), batch):
             st = starts[bi:bi + batch]
             x = torch.stack([frames[s0:s0 + T] for s0 in st])
-            out, S_feats = self._detector_forward(x)
+            out, S_feats = self._detector_forward(x, rn2_t)
             batch_ctx = dict(ctx, bgA=self._extract_bgA(out, x), p_map=out[:, 0, 0], S_feats=S_feats)
             d = self.infer.window_rows(out, DET_CAND_PMIN, self.rule, self.rule_kw, model=self.net)
             d_raw = d

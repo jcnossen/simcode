@@ -76,6 +76,26 @@ class Sim4Pi:
         """Return the window input planes [B, n_planes, H, W] (float32)."""
         return scene['frames'].float()
 
+    def window_rn2(self, scene):
+        """Registered read-noise variance map matching window_frames: [B, H, W] ('sum') or [B, T*C, H, W] ('stacked')."""
+        if 'rn2_det' in scene:
+            return scene['rn2_det']
+        img = scene['img']
+        B, T_, C_, H, Wd = img.shape
+        dev = img.device
+        if scene.get('rn2') is not None:
+            rn2_4ch = scene['rn2'].to(device=dev, dtype=torch.float32)
+        else:
+            rn2_val = float(self.smp.get('rn', 1.14)) ** 2 + float(self.smp.get('offerr', 0.2)) ** 2
+            rn2_4ch = torch.full((B, C_, H, Wd), rn2_val, device=dev, dtype=torch.float32)
+        reg = self.register_stack(rn2_4ch[:, None], scene)[:, 0]
+        if self.input == 'sum':
+            out = reg.sum(1)
+        else:
+            out = reg[:, None].expand(B, T_, C_, H, Wd).reshape(B, T_ * C_, H, Wd)
+        scene['rn2_det'] = out
+        return out
+
     # ------------------------------------------------------------------ scenes
     def _reseed(self, s):
         s_i = int(s) % (1 << 63)
@@ -172,7 +192,12 @@ class Sim4Pi:
             bgr = scene['bg'].reshape(scene['bg'].shape[0], self.T, -1, side, side).sum(2)      # registered sum per frame [B, T, H, W]
             out['bg'] = bgr.sum(1)[fov, yi, xi]
             out['bgi'] = bgr[fov, :, yi, xi]
-        out['rn2'] = torch.full_like(out['N'], 4*(self.smp.get('rn', 1.14)**2 + self.smp.get('offerr', 0.2)**2))
+        if scene.get('rn2') is not None:
+            rdet = self.window_rn2(scene)
+            rsum = rdet if self.input == 'sum' else rdet.reshape(rdet.shape[0], self.T, -1, side, side)[:, 0].sum(1)
+            out['rn2'] = rsum[fov, yi, xi]
+        else:
+            out['rn2'] = torch.full_like(out['N'], 4*(self.smp.get('rn', 1.14)**2 + self.smp.get('offerr', 0.2)**2))
         if self.photon_label == 'detected':
             out['N_model'] = g['Nt'][keep].sum(1)
         return out
@@ -190,12 +215,13 @@ class Sim4Pi:
             a = a.repeat_interleave(4)
         return a[None].expand(B, -1).long()
 
-    def make(self, scene):
+    def make(self, scene, return_rn=False):
         lab = self.labels(scene)
         frames = scene['frames'].float()
         act, p = self.pad(lab, len(frames))
         xyz = torch.stack([p['x'], p['y'], p['z']], -1)
-        return frames, build_targets(act, xyz, p['bg'], p['N'])
+        inp = (frames, self.window_rn2(scene)) if return_rn else frames
+        return inp, build_targets(act, xyz, p['bg'], p['N'])
 
     # ------------------------------------------------------------------ joint-solve helpers
     def native_centres(self, scene, b, cx, cy):

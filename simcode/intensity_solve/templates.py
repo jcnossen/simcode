@@ -17,11 +17,11 @@ RENDER = 41      # the simulator's PSF render support ('detected' labels: psf_su
 
 # ------------------------------------------------------------------------------------------------ A's maps
 @torch.no_grad()
-def a_maps(A, frames):
+def a_maps(A, frames, rn2=None):
     """frozen DetectorNet A on frames [B, T, H, W] -> (out [B, 1, 11, H, W] = A(frames) exactly, head [B, 11, H, W] (activated, unit scale),
     feat [B, F, H, W] (combiner output = the input of A's head)). A must be in eval mode."""
     b, f, h, w = frames.shape
-    x = A.prepare_input(frames).reshape(b*f, 1, h, w)
+    x = A.prepare_input(frames, rn2).reshape(b*f, getattr(A, 'in_ch', 1), h, w)
     shf = A.unet_shared(x)
     feat = A.unet_combiner(shf.reshape(b, -1, h, w))
     raw = A.head(feat)

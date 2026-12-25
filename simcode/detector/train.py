@@ -72,12 +72,20 @@ def run_tag(out):
 
 def make_sim(cfg, seed, batch):
     """Scene source for SIM / 4Pi modes (SimWindow or Sim4Pi)."""
+    from .sim4pi import is_fourpi, load_args, Sim4Pi
+    if is_fourpi(cfg['live']) and cfg.get('rn_maps'):
+        a = json.loads(json.dumps(load_args(cfg['live'])))
+        a.setdefault('sim', {})['rn_maps'] = list(cfg['rn_maps']) if isinstance(cfg['rn_maps'], (list, tuple)) else [cfg['rn_maps']]
+        if 'rn_map_prob' in cfg:
+            a.setdefault('sample', {})['rn_map_prob'] = float(cfg['rn_map_prob'])
+        return Sim4Pi(a, seed, batch, size=cfg['size'], halo=cfg['halo'],
+                      label_min=cfg['label_min'], photon_label=cfg['photon_label'])
     return scene_source(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'],
                         label_min=cfg['label_min'], photon_label=cfg['photon_label'])
 
 
 def prefetch_source(cfg, seed, batch, steps, start=0):
-    """Prefetch worker generator yielding (frames, targets) for SIM/4Pi or plain SMLM."""
+    """Prefetch worker generator yielding (frames_or_pair, targets) for SIM/4Pi or plain SMLM."""
     if cfg.get('scene') == 'plain':
         from simcode.simulate.live import Live, packet
         live = Live(cfg['live'], seed, batch, size=cfg['size'], halo=cfg['halo'])
@@ -85,9 +93,10 @@ def prefetch_source(cfg, seed, batch, steps, start=0):
         for q in live.packets(len(steps), seed=seed + 1000 * start):
             yield packet_to_batch(packet(q, cfg['label_min']), cfg['label_min'], 'cuda')
     else:
+        use_rn = bool(cfg.get('model', {}).get('use_rn', False))
         S = make_sim(cfg, seed, batch)
         for sc in prefetch.step_scenes(S, steps, mix=cfg['mix_presets']):
-            yield S.make(sc)
+            yield S.make(sc, return_rn=use_rn)
 
 
 def build(cfg, dev='cuda'):
@@ -143,8 +152,9 @@ def main(argv=None):
             cfg['model'] = dict(cfg['model'], window=getattr(S, 'n_planes', S.T))
         if ctx.main:
             Sv = make_sim(cfg, cfg['seed'] + 7, cfg['batch'])
+            use_rn = bool(cfg.get('model', {}).get('use_rn', False))
             vsc = list(Sv.scenes(cfg['val_batches'], seed=Sv.seed))
-            vb = [Sv.make(sc) for sc in vsc]
+            vb = [Sv.make(sc, return_rn=use_rn) for sc in vsc]
             vl = [Sv.labels(sc) for sc in vsc]
             del vsc
 
@@ -210,9 +220,10 @@ def main(argv=None):
              for step, q in enumerate(live.packets(cfg['steps'] - start, seed=seed + 1000 * start), start)),
             sequential=True)
     else:
+        use_rn = bool(cfg.get('model', {}).get('use_rn', False))
         stream = prefetch.Stream(
             cfg, functools.partial(prefetch_source, cfg, seed, ctx.batch(cfg)), start, cfg['steps'],
-            ((step, S.make(sc)) for step, sc in
+            ((step, S.make(sc, return_rn=use_rn)) for step, sc in
              enumerate(S.training_scenes(cfg['steps'] - start, start, mix=cfg['mix_presets']), start)))
 
     if ctx.main:

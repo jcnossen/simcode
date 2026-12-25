@@ -36,7 +36,7 @@ class DetectorNet(nn.Module):
     def __init__(self, window=3, max_intensity=20000., max_bg=100., xyz_scale=(1., 1., 1.), enable3D=True,
                  unet_shared_features=(48, 96), unet_combiner_features=(48, 96, 192), unet_combiner_output_features=256,
                  output_head_features=32, unet_batch_norm=True, input_scale=0.01, input_offset=3., unet_act=None, bg_frames=1, bg_init=2.,
-                 cov=None, grid_scale=1):
+                 cov=None, grid_scale=1, use_rn=False):
         super().__init__()
         if cov is not None:
             raise ValueError(f"DetectorNet cov {cov!r}: only None is supported")
@@ -60,9 +60,11 @@ class DetectorNet(nn.Module):
         self.eps_features = 1 + n + np.arange(n)
         self.sigmoid_features = [0, *(1 + n + np.arange(n))]
         self.tanh_features = np.arange(1, n + 1)
+        self.use_rn = bool(use_rn)
+        self.in_ch = 2 if self.use_rn else 1
         act = unet_act if unet_act is not None else nn.ELU()
         unet_shared_features, unet_combiner_features = list(unet_shared_features), list(unet_combiner_features)
-        self.unet_shared = UNet(1, unet_shared_features, unet_shared_features[0], act, batch_norm=unet_batch_norm)
+        self.unet_shared = UNet(self.in_ch, unet_shared_features, unet_shared_features[0], act, batch_norm=unet_batch_norm)
         self.unet_combiner = UNet(unet_shared_features[0]*window, unet_combiner_features, unet_combiner_output_features, act,
                                   batch_norm=unet_batch_norm)
         self.upsample = (
@@ -85,8 +87,27 @@ class DetectorNet(nn.Module):
             if m.bias is not None:
                 nn.init.zeros_(m.bias)
 
-    def prepare_input(self, images):
-        return ((images.float() - self.input_offset)*self.input_scale)[:, :, None]
+    def prepare_input(self, images, rn2=None):
+        x = ((images.float() - self.input_offset)*self.input_scale)[:, :, None]
+        if not self.use_rn:
+            return x
+        if rn2 is None:
+            raise ValueError('DetectorNet(use_rn=True) requires per-pixel read-noise variance map rn2')
+        B, T, H, W = images.shape
+        r = rn2.to(device=images.device, dtype=torch.float32)
+        if r.ndim == 2:
+            r = r[None, None].expand(B, T, H, W)
+        elif r.ndim == 3:
+            r = r[:, None].expand(B, T, H, W)
+        elif r.ndim == 4:
+            if r.shape[1] == 1 and T > 1:
+                r = r.expand(B, T, H, W)
+            elif r.shape[1] != T:
+                raise ValueError(f'DetectorNet rn2 shape {tuple(rn2.shape)} incompatible with images {tuple(images.shape)}')
+        else:
+            raise ValueError(f'DetectorNet rn2 must be 2D/3D/4D, got shape {tuple(rn2.shape)}')
+        r = (torch.log1p(r.clamp(min=0.0)) * (1.0 / 3.0))[:, :, None].to(x.dtype)
+        return torch.cat([x, r], dim=2)
 
     base_modules = ('unet_shared', 'unet_combiner', 'output_heads_layer_main')      # the base (stage-1) modules of every V1Net
 
@@ -122,16 +143,25 @@ class DetectorNet(nn.Module):
             output[:, :, 1 + self.xy_param_ix[0]] = output[:, :, 1 + self.xy_param_ix[0]] / s + cx[None, None, None, :]
         return output
 
-    def trunk(self, images):
+    def trunk(self, images, rn2=None):
         """Shared per-frame features -> combiner -> main head (before output scaling). images [B, window, H, W]."""
         b, frames, h, w = images.shape
         assert frames == self.window
-        x = self.prepare_input(images).reshape(b*frames, 1, h, w)
+        x = self.prepare_input(images, rn2).reshape(b*frames, self.in_ch, h, w)
         x = self.unet_shared(x).reshape(b, -1, h, w)
         return self.head(self.unet_combiner(x))
 
-    def forward(self, images):
-        return self.to_global_coords(self.apply_output_scaling(self.trunk(images)))
+    def forward_with_features(self, images, rn2=None):
+        """Single pass returning (output [B, 1, C, s*H, s*W], shared per-frame features [B, window, C_s, H, W])."""
+        b, frames, h, w = images.shape
+        assert frames == self.window
+        x = self.prepare_input(images, rn2).reshape(b*frames, self.in_ch, h, w)
+        sf = self.unet_shared(x)
+        out = self.to_global_coords(self.apply_output_scaling(self.head(self.unet_combiner(sf.reshape(b, -1, h, w)))))
+        return out, sf.reshape(b, frames, -1, h, w)
+
+    def forward(self, images, rn2=None):
+        return self.to_global_coords(self.apply_output_scaling(self.trunk(images, rn2)))
 
     def create_loss(self, **gmm_kwargs):
         return DetectorLoss(self.param_names, **gmm_kwargs)

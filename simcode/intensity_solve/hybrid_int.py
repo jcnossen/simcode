@@ -201,7 +201,8 @@ def prepare(S, A, sc, p_min, K=41, calibration=None, feats=False):
     frames = S.window_frames(sc)
     B, T, H, W = frames.shape
     dev = frames.device
-    r = DI.detector_rows(A, frames, p_min, calibration, return_feats=feats)
+    rn2 = S.window_rn2(sc)
+    r = DI.detector_rows(A, frames, p_min, calibration, return_feats=feats, rn2=rn2 if getattr(A, 'use_rn', False) else None)
     if feats:
         r, Sf = r
     ie, ig = match_rows(r, lab)
@@ -210,7 +211,6 @@ def prepare(S, A, sc, p_min, K=41, calibration=None, feats=False):
     b = r['b'].long(); x, y = r['x'].float(), r['y'].float()
     ctr = torch.stack([torch.round(x).long(), torch.round(y).long()], 1)
     off = torch.stack([x - ctr[:, 0].float(), y - ctr[:, 1].float()], 1)
-    rn2 = (sc['rn'][:, 0].float()**2) if sc.get('rn') is not None else torch.zeros(B, H, W, device=dev)
     T0 = S.mid*S.T
     em = sc['em'].float() if sc.get('render_slice') is not None else sc['em'][:, T0:T0 + T].float()
     bg = DI.window_bg(S, sc)

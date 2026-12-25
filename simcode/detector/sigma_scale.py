@@ -60,8 +60,11 @@ def calibration_batches(source, nb, seed, dev, net, plain, label_min):
             frames, targets = packet_to_batch(packet(q, label_min), label_min, dev)
             yield frames, plain_labels(targets, net.param_names)
     else:
+        use_rn = bool(getattr(net, 'use_rn', False))
         for sc in source.scenes(nb, seed=seed):
-            yield source.window_frames(sc).to(dev), source.labels(sc)
+            f = source.window_frames(sc).to(dev)
+            inp = (f, source.window_rn2(sc).to(dev)) if use_rn else f
+            yield inp, source.labels(sc)
 
 
 def _collect(net, S, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=108.33):
@@ -74,9 +77,10 @@ def _collect(net, S, nb, seed, p_min, dev, plain=False, label_min=150., px_nm=10
     for f_win, labels in calibration_batches(S, nb, seed, dev, net, plain, label_min):
         lab = {k: v.cpu().numpy() for k, v in labels.items()}
         with torch.no_grad():
-            d = infer.window_rows(net(f_win), p_min=p_min, model=net)
+            out = net(*f_win) if isinstance(f_win, tuple) else net(f_win)
+            d = infer.window_rows(out, p_min=p_min, model=net)
         d = {k: v.float().cpu().numpy() if hasattr(v, 'cpu') else v for k, v in d.items()}
-        B = f_win.shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
+        B = (f_win[0] if isinstance(f_win, tuple) else f_win).shape[0]; nwin += B; ngt += len(lab['x']); ndet += len(d['x'])
         for w in range(B):
             gi = np.nonzero(lab['fov'] == w)[0]; ri = np.nonzero(d['b'] == w)[0]
             if not len(gi) or not len(ri): continue
@@ -148,7 +152,17 @@ def main(argv=None):
     from .sim4pi import is_fourpi, Sim4Pi
     fourpi = is_fourpi(a.live)
     if fourpi:
-        S_src = Sim4Pi(a.live, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
+        from .sim4pi import load_args
+        live_spec = load_args(a.live)
+        cfg_p = os.path.join(os.path.dirname(os.path.abspath(a.model)), 'config.resolved.json')
+        if os.path.exists(cfg_p) and not live_spec.get('sim', {}).get('rn_maps'):
+            cfg_m = json.load(open(cfg_p))
+            if cfg_m.get('rn_maps'):
+                live_spec = json.loads(json.dumps(live_spec))
+                live_spec.setdefault('sim', {})['rn_maps'] = list(cfg_m['rn_maps']) if isinstance(cfg_m['rn_maps'], (list, tuple)) else [cfg_m['rn_maps']]
+                if 'rn_map_prob' in cfg_m:
+                    live_spec.setdefault('sample', {})['rn_map_prob'] = float(cfg_m['rn_map_prob'])
+        S_src = Sim4Pi(live_spec, a.seed, 16, size=64, halo=0, label_min=a.label_min, photon_label=meta.get('photon_label', 'detected'))
     elif plain:
         from simcode.simulate.live import Live
         S_src = Live(a.live, a.seed, 16, size=40, halo=0)
