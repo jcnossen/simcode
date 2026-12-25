@@ -45,10 +45,10 @@ def test_poisson_crlb_matches_naive_2d_and_3d():
             derivs.append(dz)
         bg = 1.0 + 4.0 * torch.rand(B, M, generator=g)
 
-        got = ISO.poisson_crlb(derivs, signal, bg, N)
-        ref = _naive_fisher_crlb(derivs, signal, bg, N)
+        got = ISO.poisson_crlb(derivs, signal, bg)
+        ref_N = _naive_fisher_crlb(derivs, signal, bg, N)
         assert got.shape == (B, d) and torch.isfinite(got).all() and (got > 0).all()
-        assert torch.allclose(got, ref, rtol=1e-5, atol=1e-8)
+        assert torch.allclose(got, ref_N, rtol=1e-5, atol=1e-8)
 
 
 def test_4pi_iso_fraction_step_and_eval():

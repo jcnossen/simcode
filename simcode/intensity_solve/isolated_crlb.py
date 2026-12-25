@@ -31,14 +31,15 @@ def split_batch(cfg):
     return cfg['batch'] - n, n
 
 
-def poisson_crlb(pos_derivs, signal, bg, N):
+def poisson_crlb(pos_derivs, signal, bg):
     """Exact Poisson CRLB variances from the full Fisher information matrix.
 
     Builds and directly inverts the full (d + 1 + M) x (d + 1 + M) Poisson Fisher
-    information matrix for parameters theta = (x, y[, z], N, b_0, ..., b_{M-1}),
+    information matrix for parameters theta = (x, y[, z], log N, b_0, ..., b_{M-1}),
     where M is the number of exposures/channels (6 for TIRF, 24 for 4Pi), N is
-    the total expected detected photons across all M exposures/channels, and b_m
-    is the flat background per pixel in exposure/channel m.
+    the total expected detected photons (d(mu)/d(log N) = signal, which gives the
+    identical position CRLB as parameterising by N with better conditioning), and
+    b_m is the flat background per pixel in exposure/channel m.
 
     Parameters
     ----------
@@ -48,8 +49,6 @@ def poisson_crlb(pos_derivs, signal, bg, N):
         Expected emitter photoelectrons per exposure/channel m = 0..M-1.
     bg : Tensor [B, M]
         Expected flat background photoelectrons/pixel in each exposure/channel.
-    N : Tensor [B]
-        Total expected detected photons across all M exposures/channels.
 
     Returns
     -------
@@ -60,8 +59,7 @@ def poisson_crlb(pos_derivs, signal, bg, N):
     d = len(pos_derivs)
     n_pix = H * W
     inv_mu = (signal + bg[..., None, None]).double().reshape(B, M, n_pix).reciprocal()
-    d_N = signal.double() / N.double()[:, None, None, None]
-    J_sig = torch.stack([*[t.double() for t in pos_derivs], d_N], dim=-1).reshape(B, M, n_pix, d + 1)
+    J_sig = torch.stack([*[t.double() for t in pos_derivs], signal.double()], dim=-1).reshape(B, M, n_pix, d + 1)
 
     F = torch.zeros(B, d + 1 + M, d + 1 + M, device=signal.device, dtype=torch.float64)
     wJ = J_sig * inv_mu[..., None]
@@ -73,11 +71,9 @@ def poisson_crlb(pos_derivs, signal, bg, N):
     return torch.linalg.inv(F).diagonal(dim1=1, dim2=2)[:, :d].float()
 
 
-def poisson_variance(signal, dx, dy, bg, N=None):
+def poisson_variance(signal, dx, dy, bg):
     """Diagonal xy CRLB (px^2) for [B, 6, H, W] signal and derivatives."""
-    if N is None:
-        N = signal.sum(dim=(1, 2, 3)).clamp(min=1e-6)
-    return poisson_crlb((dx, dy), signal, bg, N)
+    return poisson_crlb((dx, dy), signal, bg)
 
 
 # ------------------------------------------------------------------------------------------------ TIRF-SIM (2D)
@@ -117,7 +113,7 @@ def simulate(sim, size, N, cfg, generator):
     roi = slice(radius - 8, radius + 8)
     var = poisson_crlb(((scale * (qx * g + q * gx))[..., roi, roi],
                         (scale * (qy * g + q * gy))[..., roi, roi]),
-                       signal[..., roi, roi], bg, N)
+                       signal[..., roi, roi], bg)
     # As in the dense simulator, the photon label precedes the field crop.
     pad = max(0, radius + 4 - centre)
     side = size + 2 * pad
@@ -291,7 +287,7 @@ def simulate_4pi(sim, size, N, cfg, generator, delta_rng=(-16.0, -8.0), delta_de
         ((scale * (qx * g + q * gx)).reshape(n, M, P, P),
          (scale * (qy * g + q * gy)).reshape(n, M, P, P),
          (scale * (q * gz)).reshape(n, M, P, P)),
-        signal.reshape(n, M, P, P), bg.reshape(n, M), N,
+        signal.reshape(n, M, P, P), bg.reshape(n, M),
     )                                                                 # [n, 3]
 
     pad = max(0, radius + 4 - centre)
