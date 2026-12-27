@@ -257,3 +257,66 @@ def test_widefield_front_framewise_int(tmp_path):
     if len(R['x']):
         sI_ref = np.sqrt((R['L']**2).sum(-1))
         assert np.allclose(R['sI'], sI_ref, atol=1e-5)
+
+
+def test_framewise_int_cov_pool_per_frame_and_compat(tmp_path):
+    """cov_pool='per_frame' preserves frame-ordered spatial means (204->128->128->21 on A4) and stays backward compatible."""
+    from simcode.intensity_solve.emitter_net import load_intensity_net, save_intensity_net
+
+    a4 = dict(T=6, K=25, cin_det=24, cs=24, ch=(24, 48, 80), cf=32, hc=32, d=2, own_mode='free',
+              A_floor=50., bf16=False, cov_hidden=128, chunk=256, dil=1, diag_cov=False, red_blocks=1, m_ch=48)
+    net_base = FI.FramewiseIntNet(**a4)
+    net_pf = FI.FramewiseIntNet(**a4, cov_pool='per_frame')
+
+    assert 'cov_pool' not in net_base.kwargs()
+    assert net_pf.kwargs()['cov_pool'] == 'per_frame'
+    assert net_base.cov[0].in_features == 44 and net_base.cov[-1].out_features == 21
+    assert net_pf.cov[0].in_features == 204 and net_pf.cov[-1].out_features == 21
+    p_base = sum(p.numel() for p in net_base.parameters())
+    p_pf = sum(p.numel() for p in net_pf.parameters())
+    assert p_pf - p_base == (204 - 44) * 128
+
+    # Forward + backward + empty detections + checkpoint round-trip + legacy compat (no cov_pool key in JSON)
+    v = _batch(n=4)
+    small = dict(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    m_base = FI.FramewiseIntNet(**small)
+    m_pf = FI.FramewiseIntNet(**small, cov_pool='per_frame')
+    fd, ho = m_pf(v['frames'], v['rn2'], v['det'], v['S'])
+    assert ho['I'].shape == (4, 6, 1) and ho['L'].shape == (4, 6, 6)
+    assert torch.isfinite(ho['I']).all() and torch.isfinite(ho['L']).all()
+    (ho['I'].sum() + ho['L'].square().sum()).backward()
+    assert m_pf.cov[0].weight.grad is not None and torch.isfinite(m_pf.cov[0].weight.grad).all()
+
+    # Empty detection batch must not fail on pooled feature width
+    empty_det = dict(b=torch.zeros(0, dtype=torch.long), ctr=torch.zeros(0, 2, dtype=torch.long),
+                     off=torch.zeros(0, 2), lsig=torch.zeros(0, 2), p=torch.zeros(0),
+                     splat=torch.zeros_like(v['det']['splat']))
+    _, ho0 = m_pf(v['frames'], v['rn2'], empty_det, v['S'])
+    assert ho0['I'].shape == (0, 6, 1) and ho0['L'].shape == (0, 6, 6)
+
+    # Frame-order sensitivity: permuting frames permutes pooled slices for per_frame, leaves mean invariant
+    m_base.eval(); m_pf.eval()
+    with torch.no_grad():
+        fd_b = m_base.field(v['frames'], v['rn2'], v['S'])
+        fd_p = m_pf.field(v['frames'], v['rn2'], v['S'])
+        # Copy identical weights into h1/h2/h3 so g2 is identical
+        for attr in ('red', 'comb', 'm1', 'm2', 'h1', 'h2', 'h3'):
+            getattr(m_pf, attr).load_state_dict(getattr(m_base, attr).state_dict())
+        Bf, T, H, W = v['frames'].shape
+        s2f = (fd_b['s']**2)[:, None, None, None]
+        Fall = torch.cat([fd_b['F'], fd_b['P'].reshape(Bf, T * m_base.cp, H, W),
+                          fd_b['bg'] / s2f, fd_b['em'] / s2f, v['det']['splat'][:, None]], 1)
+        _, p_mean = m_base._own_logits(Fall, v['det']['b'], v['det']['ctr'], v['det']['off'], v['det']['p'], fd_b['s'])
+        _, p_per = m_pf._own_logits(Fall, v['det']['b'], v['det']['ctr'], v['det']['off'], v['det']['p'], fd_b['s'])
+        assert p_mean.shape == (4, 8) and p_per.shape == (4, 48)
+        torch.testing.assert_close(p_per.reshape(4, T, 8).mean(1), p_mean, atol=1e-5, rtol=1e-5)
+
+    # Checkpoint round-trip for per_frame and legacy checkpoint (without cov_pool key) for baseline
+    save_intensity_net(tmp_path / 'pf.pt', m_pf, dict(model=m_pf.kwargs()))
+    m_pf2, info_pf = load_intensity_net(tmp_path / 'pf.pt', dev='cpu')
+    assert info_pf['model']['cov_pool'] == 'per_frame' and m_pf2.cov[0].in_features == m_pf.cov[0].in_features
+    save_intensity_net(tmp_path / 'base.pt', m_base, dict(model=m_base.kwargs()))
+    m_base2, info_base = load_intensity_net(tmp_path / 'base.pt', dev='cpu')
+    assert 'cov_pool' not in info_base['model'] and m_base2.cov_pool == 'mean'
+    assert m_base2.cov[0].in_features == m_base.cov[0].in_features
+

@@ -44,18 +44,23 @@ class FramewiseIntNet(nn.Module):
     arch = 'framewise_int'
 
     def __init__(self, T=6, K=41, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=32, d=2, own_mode='free', A_floor=50., bf16=True,
-                 cov_hidden=128, chunk=256, dil=1, diag_cov=False, red_blocks=0, m_ch=32):
+                 cov_hidden=128, chunk=256, dil=1, diag_cov=False, red_blocks=0, m_ch=32, cov_pool='mean'):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
+        if cov_pool not in ('mean', 'per_frame'):
+            raise ValueError(f"cov_pool {cov_pool!r}: 'mean' or 'per_frame'")
         self.chunk = int(chunk)
         self.T, self.K, self.cs, self.cf, self.hc, self.d, self.own_mode, self.A_floor, self.bf16 = \
             int(T), int(K), int(cs), int(cf), int(hc), int(d), own_mode, float(A_floor), bool(bf16)
+        self.cov_pool = cov_pool
+        self.pool_dim = self.hc if self.cov_pool == 'mean' else self.T * self.hc
         self.kw = dict(T=T, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d, own_mode=own_mode, A_floor=A_floor, bf16=bf16,
                        cov_hidden=cov_hidden, chunk=chunk, dil=dil, diag_cov=bool(diag_cov))
         self.red_blocks = int(red_blocks); self.m_ch = int(m_ch)
         if self.red_blocks: self.kw['red_blocks'] = self.red_blocks
         if self.m_ch != 32: self.kw['m_ch'] = self.m_ch
+        if self.cov_pool != 'mean': self.kw['cov_pool'] = self.cov_pool
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
@@ -76,7 +81,7 @@ class FramewiseIntNet(nn.Module):
                 self.h3.bias.fill_(-4.0)
         self.diag_cov = bool(diag_cov)
         self.n_off = 0 if self.diag_cov else T*(T - 1)//2
-        self.cov = nn.Sequential(nn.Linear(hc + T + 1 + d + 1 + 2, cov_hidden), nn.GELU(), nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
+        self.cov = nn.Sequential(nn.Linear(self.pool_dim + T + 1 + d + 1 + 2, cov_hidden), nn.GELU(), nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
                                  nn.Linear(cov_hidden, T + self.n_off))
         nn.init.zeros_(self.cov[-1].weight); nn.init.zeros_(self.cov[-1].bias)
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
@@ -134,8 +139,12 @@ class FramewiseIntNet(nn.Module):
             x = x.reshape(m*T, -1, K, K)
             g1 = F.gelu(self.h1(x)); g2 = F.gelu(self.h2(g1)); q = self.h3(g2)
         q = q.float().reshape(m, T, K, K)
-        g2 = g2.float().reshape(m, T, self.hc, K, K).mean(1)
-        pooled = (g2*vm[:, None]).sum((-1, -2))/vm.sum((-1, -2)).clamp(min=1)[:, None]
+        g2 = g2.float().reshape(m, T, self.hc, K, K)
+        denom = vm.sum((-1, -2)).clamp(min=1)
+        if self.cov_pool == 'mean':
+            pooled = (g2.mean(1)*vm[:, None]).sum((-1, -2))/denom[:, None]
+        else:
+            pooled = ((g2*vm[:, None, None]).sum((-1, -2))/denom[:, None, None]).reshape(m, T*self.hc)
         return q, pooled
 
     def heads(self, fd, det):
@@ -158,7 +167,7 @@ class FramewiseIntNet(nn.Module):
             q_, p_ = torch.utils.checkpoint.checkpoint(self._own_logits, *args, use_reentrant=False) if ck else self._own_logits(*args)
             qs.append(q_); ps.append(p_)
         q = torch.cat(qs) if qs else emp[:, :, :, :]*0.
-        pooled = torch.cat(ps) if ps else emp.new_zeros(0, self.hc)
+        pooled = torch.cat(ps) if ps else emp.new_zeros(0, self.pool_dim)
         if self.own_mode == 'gate':
             own = emp*torch.sigmoid(q)
         else:
