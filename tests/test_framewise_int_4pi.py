@@ -163,3 +163,38 @@ def test_framewise_4pi_stage2_solve_loss_and_eval():
         assert k in ev and math.isfinite(ev[k]), f'{k}={ev.get(k)}'
     line = task.format_eval(1, 0.1, 1e-4, float(loss.detach()), ev, ev, ev)
     assert 'pos_xy=' in line and 'pos_z=' in line
+
+
+def test_framewise_4pi_cov_pool_per_frame_and_compat(tmp_path):
+    """cov_pool='per_frame' preserves frame-specific pooled features (T * hc), reloads cleanly, and defaults to 'mean'."""
+    torch.manual_seed(17)
+    v = _batch_4pi(cin_det=8)
+    kw = dict(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+              own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
+    net_mean = F4.FramewiseIntNet4Pi(**kw)
+    net_pf = F4.FramewiseIntNet4Pi(**kw, cov_pool='per_frame')
+    assert 'cov_pool' not in net_mean.kwargs()
+    assert net_pf.kwargs()['cov_pool'] == 'per_frame'
+    assert net_mean.cov[0].in_features == 16 + 24 + 1 + 3 + 1 + 1 + 2
+    assert net_pf.cov[0].in_features == 6 * 16 + 24 + 1 + 3 + 1 + 1 + 2
+
+    torch.nn.init.normal_(net_pf.cov[-1].weight, std=1e-3)
+    net_pf.train()
+    fd, ho = net_pf(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+    assert ho['I'].shape == (6, 6, 4) and ho['L'].shape == (6, 24, 24)
+    loss, _ = F4.hybrid_loss_4pi(fd, ho, v, {}, map_norm='sum')
+    loss.backward()
+    assert net_pf.cov[0].weight.grad is not None and net_pf.cov[0].weight.grad.abs().sum() > 0
+
+    # Save & reload both variants
+    for tag, net in (('mean', net_mean), ('pf', net_pf)):
+        net.eval()
+        wp = tmp_path / f'fw4_{tag}.pt'
+        save_intensity_net(wp, net, dict(model=net.kwargs(), wls_free=True))
+        net2, _ = load_fourpi_intensity_net(wp, dev='cpu')
+        assert net2.cov_pool == net.cov_pool
+        with torch.no_grad():
+            _, h1 = net(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+            _, h2 = net2(v['img'], v['rn2'], v['det'], v['S'], v['grids'])
+            assert torch.allclose(h1['L'], h2['L'], atol=1e-5)
+

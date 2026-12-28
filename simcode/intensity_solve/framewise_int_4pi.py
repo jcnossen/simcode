@@ -69,13 +69,17 @@ class FramewiseIntNet4Pi(nn.Module):
 
     def __init__(self, T=6, C=4, K=17, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=64, d=3,
                  own_mode='free', A_floor=50., bf16=True, cov_hidden=256, chunk=256, dil=2, per_ch_scale=False,
-                 diag_cov=False, red_blocks=0, m_ch=32):
+                 diag_cov=False, red_blocks=0, m_ch=32, cov_pool='mean'):
         super().__init__()
         if own_mode not in ('gate', 'free'):
             raise ValueError(f"own_mode {own_mode!r}: 'gate' or 'free'")
+        if cov_pool not in ('mean', 'per_frame'):
+            raise ValueError(f"cov_pool {cov_pool!r}: 'mean' or 'per_frame'")
         self.T, self.C, self.K = int(T), int(C), int(K)
         self.cs, self.cf, self.hc, self.d = int(cs), int(cf), int(hc), int(d)
         self.own_mode, self.A_floor, self.bf16, self.chunk = own_mode, float(A_floor), bool(bf16), int(chunk)
+        self.cov_pool = str(cov_pool)
+        self.pool_dim = self.hc if self.cov_pool == 'mean' else self.T * self.hc
         self.per_ch_scale = bool(per_ch_scale)
         self.P = self.K
         self.kw = dict(T=T, C=C, K=K, cin_det=cin_det, cs=cs, ch=list(ch), cf=cf, hc=hc, d=d,
@@ -88,6 +92,7 @@ class FramewiseIntNet4Pi(nn.Module):
         self.red_blocks = int(red_blocks); self.m_ch = int(m_ch)
         if self.red_blocks: self.kw['red_blocks'] = self.red_blocks
         if self.m_ch != 32: self.kw['m_ch'] = self.m_ch
+        if self.cov_pool != 'mean': self.kw['cov_pool'] = self.cov_pool
         cp = cs + 2
         self.cp = cp
         self.red = nn.Conv2d(cin_det, cs, 1)
@@ -113,7 +118,7 @@ class FramewiseIntNet4Pi(nn.Module):
         self.M = M
         self.n_off = 0 if self.diag_cov else M * (M - 1) // 2
         self.cov = nn.Sequential(
-            nn.Linear(hc + M + 1 + self.d + 1 + 1 + 2, cov_hidden), nn.GELU(),
+            nn.Linear(self.pool_dim + M + 1 + self.d + 1 + 1 + 2, cov_hidden), nn.GELU(),
             nn.Linear(cov_hidden, cov_hidden), nn.GELU(),
             nn.Linear(cov_hidden, M + self.n_off),
         )
@@ -195,9 +200,13 @@ class FramewiseIntNet4Pi(nn.Module):
             g2 = F.gelu(self.h2(g1))
             q = self.h3(g2)
         q = q.float().reshape(m, T, C, K, K)
-        g2 = g2.float().reshape(m, T, self.hc, K, K).mean(1)
+        g2 = g2.float().reshape(m, T, self.hc, K, K)
         vm_any = vm.mean(1)                                                               # [m, K, K]
-        pooled = (g2 * vm_any[:, None]).sum((-1, -2)) / vm_any.sum((-1, -2)).clamp(min=1)[:, None]
+        denom = vm_any.sum((-1, -2)).clamp(min=1)
+        if self.cov_pool == 'mean':
+            pooled = (g2.mean(1) * vm_any[:, None]).sum((-1, -2)) / denom[:, None]
+        else:
+            pooled = ((g2 * vm_any[:, None, None]).sum((-1, -2)) / denom[:, None, None]).reshape(m, T * self.hc)
         return q, pooled, valid
 
     def heads(self, fd, det):
