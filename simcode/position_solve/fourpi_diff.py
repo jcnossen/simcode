@@ -18,7 +18,7 @@ At the converged optimum theta* (computed with no_grad using production FourPiSo
 import torch
 
 from .fourpi import kin_starts
-from .widefield_diff import jacobi_damped_solve
+from .widefield_diff import IFT_MIN_EIG, jacobi_damped_solve
 
 
 def _grad_at(sv, th, Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
@@ -79,8 +79,8 @@ def _free_mask(th, g, H, mode, zr, T, dt):
 
 
 def _damped_step(g, H, free, dt):
-    """Scale-invariant Jacobi-preconditioned linear solve H^{-1} g restricted to `free` coordinates."""
-    return jacobi_damped_solve(g.to(dt), H.to(dt), free)
+    """Scale-invariant Jacobi-preconditioned IFT linear solve H^{-1} g restricted to PD `free` coordinates."""
+    return jacobi_damped_solve(g.to(dt), H.to(dt), free, min_eig_gate=IFT_MIN_EIG)
 
 
 def _attach_ift(sv, th_star, Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,

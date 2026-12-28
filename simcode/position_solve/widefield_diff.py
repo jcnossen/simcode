@@ -26,9 +26,15 @@ from . import widefield as PS
 from . import pattern as C
 
 
-def jacobi_damped_solve(g, H, free):
+IFT_MIN_EIG = 1e-3
+
+
+def jacobi_damped_solve(g, H, free, min_eig_gate=None):
     """Scale-invariant Jacobi-preconditioned linear solve H^{-1} g restricted to `free` coordinates.
-    Shared by widefield_diff and fourpi_diff; guards against non-finite or ill-conditioned Hessians."""
+    Shared by widefield_diff and fourpi_diff; guards against non-finite or ill-conditioned Hessians.
+    When `min_eig_gate` is set (for final IFT steps), rows whose Jacobi-scaled free Hessian has
+    minimum eigenvalue <= min_eig_gate (non-PD / saddle or near-singular) are gated to zero step
+    and zero implicit gradient rather than amplified by an eigenvalue-shifted inverse."""
     K = g.shape[1]
     dt = g.dtype
     eyeK = torch.eye(K, device=g.device, dtype=dt)
@@ -47,6 +53,10 @@ def jacobi_damped_solve(g, H, free):
     Hr = torch.where(fr[:, :, None] & fr[:, None, :], Hn, eyeK)
     Hr = 0.5 * (Hr + Hr.transpose(1, 2))
     ev = torch.linalg.eigvalsh(Hr)
+    if min_eig_gate is not None:
+        non_pd = ev[:, 0] <= float(min_eig_gate)
+        if bool(non_pd.any()):
+            fr = fr & ~non_pd[:, None]
     eig_floor = (1e-9 if dt == torch.float64 else 1e-5) * ev[:, -1].abs().clamp(min=1.0)
     mu_ = (eig_floor - ev[:, 0]).clamp(min=0)
     Hrd = Hr + mu_[:, None, None] * eyeK
@@ -168,11 +178,11 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, cmult, kin, dr, box, polish=None):
         flat = (dg <= zero_tol) & (gt.abs() <= zero_tol)
         return Bmat, (~act & ~flat & ok[:, None])
 
-    def damped_step(g, Hs, Bmat, free):
+    def damped_step(g, Hs, Bmat, free, min_eig_gate=None):
         """Scale-invariant (Jacobi-preconditioned) damped Newton / IFT step in the Bmat basis."""
         gt = (Bmat.transpose(1, 2) @ g[..., None])[..., 0]
         Ht = Bmat.transpose(1, 2) @ Hs @ Bmat
-        stp_t = jacobi_damped_solve(gt, Ht, free)
+        stp_t = jacobi_damped_solve(gt, Ht, free, min_eig_gate=min_eig_gate)
         return (Bmat @ stp_t[..., None])[..., 0]
 
     # 1. polish at fixed theta (needed when cmult > 0 where LM's GN normal equations omit dSigma/dp and d log det / dp)
@@ -200,7 +210,7 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, cmult, kin, dr, box, polish=None):
     cost1 = make_cost(I, Sig)
     c, g, Hs = derivs(cost1, q.detach().requires_grad_(True), True)
     Bmat, free = basis_and_free(q, g.detach(), Hs)
-    qd = q.detach() - damped_step(g - g.detach(), Hs, Bmat, free)
+    qd = q.detach() - damped_step(g - g.detach(), Hs, Bmat, free, min_eig_gate=IFT_MIN_EIG)
     p = torch.where(ok[:, None], full(qd), P)
     gt_det = (Bmat.transpose(1, 2) @ g.detach()[..., None])[..., 0]
     return p.view(n, H, 6), torch.where(ok, c, torch.full_like(c, float('inf'))).view(n, H), float(gt_det[free].abs().max()) if free.any() else 0.0

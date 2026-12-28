@@ -84,3 +84,25 @@ def test_float32_and_box_constraint_finite_gradients():
     (f['r']*w).sum().backward()
     for k, v in live.items():
         assert v.grad is not None and torch.isfinite(v.grad).all(), k
+
+
+def test_jacobi_damped_solve_pd_gate_rejects_saddle():
+    """PD gate zeros out non-PD / saddle-point IFT rows while preserving exact undamped solve on PD rows."""
+    H = torch.tensor([
+        [[2.0, 0.4, 0.0], [0.4, 3.0, 0.0], [0.0, 0.0, 4.0]],          # well-conditioned PD
+        [[1.0, 1.1193, 0.0], [1.1193, 1.0, 0.0], [0.0, 0.0, 1.0]],    # indefinite saddle (ev_min = -0.1193)
+        [[1.0, 0.9995, 0.0], [0.9995, 1.0, 0.0], [0.0, 0.0, 1.0]],    # near-singular ridge (ev_min = 5e-4 < 1e-3)
+    ], dtype=torch.float32)
+    free = torch.ones(3, 3, dtype=torch.bool)
+    g = torch.tensor([[1.0, -2.0, 0.5], [1.0, -1.0, 0.2], [1.0, -1.0, 0.2]], dtype=torch.float32, requires_grad=True)
+    stp = WD.jacobi_damped_solve(g, H, free, min_eig_gate=WD.IFT_MIN_EIG)
+    # Row 0 matches exact H^{-1} g; rows 1 and 2 are gated to exact zero
+    expected0 = torch.linalg.solve(H[0], g[0].detach())
+    assert torch.allclose(stp[0], expected0, atol=1e-6)
+    assert torch.equal(stp[1], torch.zeros(3))
+    assert torch.equal(stp[2], torch.zeros(3))
+    stp.sum().backward()
+    assert g.grad[0].abs().sum() > 0
+    assert torch.equal(g.grad[1], torch.zeros(3))
+    assert torch.equal(g.grad[2], torch.zeros(3))
+
