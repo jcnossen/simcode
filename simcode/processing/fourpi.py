@@ -386,8 +386,12 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free, k2=No
     T = int(a.window)
     n_j = len(Phi0_j)
     arg = (Phi0_j, tdoff_j, m_j, psi_j)
+    solve_kin = str(getattr(a, 'solve_kin', 'none'))
+    if solve_kin not in ('none', 'kinetic', 'best'):
+        raise ValueError(f"solve_kin {solve_kin!r}: expected 'none', 'kinetic', or 'best'")
     ron = _run_solver(sv, int_net, a, wls_free, oo, *arg, mode='on', iters=a.iters, Lam=a.z_period_um, zstarts=tuple(a.zstarts), k2=k2)
-    if T > 1 and float(a.dnll) < 1e6 and str(getattr(a, 'solve_mode', 'auto')) != 'on':
+    run_kin = T > 1 and (solve_kin == 'kinetic' or (solve_kin == 'best' and float(a.dnll) < 1e6))
+    if run_kin:
         o2 = dict(oo, z0=ron['th'][:, 2], xy0=ron['th'][:, :2])
         k1, _ = kin_starts({'th': torch.cat([ron['th'][:, :3], oo['Y'][..., 0].sum(2).clamp(min=0) / 0.85], 1)}, m_j, psi_j, sv, k2=k2)
         ton_def = torch.full((n_j, 1), -0.5, device=d)
@@ -398,12 +402,12 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free, k2=No
             chi2=ron['chi2'].clone(),
             obj=ron['obj'].clone(),
         )
-        need_k = torch.nonzero((k1[:, 1] > 0) | (k1[:, 2] < T))[:, 0]
+        need_k = torch.arange(n_j, device=d) if solve_kin == 'kinetic' else torch.nonzero((k1[:, 1] > 0) | (k1[:, 2] < T))[:, 0]
         if len(need_k) > 0:
             o2_k = {kk: (vv[need_k] if torch.is_tensor(vv) else vv) for kk, vv in o2.items()}
             arg_k = (Phi0_j[need_k], tdoff_j[need_k], m_j[need_k], psi_j[need_k])
             rk_sub = _run_solver(sv, int_net, a, wls_free, o2_k, *arg_k, mode='kin', kin0=k1[need_k], iters=a.iters, zstarts=(0.0,), k2=k2)
-            better = rk_sub['obj'] < rk['obj'][need_k]
+            better = torch.ones(len(need_k), dtype=torch.bool, device=d) if solve_kin == 'kinetic' else (rk_sub['obj'] < rk['obj'][need_k])
             if bool(better.any()):
                 idx_b = need_k[better]
                 for kk in ('th', 'sig', 'chi2', 'obj'):
@@ -411,7 +415,7 @@ def _solve_pos_batch(oo, o, Phi0_j, tdoff_j, m_j, psi_j, ctx, a, wls_free, k2=No
     else:
         nan = torch.full((n_j,), float('nan'), device=d)
         rk = dict(th=torch.cat([ron['th'][:, :4], nan[:, None], nan[:, None], ron['th'][:, 4:]], 1), sig=ron['sig'], chi2=nan)
-    usek = (ron['chi2'] - rk['chi2']) > a.dnll
+    usek = torch.ones(n_j, dtype=torch.bool, device=d) if (solve_kin == 'kinetic' and T > 1) else ((ron['chi2'] - rk['chi2']) > a.dnll)
     pick = lambda A_, B_: torch.where(usek.reshape(-1, *([1] * (A_.dim() - 1))), A_, B_)
     tw = (torch.minimum(rk['th'][:, 5], torch.tensor(float(T), device=d)) - torch.maximum(rk['th'][:, 4], torch.tensor(0.0, device=d))).clamp(min=0)
     return {
@@ -1062,6 +1066,8 @@ def main(argv=None):
     p.add_argument('--gpus', type=int, nargs='+', default=None, help='GPU indices (2+ uses 1 sequential HDD reader feeding all GPUs)')
     p.add_argument('--claim', type=int, default=None); p.add_argument('--redo', type=int, default=None)
     p.add_argument('--out', default=None)
+    p.add_argument('--solve_kin', default=None, choices=('none', 'kinetic', 'best'),
+                   help="position-solve kinetics mode: 'none' (always-on, default), 'kinetic', or 'best' (BIC/dnll-selected)")
     p.add_argument('--set', nargs='*', default=[], help='overrides of the fourpi section: key=value (json values)')
     a = p.parse_args(argv)
     from simcode.util.proctitle import set_title; set_title('4pi-process')
@@ -1073,6 +1079,7 @@ def main(argv=None):
     if len(L) != 1: raise SystemExit(f'{a.config}: {len(L)} acquisitions; give --only <name>')
     c = L[0]
     if a.nframes is not None: c['fourpi']['nframes'] = a.nframes
+    if a.solve_kin is not None: c['fourpi']['solve_kin'] = a.solve_kin
     S = setup_of(c)
     files = a.files or S.files(c)
     U = output_units(c, a.out, a.claim, a.redo)

@@ -216,7 +216,7 @@ def _optimum_ift(o, I, Sig, r0, sp, pt, cmult, kin, dr, box, polish=None):
     return p.view(n, H, 6), torch.where(ok, c, torch.full_like(c, float('inf'))).view(n, H), float(gt_det[free].abs().max()) if free.any() else 0.0
 
 
-def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
+def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='none', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
                           compile='off', polish=None):
     """widefield.fringe_posterior with implicit gradients of r_pm (module doc) -> the model_average dict (r_pm differentiable)"""
     with torch.no_grad():
@@ -232,10 +232,11 @@ def fringe_posterior_diff(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='average
         od['r'] = torch.where(torch.isfinite(p[..., :2]), p[..., :2], o['r'].to(p.dtype))
         od['nll'] = torch.where(torch.isfinite(o['nll']), c, o['nll'].to(c.dtype))
         return od
-    return PS.model_average(PS.kin_models(kin, live(o0, False), live(o1, True), T=I.shape[1]), temp=temp, dedup=dedup)
+    return PS.model_average(PS.kin_models(kin, live(o0, False), live(o1, True), T=I.shape[1]),
+                            temp=temp, dedup=dedup, select_best=(kin == 'best'))
 
 
-def solve_emitters_diff(o, pt_win, b, cal, nf=1, kin='average', **opts):
+def solve_emitters_diff(o, pt_win, b, cal, nf=1, kin='none', **opts):
     """widefield.solve_emitters with implicit gradients of r (= r_pm) in o['I'], o['L'] (s / s_cal without gradient)"""
     I, Sig, r0, sp, ph = _solve_inputs_typed(o, cal)
     s = fringe_posterior_diff(I, Sig, r0.detach(), sp.detach(), C.scale_rel(pt_win[b].to(I.dtype), o.get('relg')), [r0.detach()], nf=nf,

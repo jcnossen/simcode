@@ -50,7 +50,7 @@ DEFAULTS = dict(seed=20261208, batch=16, val_batch=16, val_batches=12, size=64, 
                 freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32, slope_norm='est',
                 slope_floor=0.1, keep_checkpoints=True,
                 stage='intensity', init_from=None, w_anchor=0.5, solve_cmult=0.15, solve_polish=3, max_solve=512,
-                solve_kin='average', solve_sig_floor=0.02, px_nm=108.33, val_solve=None,
+                solve_kin='none', solve_sig_floor=0.02, px_nm=108.33, val_solve=None,
                 iso_fraction=0., iso_weight=1., iso_photons=[200., 4000.], iso_z_um=0.15, iso_val_per_bin=32)
 
 
@@ -267,7 +267,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
         so = WD.solve_emitters_diff(
             dict(I=I, L=L, x=pos_det[:, 0], y=pos_det[:, 1], lsxy=lsig),
             pt, torch.arange(len(I), device=I.device), cal,
-            kin=cfg.get('solve_kin', 'average'), polish=int(cfg.get('solve_polish', 3)),
+            kin=cfg.get('solve_kin', 'none'), polish=int(cfg.get('solve_polish', 3)),
         )
         r = so['r']
         s_cal = so['s_cal'].detach().clamp(min=float(cfg.get('solve_sig_floor', 0.02)))
@@ -312,7 +312,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
                 from . import eval_position as EP
                 cal_p = dict(EP.DEFAULT_CAL, cmult=float(self.cfg.get('solve_cmult', 0.15)))
                 os_ = EP.solve_input(o['I'][:, :, 0], o['L'], v['pos_det'], v['lsig'])
-                so = EP.production_solve(os_, v['pt'], cal_p)
+                so = EP.production_solve(os_, v['pt'], cal_p, kin=self.cfg.get('solve_kin', 'none'))
                 rec.update(POS_R=c(so['r']), POS_S=c(so['s_cal']), POS_XYT=c(v['pos_true'][:, :2]),
                            POS_PT=c(v['pt']), POS_ON=c(v['cats']['on_all']) if 'cats' in v else np.ones(n, np.float32))
                 if 'cbd' in v:

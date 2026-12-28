@@ -46,11 +46,11 @@ def test_implicit_gradient_matches_finite_differences():
         b = torch.arange(len(o['I']))
         w = torch.randn(len(o['I']), 2, generator=torch.Generator().manual_seed(5))
         live = {k: o[k].clone().requires_grad_(True) for k in ('I', 'L')}
-        f = WD.solve_emitters_diff(dict(o, **live), pt, b, cal, iters=200)
+        f = WD.solve_emitters_diff(dict(o, **live), pt, b, cal, kin='best', iters=200)
         assert f['r'].dtype == torch.float64
         with torch.no_grad():
             cal0 = dict(cal, cmult=0.0)
-            d0 = (WD.solve_emitters_diff(o, pt, b, cal0, iters=200)['r'] - PS.solve_emitters(o, pt, b, cal0, iters=200)['r'].double()).abs()
+            d0 = (WD.solve_emitters_diff(o, pt, b, cal0, kin='best', iters=200)['r'] - PS.solve_emitters(o, pt, b, cal0, kin='best', iters=200)['r'].double()).abs()
         assert float(d0.max()) < 1e-3 and float(d0.median()) < 1e-6      # cmult 0: the production solve's own optimum
         (f['r']*w).sum().backward()
         g = {k: v.grad for k, v in live.items()}
@@ -63,7 +63,7 @@ def test_implicit_gradient_matches_finite_differences():
             vals = []
             for sgn in (1, -1):
                 with torch.no_grad():
-                    vals.append((WD.solve_emitters_diff(dict(o, **{k: o[k] + sgn*eps*d}), pt, b, cal, iters=200)['r']*w).sum())
+                    vals.append((WD.solve_emitters_diff(dict(o, **{k: o[k] + sgn*eps*d}), pt, b, cal, kin='best', iters=200)['r']*w).sum())
             fd = float((vals[0] - vals[1])/(2*eps))
             an = float((g[k]*d).sum())
             assert abs(fd - an) <= 5e-4*max(abs(fd), 1e-3) + 1e-6, (k, fd, an)
@@ -79,7 +79,7 @@ def test_float32_and_box_constraint_finite_gradients():
     b = torch.arange(len(o['I']))
     w = torch.randn(len(o['I']), 2, generator=torch.Generator().manual_seed(7))
     live = {k: o[k].clone().requires_grad_(True) for k in ('I', 'L')}
-    f = WD.solve_emitters_diff(dict(o, **live), pt, b, cal, iters=60)
+    f = WD.solve_emitters_diff(dict(o, **live), pt, b, cal, kin='best', iters=60)
     assert f['r'].dtype == torch.float32 and torch.isfinite(f['r']).all()
     (f['r']*w).sum().backward()
     for k, v in live.items():

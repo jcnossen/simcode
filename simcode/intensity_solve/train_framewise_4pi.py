@@ -38,7 +38,7 @@ DEFAULTS = dict(
     rn_maps=None, rn_map_prob=0.85, bright_jit=0.0,
     # Stage-2 differentiable 3D 4Pi-SIMFLUX position-solve fine-tuning (1:1 mirror of train_framewise.py)
     stage='maps', val_solve=False, w_anchor=0.5, max_solve=512,
-    solve_mode='auto', solve_iters=20, solve_coh=1.0, solve_zstarts=(-0.5, 0.0, 0.5),
+    solve_kin='none', solve_iters=20, solve_coh=1.0, solve_zstarts=(-0.5, 0.0, 0.5),
     solve_sig_floor_xy=0.02, solve_sig_floor_z=0.002, px_nm=108.33,
     iso_fraction=0., iso_weight=1., iso_photons=[400., 8000.], iso_z_range=[-0.4, 0.4], iso_val_per_bin=32,
 )
@@ -85,7 +85,7 @@ def _solve_4pi_batch(sv_bank, o, v, sel, cfg, diff=True):
     k2 = v['k2'][sel].float()
     delta = v['delta'][sel].float()
     lut_i = v['lut_i'][sel].long() if 'lut_i' in v else torch.zeros(len(I), device=I.device, dtype=torch.long)
-    mode = str(cfg.get('solve_mode', 'auto'))
+    mode = str(cfg.get('solve_kin', 'none'))
     iters = int(cfg.get('solve_iters', 20))
     zstarts = tuple(float(x) for x in cfg.get('solve_zstarts', (-0.5, 0.0, 0.5)))
 

@@ -153,20 +153,20 @@ def test_fourpi_diff_fd_gradients_on_and_kin():
             assert rel < 1e-3, f"mode={mode} {name}: an={an:.6e} fd={fd:.6e} rel={rel:.2e}"
 
 
-def test_solve_flat_diff_auto_and_empty():
+def test_solve_flat_diff_best_and_empty():
     sv = _SmoothFourPiSolve('cpu')
     o, Phi0, doff, m, psi = _make_case(sv, mode='on', seed=3)
     o_f = {k: v.float() for k, v in o.items()}
     o_f['Y'].requires_grad_(True)
     o_f['Lb'].requires_grad_(True)
-    res = solve_flat_diff(sv, o_f, Phi0.float(), doff.float(), m.float(), psi.float(), mode='auto', iters=20, zstarts=(0.0,))
+    res = solve_flat_diff(sv, o_f, Phi0.float(), doff.float(), m.float(), psi.float(), mode='best', iters=20, zstarts=(0.0,))
     assert res['th'].shape == (3, 3) and res['sig'].shape == (3, 3)
     loss = res['th'].pow(2).sum()
     loss.backward()
     for k in ('Y', 'Lb'):
         assert o_f[k].grad is not None and torch.isfinite(o_f[k].grad).all() and o_f[k].grad.abs().sum() > 0
 
-    # Empty batch
+    # Empty batch (default mode='none')
     o0 = {k: v[:0] for k, v in o_f.items()}
-    r0 = solve_flat_diff(sv, o0, Phi0[:0].float(), doff[:0].float(), m[:0].float(), psi[:0].float(), mode='auto')
+    r0 = solve_flat_diff(sv, o0, Phi0[:0].float(), doff[:0].float(), m[:0].float(), psi[:0].float())
     assert r0['th'].shape == (0, 3)

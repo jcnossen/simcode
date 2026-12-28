@@ -17,7 +17,8 @@ def z_inputs(R, idx, tt):
     return dict(z=tt(R['z'][idx]), lsz=torch.log(tt(R['sz'][idx])), bz=torch.stack([tt(R['bzx'][idx]), tt(R['bzy'][idx])], 1))
 
 
-def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch=16384, timing=None, compile='auto'):
+def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch=16384, timing=None, compile='auto',
+                            solve_kin='none'):
     """Explicit widefield position solve (simcode.position_solve.widefield.solve_emitters) on the `out` pass-1 rows."""
     from simcode.position_solve import widefield as PS
     from simcode.position_solve.pattern import relmap_factors
@@ -44,7 +45,7 @@ def run_chunk_pattern_solve(R, info, pattern, solve_cal, dev='cuda', solve_batch
         o = dict(I=G['I'][sl], L=G['L'][sl], x=G['x'][sl] - X0, y=G['y'][sl] - Y0, lsxy=torch.log(torch.stack([G['sx'][sl], G['sy'][sl]], 1)),
                  x_det=G['x_det'][sl] - X0, y_det=G['y_det'][sl] - Y0, z=G['z'][sl], lsz=G['lsz'][sl], bz=G['bz'][sl])
         if RG is not None: o['relg'] = RG[sl]
-        so = PS.solve_emitters(o, PW, binv[sl], cal, kin=cal.get('kin', os.environ.get('SIMCODE_SOLVE_KIN', 'average')), compile=compile)
+        so = PS.solve_emitters(o, PW, binv[sl], cal, kin=cal.get('kin', solve_kin), compile=compile)
         so.update(PS.z_columns(o, so))
         if 'dnll' not in so: so['dnll'] = torch.full_like(so['q'], float('nan'))
         for k in acc: acc[k].append(so.get(k, so['r']))

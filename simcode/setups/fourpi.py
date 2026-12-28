@@ -62,7 +62,7 @@ DEFAULTS = dict(frame_dt_s=5.575e-3, xlim=[55, 305], patch=15, window=6, pattern
                 sigma_scale=None, p_nb=0.3, joint_batch=4,
                 solve='field', residual_sigma=1.5, lam_max=20.0, huber_tau=3.5,
                 files=None, nframes=0,
-                chunk=600, p_min=0.5, tile=12.0, tblk=50, dnll=9.21, chi2_max=2.5, coh=1.0, iters=15, batch=1500,
+                chunk=600, p_min=0.5, tile=12.0, tblk=50, solve_kin='none', dnll=9.21, chi2_max=2.5, coh=1.0, iters=15, batch=1500,
                 min_photons=300.0, regions='', nphi=60000, tag='', claim=0, redo=0, order='fwd', min_free_gb=10.0,
                 pattern_depth='median', pattern_file=None, m_override=None, polish_iters=5, use_wcan_lut=False,
                 linear_readout=False, dxy_sigma_scale=20.0)

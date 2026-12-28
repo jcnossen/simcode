@@ -87,6 +87,8 @@ def build_parser():
     ap.add_argument('--cov_scale_fit', default='model', choices=('model', '0', '1'), help='pattern stage: fit the covariance scale a of the '
                     'network intensity covariance with the brightness noise c (Sigma = a^2 Sigma_net + c^2 diag(mu^2)); model = the model.json '
                     'key pattern_cov_scale (default false: c only, as before)')
+    ap.add_argument('--solve_kin', default='none', choices=('none', 'kinetic', 'best'),
+                    help="position-solve kinetics mode: 'none' (always-on, default), 'kinetic' (always fit on/off times), 'best' (BIC-selected)")
     ap.add_argument('--redo', type=int, default=0)
     return ap
 
@@ -129,7 +131,7 @@ def settings_of(a, cal):
                 sigma_scale=r(getattr(a, 'sigma_scale', '')), intensity=r(getattr(a, 'intensity', '')),
                 pattern_frames=getattr(a, 'pattern_frames', ''), pitch_px=getattr(a, 'pitch_px', ''),
                 per_step_drift=int(getattr(a, 'per_step_drift', 0)),
-                cov_scale_fit=a.cov_scale_fit, crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
+                cov_scale_fit=a.cov_scale_fit, solve_kin=getattr(a, 'solve_kin', 'none'), crop=a.crop, phot_scale=a.phot_scale, chunk=a.chunk, chunk_list=a.chunk_list, nframes=a.nframes,
                 drift=os.path.abspath(a.drift) if a.drift else '', claim=a.claim, min_free_gb=a.min_free_gb, redo=a.redo)
 
 
@@ -143,7 +145,7 @@ def fixed_values():
                 cand_pmin=CAND_PMIN, p_good=SP.P_GOOD,
                 solve_c='estimated per run with the pattern (pattern_estimation.estimate_brightness_noise; pattern_est.pt cmult)',
                 intensity_map='estimated by the pattern stage, used by every solve (pattern_estimation.estimate_relmap)',
-                kinetic_model='posterior average of non-kinetic and kinetic fits, BIC penalty 2 ln T (position_solve.widefield.model_average)',
+                kinetic_model='configurable via --solve_kin (default: none [always-on]; best: BIC-selected with penalty 2 ln T)',
                 brightness_noise_rows=PE.BN_NMAX,
                 compile=RU.COMPILE,
                 margin=d['margin'], nn_min=d['nn_min'], min_phot=d['min_phot'], batch=d['batch'],
@@ -249,6 +251,7 @@ def _stages(a, N, cal, Units, atomic_json):
     if getattr(a, 'pattern_frames', ''): common += ['--pattern_frames', str(a.pattern_frames)]
     if getattr(a, 'pitch_px', ''): common += ['--pitch_px', str(a.pitch_px)]
     if getattr(a, 'per_step_drift', 0): common += ['--per_step_drift', '1']
+    if getattr(a, 'solve_kin', 'none') != 'none': common += ['--solve_kin', str(a.solve_kin)]
     if a.chunk_list: common += ['--chunk_list', a.chunk_list]
     if a.nframes: common += ['--nframes', str(a.nframes)]
     # 1-2: pass 1 + pattern (the pattern stage only uses the calibration's prior_off, identical in all pass-1 calibrations)

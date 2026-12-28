@@ -90,7 +90,7 @@ def solve_input(I, L, pos_det, lsig):
     return dict(I=I.float(), L=L.float(), x=pos_det[:, 0].float(), y=pos_det[:, 1].float(), lsxy=lsig.float())
 
 
-def production_solve(o, pt, cal, chunk=16384):
+def production_solve(o, pt, cal, chunk=16384, kin='none'):
     """position_solve.widefield.solve_emitters on rows o (solve_input) with per-row patterns pt [n, T, 5] -> dict r, s_cal, q, kin (torch)"""
     from simcode.position_solve import widefield as PS
     n = len(o['I'])
@@ -98,7 +98,7 @@ def production_solve(o, pt, cal, chunk=16384):
     b = torch.arange(n, device=o['I'].device)
     for c0 in range(0, n, chunk):
         sl = slice(c0, c0 + chunk)
-        s = PS.solve_emitters({k: v[sl] for k, v in o.items()}, pt[sl], b[sl] - c0, cal)
+        s = PS.solve_emitters({k: v[sl] for k, v in o.items()}, pt[sl], b[sl] - c0, cal, kin=kin)
         for k in ('r', 's_cal', 'q', 'kin', 'p'):
             acc.setdefault(k, []).append(s[k])
     return {k: torch.cat(v) for k, v in acc.items()}

@@ -128,15 +128,27 @@ def _attach_ift(sv, th_star, Y, Lb, mu_p, sp, Phi0, doff, m, psi, mode, prior_w,
     return th0 - (stp - stp.detach())
 
 
-def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='auto', iters=20, Lam=0.257,
+_KIN_TO_4PI = {'none': 'on', 'kinetic': 'kin', 'best': 'auto', 'on': 'on', 'kin': 'kin', 'auto': 'auto'}
+
+
+def _norm_4pi_mode(mode):
+    m = _KIN_TO_4PI.get(str(mode))
+    if m is None:
+        raise ValueError(f"solve_kin/mode {mode!r}: expected 'none', 'kinetic', or 'best'")
+    return m
+
+
+def solve_flat_diff(sv, o, Phi0, doff, m, psi, mode='none', iters=20, Lam=0.257,
                     zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, dnll=9.0, exact_hess=True, hess_eps=1e-4):
     """Differentiable production FourPiSolve.solve_flat (exact IFT at the converged optimum).
 
     Inputs match FourPiSolve.solve_flat:
-      o: dict with Y [n, T, 4, 1], Lb [n, 24, 24], optional C [n, 24, 3], dxy [n, 2], z [n], ls [n, 3],
+      o: dict with Y [n, T, 4, 1], Lb [n, 24, 24], dxy [n, 2], z [n], ls [n, 3],
          optional k2 [n, 2, 2], optional delta [n].
-      mode: 'on' (on-through only), 'kin' (kinetic only), or 'auto' (exact production on + kin with dnll selection).
-    Returns dict(th [n, 3] differentiable in Y/Lb/C, sig [n, 3] detached, chi2 [n] detached, kin [n] bool)."""
+      mode: unified solve_kin ('none' [always-on], 'kinetic', 'best' [BIC/dnll-selected]);
+            low-level aliases 'on'/'kin'/'auto' are also accepted.
+    Returns dict(th [n, 3] differentiable in Y/Lb, sig [n, 3] detached, chi2 [n] detached, kin [n] bool)."""
+    mode = _norm_4pi_mode(mode)
     Y = o['Y']
     Lb = o['Lb']
     dt = Y.dtype

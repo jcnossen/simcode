@@ -14,7 +14,7 @@ _CACHE = {}
 
 BN_KEY = 'cmult'
 CS_KEY = 'cov_scale'
-KIN_MODES = ('average', 'none', 'kinetic')
+KIN_MODES = ('none', 'kinetic', 'best')
 
 
 def _mm(A, B):
@@ -210,8 +210,10 @@ def kin_penalty(T):
     return 2.0 * math.log(max(int(T), 2))
 
 
-def model_average(models, temp=1.0, dedup=0.15):
-    """Posterior over fringe modes of one or more models (non-kinetic + kinetic)."""
+def model_average(models, temp=1.0, dedup=0.15, select_best=False):
+    """Posterior over fringe modes of one or more models (non-kinetic + kinetic).
+    When select_best=True (solve_kin='best'), selects the single highest-probability (BIC-penalized)
+    model (always-on vs kinetic) per emitter and forms the fringe posterior over that winning model."""
     Q, Qr, R, S, MU, CH, KN, DF = [], [], [], [], [], [], [], []
     for o, pen, kin in models:
         q_, order = o['nll'].sort(1)
@@ -228,9 +230,10 @@ def model_average(models, temp=1.0, dedup=0.15):
     Q, Qr, R, S, MU, CH, KN, DF = (torch.cat(v, 1) for v in (Q, Qr, R, S, MU, CH, KN, DF))
     n = Q.shape[0]; ar = torch.arange(n, device=Q.device)
     q0, bm = Q.min(1)
+    Qw = torch.where(KN == KN[ar, bm][:, None], Q, torch.full_like(Q, float('inf'))) if (select_best and len(models) > 1) else Q
     q0_safe = torch.where(torch.isfinite(q0), q0, torch.zeros_like(q0))
-    Q_safe = torch.where(torch.isfinite(Q), Q, q0_safe[:, None])
-    w = torch.where(torch.isfinite(Q), torch.exp(-(Q_safe - q0_safe[:, None]) / (2 * temp)), torch.zeros_like(Q))
+    Q_safe = torch.where(torch.isfinite(Qw), Qw, q0_safe[:, None])
+    w = torch.where(torch.isfinite(Qw), torch.exp(-(Q_safe - q0_safe[:, None]) / (2 * temp)), torch.zeros_like(Qw))
     w = w / w.sum(1, keepdim=True).clamp(min=1e-30)
     r_map = R[ar, bm]
     far = ((R - r_map[:, None]) ** 2).sum(-1).sqrt() >= dedup
@@ -247,7 +250,7 @@ def model_average(models, temp=1.0, dedup=0.15):
 
 
 def kin_models(kin, o0, o1, T=6):
-    """Model list for model_average under kinetic mode ('average', 'none', 'kinetic')."""
+    """Model list for model_average under kinetic mode ('none', 'kinetic', 'best')."""
     if kin not in KIN_MODES:
         raise ValueError(f'kin {kin!r}: one of {KIN_MODES}')
     pen = kin_penalty(T)
@@ -255,14 +258,14 @@ def kin_models(kin, o0, o1, T=6):
 
 
 @torch.no_grad()
-def fringe_posterior(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='average', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
+def fringe_posterior(I, Sig, r0, sp, pt, bases, nf=1, box=1.5, kin='none', iters=30, temp=1.0, dedup=0.15, cmult=0.0,
                      compile='off'):
-    """Posterior over fringe starts and kinetic / non-kinetic models."""
+    """Posterior over fringe starts under kinetic mode ('none' [always-on], 'kinetic', or 'best' [BIC-selected])."""
     dr = start_offsets(pt, r0, bases, nf)
     kw = dict(iters=iters, box=box, cmult=cmult, compile=compile)
     o0 = pattern_solve_all(I, Sig, r0, sp, pt, dr, kinetics=False, **kw) if kin != 'kinetic' else None
     o1 = pattern_solve_all(I, Sig, r0, sp, pt, dr, kinetics=True, **kw) if kin != 'none' else None
-    return model_average(kin_models(kin, o0, o1, T=I.shape[1]), temp=temp, dedup=dedup)
+    return model_average(kin_models(kin, o0, o1, T=I.shape[1]), temp=temp, dedup=dedup, select_best=(kin == 'best'))
 
 
 # ------------------------------------------------------------------------------------------------ calibration & top-level API
@@ -314,7 +317,7 @@ def finish(s, I, Sig, r0, sp):
 
 
 @torch.no_grad()
-def solve_emitters(o, pt_win, b, cal, nf=1, kin='average', **opts):
+def solve_emitters(o, pt_win, b, cal, nf=1, kin='none', **opts):
     """Explicit widefield SIMFLUX position solve on front-end outputs (I, L, x, y, lsxy, optional relg)."""
     I, Sig, r0, sp, ph = solve_inputs(o, cal, mm=_mm)
     s = fringe_posterior(I, Sig, r0, sp, C.scale_rel(pt_win[b], o.get('relg')), [r0], nf=nf, box=cal['box'], kin=kin,

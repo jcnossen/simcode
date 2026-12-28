@@ -88,7 +88,7 @@ def test_4pi_iso_fraction_step_and_eval():
     sv = _SmoothFourPiSolve('cpu')
     task = TF4.Framewise4PiTask()
     cfg = dict(TF4.DEFAULTS, batch=8, stage='solve', val_solve=True, w_anchor=0.5, max_solve=16,
-               solve_mode='on', solve_iters=15, solve_zstarts=(0.0,), slope_start=0, slope_ramp=0,
+               solve_kin='none', solve_iters=15, solve_zstarts=(0.0,), slope_start=0, slope_ramp=0,
                slope_gain=0.0, slope_min_count=1, iso_fraction=0.2, iso_weight=1.0,
                iso_photons=[400., 8000.], iso_z_range=[-0.4, 0.4], iso_val_per_bin=4)
     dense_b, iso_b = ISO.split_batch(cfg)

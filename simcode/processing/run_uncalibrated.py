@@ -62,6 +62,8 @@ def build_parser():
     ap.add_argument('--cal', default='', help="solve calibration json of the pass-1 rows (prior_off, ...; simcode.run writes the model's)")
     ap.add_argument('--chunk_list', default='')         # explicit chunk starts, e.g. '12000,60000' (default: all)
     ap.add_argument('--solve_batch', type=int, default=16384)
+    ap.add_argument('--solve_kin', default='none', choices=('none', 'kinetic', 'best'),
+                    help="position-solve kinetics mode: 'none' (always-on, default), 'kinetic' (always fit on/off times), 'best' (BIC-selected)")
     # the model's networks (simcode/detector + simcode/intensity_solve; processing/front.py)
     ap.add_argument('--detector', default='', help='weights of DetectorNet (detector.pt)')
     ap.add_argument('--rule', default='', help='candidate extraction rule (simcode.detector.candidates): merge or decode')
@@ -244,7 +246,8 @@ def _run_stages(a, movie, log):
                 info = dict(X0=int(L['X0']), Y0=int(L['Y0']))
                 tm = {}; t0 = time.time()
                 from simcode.processing.pattern_solve import run_chunk_pattern_solve
-                O = run_chunk_pattern_solve(L, info, Pt, scal1, timing=tm, solve_batch=a.solve_batch, compile=COMPILE)
+                O = run_chunk_pattern_solve(L, info, Pt, scal1, timing=tm, solve_batch=a.solve_batch, compile=COMPILE,
+                                            solve_kin=a.solve_kin)
                 tm['total'] = time.time() - t0
                 U.save(f0, **O, pattern=pf)
                 U.record(f0, tm); save_rt(f'pass2_{tag}', U)
