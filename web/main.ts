@@ -4,7 +4,8 @@ import { liveEstimator } from './live';
 import { installMovieExample } from './example';
 import { acquisitionSettings } from './settings';
 import { mount, download } from 'torch-dense/app';
-import { modulation } from './modulation';
+import { refinePhotometry } from './pixel-photometry';
+import { refinedModulation } from './modulation';
 import {validationPanel} from './cross-validation';
 type InputKind='slide'|'stack';
 let kind:InputKind='slide';
@@ -19,7 +20,23 @@ mount(
     const simulated = simulation()?.modulation;
     if(simulated) download(out,'true-modulation.json',JSON.stringify(simulated),'application/json');
     const schedule = order();
-    if(kind==='slide' && selected.slide) validationPanel(out,selected.slide,r.settings,schedule,document.querySelector<HTMLInputElement>('.random-beads')!.checked);
+    if(kind==='slide' && selected.slide) validationPanel(out,selected.slide,r.settings,schedule);
+    const file=selected[kind];
+    if(!file)throw Error('The selected movie is no longer available.');
+    const fit=await refinePhotometry((await getDevice()).device,file,r,
+      (message,fraction)=>{document.querySelector('[role=status]')!.textContent=message;estimator.refinementProgress(fraction);});
+    estimator.positions(fit);
+    const pixelNm=fit.settings.optics.pixel_um*1000;
+    const relativeMotionNm=fit.drift.map(row=>row.map((v,j)=>
+      (v-fit.drift[0][j])*(j<2?pixelNm:1)));
+    estimator.drift(relativeMotionNm,simulation()?.drift);
+    const old=out.querySelector<HTMLAnchorElement>('a[download="bead-fit.json"]');
+    if(old){
+      const href=URL.createObjectURL(new Blob([JSON.stringify({...fit,
+        coordinates:'xy in pixels; drift rows [dx_px,dy_px,stage_focus_nm relative to bead plane]; intensity[frame][bead] in photons',
+        photometry_method:'overlap-refined bead photometry'})],{type:'application/json'}));
+      URL.revokeObjectURL(old.href);old.href=href;
+    }
     if (schedule.phases < 3) {
       const message = document.createElement('p');
       message.textContent = 'PSF and bead photometry complete. This phase schedule provides fewer than three steps for the harmonic pattern fit.';
@@ -32,7 +49,7 @@ mount(
       out.append(message);
       return;
     }
-    const result = modulation(r, schedule, document.querySelector<HTMLInputElement>('.random-beads')!.checked ? estimator.depthData() : undefined);
+    const result=refinedModulation(fit,schedule,true);
     estimator.pattern(result);
     download(out, 'modulation.json', JSON.stringify(result), 'application/json');
     const table = document.createElement('table');
@@ -115,8 +132,14 @@ mount(
 document.querySelector('#purpose')!.textContent = 'Fit a bead movie to recover the PSF, illumination patterns and field maps.';
 const repoLink = document.createElement('a');
 repoLink.href = 'https://github.com/jcnossen/simcode';
-repoLink.textContent = 'SIMCODE on GitHub';
-document.querySelector('main h1')!.before(repoLink);
+repoLink.textContent = repoLink.href;
+const exampleLink = document.createElement('a');
+exampleLink.href = repoLink.href + '/blob/master/examples/estimate_bead_slide.py';
+exampleLink.textContent = 'Python example: simulate and fit a 2D bead slide';
+const resources = document.createElement('nav');
+resources.setAttribute('aria-label', 'Source and examples');
+resources.append(repoLink, ' · ', exampleLink);
+document.querySelector('main h1')!.before(resources);
 const gpuSubtitle = document.createElement('p');
 gpuSubtitle.className = 'gpu-subtitle';
 document.querySelector('#purpose')!.after(gpuSubtitle);
@@ -130,14 +153,6 @@ getDevice().then(({info}) => {
 }).catch(() => { gpuSubtitle.textContent = 'WebGPU unavailable'; });
 const order = scheduleControls();
 const settings = acquisitionSettings();
-const population = document.createElement('label');
-population.innerHTML = '<input class="random-beads" type="checkbox" checked> Uniformly random bead positions (enable image-power depth estimation)';
-document.querySelector('.pattern-order')!.append(population);
-const randomBeads = population.querySelector('input')!;
-try { randomBeads.checked = !document.cookie.split('; ').includes('simcode_random_beads=0'); } catch {}
-randomBeads.onchange = () => {
-  try { document.cookie = 'simcode_random_beads='+Number(randomBeads.checked)+'; Max-Age=31536000; Path=/; SameSite=Lax'; } catch {}
-};
 const example = installMovieExample(settings, order,()=>framesPerStep.valueAsNumber);
 installSampleChoice();
 
@@ -210,7 +225,7 @@ function installSampleChoice() {
     main.classList.toggle('stack-selected',scan);
     framesPerStep.disabled=step.disabled=!scan;
     example.setMode(kind);
-    const target=exampleBox.querySelector('.example-length')!;
+    const target=exampleBox.querySelector('.pitch-warning')!;
     target.after(example.aberrationControl,example.driftControl,example.densityControl,example.photonControls);
     example.select(selected[kind]);
   }

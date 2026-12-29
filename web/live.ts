@@ -3,7 +3,7 @@ import type { PatternField } from './pattern-field';
 import { moviePupilReport } from 'torch-dense/report';
 import { fitProgress } from './fit-progress';
 import { fieldInspector } from './field-inspector';
-import { MovieDepth } from './movie-depth';
+
 import { PointCloudView } from 'torch-web/ui/pointcloud';
 import { NCOL } from 'torch-web/smlm/movie';
 import { drawZernikeSets } from 'torch-web/ui/zernike-bars';
@@ -187,7 +187,9 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
     const left = width/2 + cloud.cx/pixelNm - W*scale/2 + d[0];
     const top = height/2 + cloud.cy/pixelNm - H*scale/2 + d[1];
     const ctx = cameraLayer.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0,0,W,H);
+    viewer.setRegion(left, top, W*scale, H*scale);
     const {canvas, bin} = viewer.display();
     // Each preview sample is taken at the first camera pixel of its bin.
     const edge = (1-bin)/2;
@@ -222,7 +224,7 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
     Object.assign(marker.style,{left:100*(x0-edge)/(canvas.width*bin)+'%',top:100*(y0-edge)/(canvas.height*bin)+'%',
       width:100*(x1-x0)/(canvas.width*bin)+'%',height:100*(y1-y0)/(canvas.height*bin)+'%'});
   }
-  let imageDepth: MovieDepth | undefined;
+
   let device: GPUDevice;
   let cloud: PointCloudView | undefined;
   let renderedPositions: number[][] | undefined;
@@ -259,9 +261,9 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
   let width = 0,
     height = 0;
   let inspectField: ReturnType<typeof fieldInspector>;
-  function displayPattern(fit?:DisplayField) {
+  function displayPattern(fit?:DisplayField, preliminary=false) {
     const actualField=volume?.field ?? truth?.modulation;
-    inspectField(fit,actualField);
+    inspectField(fit,actualField,preliminary);
     if(!actualField) return;
     const rows:[string, number,number|undefined][]=[];
     actualField.patterns.forEach((p,i)=>{
@@ -284,7 +286,7 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
 
   }
   function overlay(result: ReturnType<typeof modulation>, name: string) {
-    displayPattern(result);
+    displayPattern(result,name==='Preliminary fitted pattern');
     viewer.setPattern((x, y, t) => {
       const p = result.patterns[axisAt(t, schedule)],
         u = (2 * x) / (width - 1) - 1,
@@ -326,15 +328,16 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
       }),1);
     },
     setDimensions(w:number,h:number){ width=w; height=h; },
+    refinementProgress(fraction:number){progress.update(4,fraction);},
     output: () => panel,
-    depthData: () => imageDepth,
+
     period: () => schedule.axes * schedule.phases,
     start(session?: VolumeSession) {
       volume=session; orbit=!!session;
       progress=session?.progress ?? slideProgress;
       selectedFrame=0;
       zRange=[0,1]; trueMotion=undefined; motionFrames=0;
-      imageDepth = undefined;
+
       schedule = getOrder();
       truth = session ? undefined : getTruth();
       panel = document.querySelector<HTMLElement>('.estimator-live') ?? document.createElement('section');
@@ -389,6 +392,13 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
         i => { selectedFrame = i; registerFrame(); if(motionFrames) drawMotion(motionFrames); },
         !!session,
       );
+      viewer.onRegionGesture((dx,dy,factor,anchorX,anchorY) => {
+        if (!cloud || orbit || !renderedPositions) return;
+        cloud.cx += (anchorX*(1-factor)-dx)*cloudCanvas.width*cloud.scale;
+        cloud.cy += (anchorY*(1-factor)-dy)*cloudCanvas.height*cloud.scale;
+        cloud.scale *= factor;
+        cloud.request();
+      });
       const frame = viewer.display().canvas;
       const wrap = document.createElement('div');
       wrap.className = 'movie-with-roi';
@@ -451,8 +461,7 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
       if (truth) {
         const simulation=truth;
         const k=simulation.modulation.patterns[0];
-        const pixelNm=Math.hypot(k.kx_rad_px,k.ky_rad_px)*k.pitch_nm/(2*Math.PI);
-        viewer.setPattern((x,y,t)=>(1+illumination(pixelNm,x,y,t,simulation.schedule))/2,'True simulated pattern',simulation.schedule);
+        viewer.setPattern((x,y,t)=>(1+illumination(simulation.pixelNm,x,y,t,simulation.schedule,k.pitch_nm))/2,'True simulated pattern',simulation.schedule);
       }
       panel.focus({ preventScroll: true });
       panel.scrollIntoView({ block: 'start' });
@@ -472,10 +481,6 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
       progress.update(stage==='read'?0:3,(index-1)/total);
       width = widthArg;
       height = heightArg;
-      if (stage==='read' && schedule.phases>=3) {
-        imageDepth ??= new MovieDepth(width,height,schedule);
-        imageDepth.add(pixels,index-1);
-      }
       viewer.frame(pixels, width, height, index - 1, total, stage === 'fit' ? 'Fitting' : 'Reading');
     },
     status(message:string) {
@@ -491,7 +496,7 @@ export function liveEstimator(getTruth: () => ExampleTruth | undefined, getOrder
       positions(snapshot);
       if (schedule.phases < 3) return;
       try {
-        overlay(modulation(snapshot, schedule, imageDepth), 'Preliminary fitted pattern');
+        overlay(modulation(snapshot, schedule, undefined, true), 'Preliminary fitted pattern');
       } catch {
         /* A later exposure group can resolve an underdetermined pattern. */
       }

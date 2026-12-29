@@ -1,7 +1,7 @@
 import { fieldMaps } from './pattern-field';
 import type { MovieDepth } from './movie-depth';
 import type { PhotometrySnapshot } from 'torch-dense/movie';
-import { axisAt, phaseDegrees, phaseAt, cycle, axisName, defaultSchedule } from './schedule';
+import { axisAt, phaseDegrees, phaseAt, cycle, axisName, defaultSchedule, type Schedule } from './schedule';
 const tau = 2 * Math.PI;
 function fft(a: Float64Array, b: Float64Array) {
   const n = a.length;
@@ -35,7 +35,7 @@ function fft(a: Float64Array, b: Float64Array) {
     }
   }
 }
-function solve(a: number[][], v: number[]) {
+export function solve(a: number[][], v: number[]) {
   const m = a.map((r, i) => [...r, v[i]]),
     n = v.length;
   for (let k = 0; k < n; k++) {
@@ -80,7 +80,11 @@ function robust(x: number[][], y: number[]) {
   }
   return fit;
 }
-function carrier(r: PhotometrySnapshot, cs: number[][]) {
+export interface Spectrum {
+  zoom: Float32Array; center: number[]; bin: number;
+}
+export const carrierSpectra = new WeakMap<object, Spectrum>();
+function carrier(r: PhotometrySnapshot, cs: number[][], capture?: (s: Spectrum) => void) {
   const amplitudes = cs.map((a) => Math.hypot(a[1], a[2])).sort((a, b) => a - b);
   const cap = Math.max(1, amplitudes[Math.floor(0.85 * amplitudes.length)]);
   const scale = 2,
@@ -115,6 +119,10 @@ function carrier(r: PhotometrySnapshot, cs: number[][]) {
     }
     fft(col, ci);
     for (let y = 0; y < n; y++) {
+      if (capture) {
+        re[y*n+x] = col[y];
+        im[y*n+x] = ci[y];
+      }
       const fx = ((x < n / 2 ? x : x - n) * scale) / n,
         fy = ((y < n / 2 ? y : y - n) * scale) / n;
       if (Math.hypot(fx, fy) < 2 / Math.max(r.width, r.height)) continue;
@@ -152,9 +160,46 @@ function carrier(r: PhotometrySnapshot, cs: number[][]) {
         }
       }
   }
+  if (capture) {
+    const zoomSide = 31;
+    const zoom = new Float32Array(zoomSide**2);
+    const bin = scale / n, center = k.map(v => Math.round(v / tau / bin));
+    for (let y=0; y<zoomSide; y++) for (let x=0; x<zoomSide; x++) {
+      const i = ((center[1]+y-15+n)%n)*n + (center[0]+x-15+n)%n;
+      zoom[y*zoomSide+x] = Math.hypot(re[i],im[i]);
+    }
+    capture({zoom,center:center.map(v=>v*bin),bin});
+  }
   return k;
 }
-export function modulation(r: PhotometrySnapshot, schedule = defaultSchedule, image?: MovieDepth) {
+function refineExposurePhases(intensity:number[][], nominal:number[]) {
+  if(nominal.length<6)return nominal;
+  const n=intensity.length,nb=intensity[0].length,phase=nominal.slice();
+  const scale=Array.from({length:nb},(_,j)=>Math.max(1,intensity.reduce((s,row)=>s+row[j],0)/n));
+  for(let it=0;it<16;it++){
+    const rows=phase.map(a=>[1,Math.cos(a),-Math.sin(a)]);
+    const gram=Array.from({length:3},(_,j)=>Array.from({length:3},(_,k)=>rows.reduce((s,r)=>s+r[j]*r[k],0)));
+    let cols:number[][];
+    try{cols=rows.map(r=>solve(gram,r));}catch{return nominal;}
+    const num=Array(n).fill(0),den=Array(n).fill(0);
+    for(let j=0;j<nb;j++){
+      const c=[0,0,0];for(let t=0;t<n;t++)for(let l=0;l<3;l++)c[l]+=cols[t][l]*intensity[t][j]/scale[j];
+      const res=rows.map((r,t)=>intensity[t][j]/scale[j]-dot(r,c));
+      const weight=Math.min(1,.14/Math.max(.001,Math.sqrt(dot(res,res)/n)));
+      for(let t=0;t<n;t++){
+        const g=rows[t][2]*c[1]-rows[t][1]*c[2],wt=weight*Math.min(1,.08/Math.max(.0001,Math.abs(res[t])));
+        num[t]+=res[t]*g*wt;den[t]+=g*g*wt;
+      }
+    }
+    const step=num.map((v,t)=>Math.max(-.3,Math.min(.3,v/Math.max(1,den[t])))),mean=step.reduce((a,b)=>a+b)/n;
+    for(let t=0;t<n;t++)phase[t]+=step[t]-mean;
+  }
+  return phase;
+}
+export function refinedModulation(r: PhotometrySnapshot, schedule:Schedule, showSpectrum=false) {
+  return modulation(r,schedule,undefined,showSpectrum,undefined,true);
+}
+export function modulation(r: PhotometrySnapshot, schedule = defaultSchedule, image?: MovieDepth, showSpectrum = false, dense?: import('./dense-slide').DenseAxis[], refined=false) {
   if (schedule.phases < 3) throw Error('The harmonic pattern fit requires three or more phase steps.');
   if (r.drift.length < schedule.phases * schedule.axes || r.xy.length < 6)
     throw Error('Modulation maps need a full illumination cycle and at least six beads across the field.');
@@ -182,8 +227,10 @@ export function modulation(r: PhotometrySnapshot, schedule = defaultSchedule, im
     };
     let cs = harmonic([0, 0]),
       k = carrier(r, cs);
+    let spectrum: Spectrum | undefined;
+    const capture = showSpectrum ? (s: Spectrum) => { spectrum = s; } : undefined;
     cs = harmonic(k);
-    k = carrier(r, cs);
+    k = carrier(r, cs, schedule.estimatePhases ? undefined : capture);
     cs = harmonic(k);
     if (schedule.estimatePhases) {
       // At a given slot the bead intensity is a sinusoid in spatial position.
@@ -241,11 +288,27 @@ export function modulation(r: PhotometrySnapshot, schedule = defaultSchedule, im
         baseline = cs.map((p) => p[0]);
         if (change < 1e-4) break;
       }
-      k = carrier(r, cs);
+      k = carrier(r, cs, capture);
       cs = harmonic(k);
     }
+    if(dense){
+      k=dense[dir].k;
+      const rows=dense[dir].angles.map(a=>[1,Math.cos(a),-Math.sin(a)]);
+      cs=r.xy.map((_,i)=>regression(rows,frames.map(t=>r.intensity[t][i])));
+    }
+    let exposureAngles=dense?.[dir].angles;
+    let dcThreshold:number[]|undefined;
+    if(refined){
+      exposureAngles=refineExposurePhases(frames.map(t=>r.intensity[t]),
+        frames.map(t=>steps[phaseAt(t,schedule)]+k[0]*r.drift[t][0]+k[1]*r.drift[t][1]));
+      const rows=exposureAngles.map(a=>[1,Math.cos(a),-Math.sin(a)]);
+      cs=r.xy.map((_,i)=>regression(rows,frames.map(t=>r.intensity[t][i])));
+      const gram=Array.from({length:3},(_,j)=>Array.from({length:3},(_,k)=>rows.reduce((s,r)=>s+r[j]*r[k],0)));
+      const gain=5*Math.sqrt(solve(gram,[1,0,0])[0]/Math.max(1,rows.length-3));
+      dcThreshold=cs.map((c,i)=>gain*Math.sqrt(frames.reduce((s,t,j)=>s+(r.intensity[t][i]-dot(c,rows[j]))**2,0)));
+    }
     const valid = cs
-      .map((a, i) => (a[0] > 1 && Math.hypot(a[1], a[2]) > 0.01 * a[0] ? i : -1))
+      .map((a, i) => (a[0] > Math.max(1,dcThreshold?.[i]??0) && Math.hypot(a[1], a[2]) > 0.01 * a[0] ? i : -1))
       .filter((i) => i >= 0);
     if (valid.length < 6) throw Error('Too few modulated beads for a quadratic field fit.');
     const q = (Math.hypot(...k) * r.settings.diameterNm) / (2000 * r.settings.optics.pixel_um);
@@ -283,19 +346,22 @@ export function modulation(r: PhotometrySnapshot, schedule = defaultSchedule, im
       }
     }
     means.push(cs.map((a) => a[0]));
-    return {
+    const pattern = {
       phase_steps_rad: steps,
+      ...(exposureAngles ? { exposure_frames_zero_based: frames, registered_exposure_phase_rad: exposureAngles } : {}),
       kx_rad_px: k[0],
       ky_rad_px: k[1],
       pitch_nm: (tau / Math.hypot(...k)) * r.settings.optics.pixel_um * 1000,
       orientation_deg: ((Math.atan2(k[1], k[0]) * 180) / Math.PI + 360) % 360,
       phase,
-      depth,
+      depth: dense?.[dir].depth ?? depth,
       bead_depth: beadDepth,
-      depth_method: depthTiles ? 'random-bead image power' : 'bead photometry',
-      depth_tiles: depthTiles,
+      depth_method: refined ? 'overlap-refined bead photometry' : dense ? 'drift- and transfer-corrected random-bead image power' : depthTiles ? 'random-bead image power' : 'bead photometry',
+      depth_tiles: dense?.[dir].tiles ?? depthTiles,
       beads: valid.length,
     };
+    if (spectrum) carrierSpectra.set(pattern, spectrum);
+    return pattern;
   });
   const ratios = means.slice(1).map((denom) => {
     const valid = r.xy.map((_, i) => (means[0][i] > 1 && denom[i] > 1 ? i : -1)).filter((i) => i >= 0);
