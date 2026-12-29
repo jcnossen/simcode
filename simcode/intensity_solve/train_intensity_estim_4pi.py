@@ -1,7 +1,7 @@
-"""Trainer of the 4Pi framewise 3-map intensity estimator (framewise_int_4pi.FramewiseIntNet4Pi, arch 'framewise_int_4pi')
+"""Trainer of the 4Pi 3-map intensity estimator (intensity_estim_4pi.IntensityEstimator4Pi, arch 'intensity_estim_4pi')
 in the unified intensity trainer (train_loop.run_intensity_training; single GPU or DDP via torchrun).
 
-Mirrors train_framewise.py (TIRF-SIM) identically:
+Mirrors train_intensity_estim.py (TIRF-SIM) identically:
   - Unbiased 3-map loss (observed 3x3-smoothed pixel_var, pix=0, matched-only own with map_norm='sum', matched-only oth, fp=0)
   - Full 24x24 Cholesky Gaussian NLL (direct_int.nll_int)
   - Scheduled slow per-bin fraction-slope controller with safety freeze and persisted pre_rms / ctl_frozen buffers
@@ -20,11 +20,11 @@ from simcode.detector.infer import load_base
 from simcode.detector.sigma_scale import load as load_scale
 from simcode.detector.sim4pi import Sim4Pi
 from . import direct_int as DI
-from . import framewise_int_4pi as F4
+from . import intensity_estim_4pi as F4
 from . import isolated_crlb as ISO
 from .emitter_net import save_intensity_net
 from .train_fourpi_direct import _slope_terms
-from .train_framewise import slope_schedule, slow_slope_lambdas, step_slow_slope_controller, update_slope_freeze
+from .train_intensity_estim import slope_schedule, slow_slope_lambdas, step_slow_slope_controller, update_slope_freeze
 from .train_loop import run_intensity_training
 
 DEFAULTS = dict(
@@ -36,7 +36,7 @@ DEFAULTS = dict(
     freeze_lt02=0.03, freeze_rms_rise=0.15, map_norm='sum', slope_bins=list(DI.SLOPE_BINS), slope_min_count=32,
     slope_norm='est', slope_floor=0.1, keep_checkpoints=True, init_from=None,
     rn_maps=None, rn_map_prob=0.85, bright_jit=0.0,
-    # Stage-2 differentiable 3D 4Pi-SIMFLUX position-solve fine-tuning (1:1 mirror of train_framewise.py)
+    # Stage-2 differentiable 3D 4Pi-SIMFLUX position-solve fine-tuning (1:1 mirror of train_intensity_estim.py)
     stage='maps', val_solve=False, w_anchor=0.5, max_solve=512,
     solve_kin='none', solve_iters=20, solve_coh=1.0, solve_zstarts=(-0.5, 0.0, 0.5),
     solve_sig_floor_xy=0.02, solve_sig_floor_z=0.002, px_nm=108.33,
@@ -139,8 +139,8 @@ def make_sim4pi(cfg, seed, batch):
                   label_min=cfg['label_min'], photon_label=cfg['photon_label'], need_bg=False)
 
 
-class Framewise4PiTask:
-    weight_stem = 'framewise_int_4pi'
+class IntensityEstimator4PiTask:
+    weight_stem = 'intensity_estim_4pi'
     use_tensorboard = True
     stage = 'maps'
     val_solve = False
@@ -155,7 +155,7 @@ class Framewise4PiTask:
         self.dense_batch, self.iso_batch = ISO.split_batch(cfg)
         self.A, _ = load_base(cfg['base'], dev)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
-        net = F4.FramewiseIntNet4Pi(**cfg['model']).to(dev)
+        net = F4.IntensityEstimator4Pi(**cfg['model']).to(dev)
         if cfg.get('init_from'):
             from .emitter_net import load_intensity_net
             n0, _ = load_intensity_net(cfg['init_from'], dev='cpu')
@@ -172,7 +172,7 @@ class Framewise4PiTask:
         self.sv_train_bank = None
         self.ctl_net = net
         self.cur_step = 0
-        meta = dict(arch='framewise_int_4pi', wls_free=True, model=net.kwargs(), init_from=cfg.get('init_from'),
+        meta = dict(arch='intensity_estim_4pi', wls_free=True, model=net.kwargs(), init_from=cfg.get('init_from'),
                     stage=self.stage, base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'], modality='fourpi',
                     p_val=cfg['p_val'], photon_label=cfg['photon_label'], label_min=cfg['label_min'],
                     units='I [T, C]: photoelectrons of the emitter inside the K x K native support per frame and channel')
@@ -453,7 +453,7 @@ def main(argv=None):
         if getattr(a, k) is not None:
             cfg[k] = getattr(a, k)
     cfg.setdefault('title', f'int framewise4pi-{Path(cfg["out"]).name}')
-    run_intensity_training(Framewise4PiTask(), cfg)
+    run_intensity_training(IntensityEstimator4PiTask(), cfg)
 
 
 if __name__ == '__main__':

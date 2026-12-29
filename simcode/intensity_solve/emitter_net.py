@@ -257,12 +257,12 @@ def build_intensity_net(arch, **kwargs):
     if arch == 'hybrid_int':
         from .hybrid_int import HybridIntNet
         return HybridIntNet(**kwargs)
-    if arch == 'framewise_int':
-        from .framewise_int import FramewiseIntNet
-        return FramewiseIntNet(**kwargs)
-    if arch == 'framewise_int_4pi':
-        from .framewise_int_4pi import FramewiseIntNet4Pi
-        return FramewiseIntNet4Pi(**kwargs)
+    if arch in ('intensity_estim', 'framewise_int'):
+        from .intensity_estim import IntensityEstimator
+        return IntensityEstimator(**kwargs)
+    if arch in ('intensity_estim_4pi', 'framewise_int_4pi'):
+        from .intensity_estim_4pi import IntensityEstimator4Pi
+        return IntensityEstimator4Pi(**kwargs)
     raise ValueError(f'unknown intensity net arch {arch!r}')
 
 

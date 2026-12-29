@@ -427,6 +427,102 @@ def prep_mt(a):
     lg(f'-> {CACHE}/mt.npz')
 
 
+def _fourpi_psf_crlb_panel_data(
+    psf_path='/mnt/data/dmdsf/simcode2_out/fourpi_psf_angle/psf/NPC_pol_angCt_a0.json',
+    pat_path='/mnt/data/dmdsf/simcode2_out/fourpi_v5/work/smlm/diag/pattern_MT.json',
+    coh=1.2209, N_ph=2000.0, b_pfpc=1.0,
+):
+    """Compute calibrated 4Pi astigmatic PSF x-z slices and phase-averaged Poisson CRLB over z in [-500, +500] nm."""
+    import math
+    import torch
+    from simcode.psf import fourpi_state, fourpi_spline, fourpi_component
+
+    st = fourpi_state(psf_path)
+    pat = json.load(open(pat_path))
+    sp = fourpi_spline(st, roisize=15, device='cpu')
+    P, mid, sub, nz = 15, 7, 4, 101
+    zs = torch.linspace(-0.5, 0.5, nz)
+    xz_astig = np.zeros((nz, P * sub), dtype=np.float64)
+    xz_ch0 = np.zeros((nz, P * sub), dtype=np.float64)
+    for s in range(sub):
+        dx = -(s - (sub - 1) / 2.0) / sub
+        pos = torch.zeros(nz, 3)
+        pos[:, 0] = dx
+        pos[:, 2] = zs
+        inc = torch.stack([fourpi_component(sp, 0, c, pos, False) for c in range(4)], 1)
+        cr = torch.stack([fourpi_component(sp, 1, c, pos, False) for c in range(4)], 1) * coh
+        g4 = (inc + cr).clamp(min=0.0)
+        xz_astig[:, s::sub] = inc.sum(1)[:, mid, :].numpy()
+        xz_ch0[:, s::sub] = g4[:, 0, mid, :].numpy()
+    half_x_nm = (P * PX) / 2.0
+    c0 = int(round((half_x_nm - 640.0) / (PX / sub)))
+    c1 = P * sub - c0
+
+    z_c = torch.linspace(-0.5, 0.5, 51)
+    pos_c = torch.zeros(len(z_c), 3)
+    pos_c[:, 2] = z_c
+    ev = [[fourpi_component(sp, k, c, pos_c, True) for c in range(4)] for k in range(3)]
+    def _stack(k):
+        return [torch.stack([ev[k][c][j] for c in range(4)], 1).numpy() for j in range(4)]
+    i0, i0x, i0y, i0z = _stack(0)
+    c1k, c1x, c1y, c1z = [a * coh for a in _stack(1)]
+    s1k, s1x, s1y, s1z = [a * coh for a in _stack(2)]
+    k_vec = np.array([pat['angle0']['k'], pat['angle1']['k']], dtype=np.float64)
+    m_vec = np.array([pat['angle0']['m_median'], pat['angle1']['m_median']], dtype=np.float64)
+    B_tot = b_pfpc * 6.0 * 4.0
+
+    def _crlb5(mu, dmu):
+        inv = 1.0 / np.maximum(mu, 1e-12)
+        fd = dmu.reshape(dmu.shape[0], -1)
+        F = (fd * inv.reshape(1, -1)) @ fd.T
+        return np.sqrt(np.diag(np.linalg.inv(F)))
+
+    ast_sx, ast_sy, ast_sz, sf_sx, sf_sy, sf_sz = [], [], [], [], [], []
+    for iz in range(len(z_c)):
+        g = np.maximum(i0[iz].sum(0), 0.0)
+        gx, gy, gz = i0x[iz].sum(0), i0y[iz].sum(0), i0z[iz].sum(0)
+        ca = _crlb5(N_ph * g + B_tot, np.stack([N_ph * gx, N_ph * gy, N_ph * gz, g, np.ones_like(g)], 0))
+        ast_sx.append(float(ca[0] * PX)); ast_sy.append(float(ca[1] * PX)); ast_sz.append(float(ca[2] * 1000.0))
+        csf_list = []
+        for iphi in range(8):
+            phi = iphi * (2.0 * math.pi / 8.0)
+            cp, sp_ = math.cos(phi), math.sin(phi)
+            g4 = np.maximum(i0[iz] + cp * c1k[iz] + sp_ * s1k[iz], 0.0)
+            g4x = i0x[iz] + cp * c1x[iz] + sp_ * s1x[iz]
+            g4y = i0y[iz] + cp * c1y[iz] + sp_ * s1y[iz]
+            g4z = i0z[iz] + cp * c1z[iz] + sp_ * s1z[iz]
+            for ipsi in range(6):
+                psi0 = ipsi * (2.0 * math.pi / 18.0)
+                mu_l, dx_l, dy_l, dz_l, dN_l, db_l = [], [], [], [], [], []
+                for t in range(6):
+                    ang = t // 3
+                    psi = psi0 + (t % 3) * (2.0 * math.pi / 3.0)
+                    kx, ky = k_vec[ang, 0], k_vec[ang, 1]
+                    m_ = m_vec[ang]
+                    pt = (1.0 / 6.0) * (1.0 + m_ * math.cos(psi))
+                    dpx = -(1.0 / 6.0) * m_ * kx * math.sin(psi)
+                    dpy = -(1.0 / 6.0) * m_ * ky * math.sin(psi)
+                    mu_l.append(N_ph * pt * g4 + b_pfpc)
+                    dx_l.append(N_ph * (dpx * g4 + pt * g4x))
+                    dy_l.append(N_ph * (dpy * g4 + pt * g4y))
+                    dz_l.append(N_ph * pt * g4z)
+                    dN_l.append(pt * g4)
+                    db_l.append(np.ones_like(g4))
+                csf = _crlb5(np.stack(mu_l, 0), np.stack([np.stack(dx_l, 0), np.stack(dy_l, 0), np.stack(dz_l, 0), np.stack(dN_l, 0), np.stack(db_l, 0)], 0))
+                csf_list.append(csf[:3])
+        cm = np.mean(csf_list, 0)
+        sf_sx.append(float(cm[0] * PX)); sf_sy.append(float(cm[1] * PX)); sf_sz.append(float(cm[2] * 1000.0))
+
+    return dict(
+        xz_astig=xz_astig[:, c0:c1], xz_ch0=xz_ch0[:, c0:c1], ext_xz=(-640.0, 640.0, -500.0, 500.0),
+        z_nm=(z_c.numpy() * 1000.0).tolist(),
+        ast_sx=ast_sx, ast_sy=ast_sy, ast_sz=ast_sz,
+        sf_sx=sf_sx, sf_sy=sf_sy, sf_sz=sf_sz,
+        N_ph=N_ph, b_pfpc=b_pfpc, B_tot=B_tot, coh=coh,
+        k_vec=k_vec.tolist(), m_vec=m_vec.tolist(),
+    )
+
+
 def fig_mt(a):
     import showcase_real_mt as SR, fig_cl as FC
     P4 = a.work
@@ -485,27 +581,34 @@ def fig_mt(a):
             ax.imshow(zrgb(U['x'], U['y'], U['z'] - zc, cc[0] - s / 2, cc[1] - s / 2, s, 4.0, (-zh, zh), 1.0)); noaxis(ax)
             n = int(inrect(U['x'], U['y'], zr_).sum())
             ax.set_title(f"{ZT[k]}" + (f"\nFRC {FRCm[k]:.1f} nm" if r == 0 else '') + f"\nzoom {r + 1}: {n:,} locs", fontsize=5.6, pad=2, color=COL[k])
-            if r == 1:
-                sec = G['section']
-                for v in (sec['a0'], sec['a1']):
-                    q = (v - (cc[1] if sec['along'] == 'x' else cc[0]) + s / 2) / 4.0
-                    (ax.axhline if sec['along'] == 'x' else ax.axvline)(q, color='w', lw=0.5, ls=':')
             if i == 0: scalebar(ax, 200 / s, '200 nm', x=0.2); letter(ax, 'cd'[r], -0.08, 1.3)
-    # (e) section through zoom 2: three methods
-    sec = G['section']; cc, s = zooms[1]
-    ye = 0.40; he = 0.105; we = 0.19; xe = [0.075, 0.28, 0.485]
-    for i, k in enumerate(K3):
-        U = T[k]
-        if sec['along'] == 'x': m = (U['y'] >= sec['a0']) & (U['y'] < sec['a1']); al = U['x'][m] - (cc[0] - s / 2)
-        else: m = (U['x'] >= sec['a0']) & (U['x'] < sec['a1']); al = U['y'][m] - (cc[1] - s / 2)
-        ax = fig.add_axes([xe[i], ye, we, he])
-        im = dens(al, U['z'][m] - zc, 0, s, -zh, zh, 6.0, 1.0)
-        ax.imshow(im[::-1], cmap='Greys_r', extent=(0, s / 1000, -zh, zh), aspect='auto', vmin=0, vmax=1)
-        ax.set_yticks([-100, 0, 100]); ax.tick_params(length=2, pad=1); ax.set_xticks([0, 0.5, 1.0])
-        ax.set_xlabel(f"{sec['along']} along zoom 2 (µm)", labelpad=1)
-        if i == 0: ax.set_ylabel('z (nm)', labelpad=1); letter(ax, 'e', -0.04)
-        else: ax.set_yticklabels([])
-        ax.set_title(f"{LAB[k]}\n({int(m.sum()):,} locs)", fontsize=6.3, pad=2, color=COL[k])
+    # (e) calibrated astigmatic & 4Pi PSF (x-z) + Poisson CRLB over z (Astigmatic SMLM vs 4Pi-SIMFLUX)
+    pe = _fourpi_psf_crlb_panel_data()
+    ye = 0.40; he = 0.145
+    axE1 = fig.add_axes([0.075, ye, 0.125, he])
+    axE1.imshow(pe['xz_astig'], origin='lower', cmap='inferno', extent=pe['ext_xz'], aspect='auto', vmin=0, vmax=pe['xz_astig'].max())
+    axE1.set_xticks([-500, 0, 500]); axE1.set_yticks([-400, 0, 400]); axE1.tick_params(length=2, pad=1)
+    axE1.set_xlabel('x (nm)', labelpad=1); axE1.set_ylabel('z (nm)', labelpad=1)
+    axE1.set_title('Astigmatic PSF (x-z)', fontsize=6.1, pad=2); letter(axE1, 'e', -0.154, 1.04)
+
+    axE2 = fig.add_axes([0.212, ye, 0.125, he])
+    axE2.imshow(pe['xz_ch0'], origin='lower', cmap='inferno', extent=pe['ext_xz'], aspect='auto', vmin=0, vmax=pe['xz_ch0'].max())
+    axE2.set_xticks([-500, 0, 500]); axE2.set_yticks([-400, 0, 400]); axE2.set_yticklabels([]); axE2.tick_params(length=2, pad=1)
+    axE2.set_xlabel('x (nm)', labelpad=1)
+    axE2.set_title('4Pi PSF, ch. 0 (x-z)', fontsize=6.1, pad=2)
+
+    axE3 = fig.add_axes([0.398, ye, 0.272, he])
+    axE3.plot(pe['z_nm'], pe['ast_sz'], color=COL['gt'], lw=1.25, ls='-', label='Astig. SMLM $\\sigma_z$')
+    axE3.plot(pe['z_nm'], pe['ast_sx'], color=COL['gt'], lw=0.95, ls='--', label='Astig. SMLM $\\sigma_x$')
+    axE3.plot(pe['z_nm'], pe['sf_sz'],  color=COL['cl'], lw=1.25, ls='-', label='4Pi-SIMFLUX $\\sigma_z$')
+    axE3.plot(pe['z_nm'], pe['sf_sx'],  color=COL['cl'], lw=0.95, ls='--', label='4Pi-SIMFLUX $\\sigma_x$')
+    axE3.set_xlim(-500, 500); axE3.set_ylim(0, 35)
+    axE3.set_xticks([-500, -250, 0, 250, 500]); axE3.set_yticks([0, 10, 20, 30])
+    axE3.tick_params(length=2, pad=1)
+    axE3.set_xlabel('z (nm)', labelpad=1); axE3.set_ylabel('CRLB (nm)', labelpad=1)
+    axE3.set_title('CRLB (N = 2,000 ph, B = 24 ph/px)', fontsize=6.1, pad=2)
+    axE3.grid(alpha=0.25, lw=0.4)
+    axE3.legend(loc='upper right', ncol=2, frameon=False, fontsize=4.5, handlelength=1.35, columnspacing=0.6, labelspacing=0.15, borderaxespad=0.1)
     # (f) FRC resolution vs frames (box 0 = the region of the zoom-1 FRC values)
     ax = fig.add_axes([0.755, ye, 0.23, 0.205]); frc_timeline_panel(ax, FT, K3, FT['N'][-1])
     ax.legend(loc='upper right', frameon=False, fontsize=5.0, handlelength=1.8, borderaxespad=0.1, labelspacing=0.15)
@@ -548,6 +651,7 @@ def fig_mt(a):
                n_overview=int(Z['ov_n']), n_rows_region={k: int(inreg(T[k]).sum()) for k in K3}, info=info, lines={k: LAB[k] for k in K3},
                reference_json=f'{P4}/fig/MT_selection_curves_{HEAD}_full.json',
                frc_titles_nm=FRCm, frc_first_crossing_nm=FRC1,
+               panel_e_psf_crlb={k: v for k, v in pe.items() if k not in ('xz_astig', 'xz_ch0')},
                panel_f_frc_vs_frames=dict(frc_box_nm=list(map(float, cores[0])), frames=FT['N'], frc_nm=FT['frc'], frc_first_nm=FT['frc_first'], n_locs=FT['n'], summary=TS,
                                           rule='first N frames; halves = alternating blocks of min(500, N/12) six-frame windows; frc(px=4, units=nm) curve; frc_nm = sustained interpolated crossing (drawn, titles), frc_first_nm = first crossing (earlier titles)'),
                reference_operating_points={k: {q: ref['operating_points'][o].get(q) for q in ('n_keep', 'fwhm_lat', 'fwhm_ax', 'dip', 'dafl', 'dafl_2_4k', 'fringe_hop', 'frc')}
@@ -573,9 +677,11 @@ def caption_mt(v):
          "(x-y, over the whole region of b = box 0; 4 nm histogram pixels, two halves = alternating blocks of 500 six-frame windows, ring FRC smoothed over 5 rings, 1/7 threshold, crossing interpolated between rings and taken where the curve stays below 1/7 for 0.01 /nm (the sustained rule of all FRC values in the 4Pi figures, also the simulation's); simcode/evaluation/frc.py); in the zooms (c, d) the matched count is taken "
          "WITHIN each zoom (the most precise 4Pi-SIMCODE localizations of that zoom, as many as 4Pi-SIMFLUX has there: "
          + ' / '.join(f"{q['n']:,} (combined precision <= {q['threshold_nm']:.2f} nm)" for q in v['zoom_matched'])
-         + " for zooms 1 / 2); everywhere else (e-h, numbers) it is the global match over boxes 0 and 1. "
-         f"(d) Zoom 2, microtubules overlapping in x-y at different heights; dotted: the {int(G['section']['a1'] - G['section']['a0'])} nm strip of e. "
-         f"(e) {G['section']['along']}-z sections along that strip. (f) " + timeline_caption(v['panel_f_frc_vs_frames']['summary'], 'box 0 = the region of b, as the FRC in c', v['panel_f_frc_vs_frames']['frames'][-1]) + " "
+         + " for zooms 1 / 2); everywhere else (f-h, numbers) it is the global match over boxes 0 and 1. "
+         "(d) Zoom 2, microtubules overlapping in x-y at different heights. "
+         "(e) Calibrated astigmatic PSF x-z cross-section (incoherent 4-channel sum, left), single 4Pi interference channel (ch. 0, middle), "
+         "and phase-averaged Poisson CRLB over z (right, N = 2,000 collected photons, B = 24 ph/px total background = 1 ph/px/frame/channel across "
+         "6 frames x 4 channels) comparing Astigmatic SMLM and 4Pi-SIMFLUX (solid: axial sigma_z, dashed: lateral sigma_x). (f) " + timeline_caption(v['panel_f_frc_vs_frames']['summary'], 'box 0 = the region of b, as the FRC in c', v['panel_f_frc_vs_frames']['frames'][-1]) + " "
          f"(g) Tube cross-section pooled over {P['net']['nseg']} isolated straight segments in "
          "boxes 0 and 1 (in-plane offset across the tube x axial offset, each segment's own centre line). (h) Lateral and axial profiles of g with their "
          "FWHM (dashed: 4Pi-SIMCODE); valley / peak = the lowest count between the two walls of the hollow tube divided by the lower wall peak "

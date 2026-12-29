@@ -1,11 +1,11 @@
-"""Trainer of the framewise 3-map intensity estimator (framewise_int.FramewiseIntNet, arch 'framewise_int', TIRF-SIM) in the unified
+"""Trainer of the 3-map intensity estimator (intensity_estim.IntensityEstimator, arch 'intensity_estim', TIRF-SIM) in the unified
 intensity trainer (train_loop.run_intensity_training; single GPU or DDP via torchrun).
 
-  python -m simcode.intensity_solve.train_framewise --config RUN/run.json [--steps N --batch B --out DIR]
-  torchrun --nproc_per_node=2 -m simcode.intensity_solve.train_framewise --config RUN/run.json
+  python -m simcode.intensity_solve.train_intensity_estim --config RUN/run.json [--steps N --batch B --out DIR]
+  torchrun --nproc_per_node=2 -m simcode.intensity_solve.train_intensity_estim --config RUN/run.json
 
 Per step: SimWindow scenes (record_psf + record_em), ONE pass of the frozen DetectorNet -> detections at p >= p_min_train AND its
-shared per-frame features -> FramewiseIntNet -> hybrid_int.hybrid_loss (map terms in noise units, raw-frame pixel likelihood, joint NLL;
+shared per-frame features -> IntensityEstimator -> hybrid_int.hybrid_loss (map terms in noise units, raw-frame pixel likelihood, joint NLL;
 no window-sum ratio penalty) + the truth-only binned fraction-slope term with a SCHEDULED weight per bin:
   steps < slope_start (2000): 0 (slopes logged); slope_start .. + slope_ramp (2000): linear ramp 0 -> w_slope (0.8);
   after the ramp (slope_mode 'slow'): per bin lam <- clamp(lam + slope_gain (|EMA slope - 1| - slope_tol), slope_lam_min, slope_lam_max)
@@ -15,7 +15,7 @@ no window-sum ratio penalty) + the truth-only binned fraction-slope term with a 
 Validation: as train_hybrid + I_rel_rmse of the crowding splits (isolated nn > 8 px / nn > 4 px / crowded nn <= 4 px / close pair:
 second label within 1.5 px of the detection) and the controller state.
 
-Config keys: those of train_hybrid (model = FramewiseIntNet kwargs) + slope_mode ('slow' | 'fixed'), w_slope (0.8), slope_start (2000),
+Config keys: those of train_hybrid (model = IntensityEstimator kwargs) + slope_mode ('slow' | 'fixed'), w_slope (0.8), slope_start (2000),
 slope_ramp (2000), slope_gain (0.01), slope_every (10), slope_ema_beta (0.99), slope_tol (0.03), slope_lam_min (0.2), slope_lam_max (5),
 freeze_lt02 (0.03), freeze_rms_rise (0.15), map_norm ('sum': own / others map terms summed over the support pixels
 per frame; 'mean': per pixel as tirf_h1).
@@ -38,7 +38,7 @@ from simcode.detector.sigma_scale import load as load_scale
 from . import direct_int as DI
 from . import hybrid_int as HI
 from . import isolated_crlb as ISO
-from .framewise_int import FramewiseIntNet
+from .intensity_estim import IntensityEstimator
 from .train_hybrid import HybridIntensityTask, make_sim
 from .train_loop import run_intensity_training
 
@@ -122,8 +122,8 @@ def update_slope_freeze(net, ctl, res, cur_step, cfg):
     res['pre_slope_sum_rms'] = float(ctl.pre_rms)
 
 
-class FramewiseIntensityTask(HybridIntensityTask):
-    weight_stem = 'framewise_int'
+class IntensityEstimatorTask(HybridIntensityTask):
+    weight_stem = 'intensity_estim'
 
     def setup(self, cfg, di):
         dev = di['dev']
@@ -131,7 +131,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
         self.dense_batch, self.iso_batch = ISO.split_batch(cfg)
         self.A, _ = load_base(cfg['base'], dev)
         self.cal = load_scale(cfg['sigma_scale']) if cfg.get('sigma_scale') else None
-        net = FramewiseIntNet(**cfg['model']).to(dev)
+        net = IntensityEstimator(**cfg['model']).to(dev)
         self.stage = cfg.get('stage', 'intensity')
         if self.stage not in ('intensity', 'solve'):
             raise ValueError(f"stage {self.stage!r}: 'intensity' or 'solve'")
@@ -149,7 +149,7 @@ class FramewiseIntensityTask(HybridIntensityTask):
         self.keep = bool(cfg.get('keep_checkpoints', True))
         self.ctl_net = net
         self.cur_step = 0
-        meta = dict(arch='framewise_int', model=net.kwargs(), stage=self.stage, init_from=cfg.get('init_from'),
+        meta = dict(arch='intensity_estim', model=net.kwargs(), stage=self.stage, init_from=cfg.get('init_from'),
                     base=cfg['base'], sigma_scale=cfg.get('sigma_scale'), live=cfg['live'],
                     modality='tirf', p_val=cfg['p_val'], photon_label=cfg['photon_label'], label_min=cfg['label_min'], calib=cfg.get('calib'),
                     units='I [T]: photoelectrons of the emitter inside the K x K support (and the FOV) per frame')
@@ -420,8 +420,8 @@ def main(argv=None):
     for k in ('steps', 'batch', 'out'):
         if getattr(a, k) is not None:
             cfg[k] = getattr(a, k)
-    cfg.setdefault('title', f'int framewise-{Path(cfg["out"]).name}')
-    run_intensity_training(FramewiseIntensityTask(), cfg)
+    cfg.setdefault('title', f'int estim-{Path(cfg["out"]).name}')
+    run_intensity_training(IntensityEstimatorTask(), cfg)
 
 
 if __name__ == '__main__':

@@ -3,9 +3,9 @@ import math
 import torch
 
 from simcode.intensity_solve import direct_int as DI
-from simcode.intensity_solve import framewise_int_4pi as F4
+from simcode.intensity_solve import intensity_estim_4pi as F4
 from simcode.intensity_solve import isolated_crlb as ISO
-from simcode.intensity_solve import train_framewise_4pi as TF4
+from simcode.intensity_solve import train_intensity_estim_4pi as TF4
 
 
 def _naive_fisher_crlb(pos_derivs, signal, bg, N):
@@ -52,9 +52,9 @@ def test_poisson_crlb_matches_naive_2d_and_3d():
 
 
 def test_4pi_iso_fraction_step_and_eval():
-    """End-to-end CPU check of Framewise4PiTask Stage-2 training + eval with iso_fraction=0.2."""
+    """End-to-end CPU check of IntensityEstimator4PiTask Stage-2 training + eval with iso_fraction=0.2."""
     from tests.test_fourpi_diff import _SmoothFourPiSolve
-    from tests.test_framewise_int_4pi import _batch_4pi
+    from tests.test_intensity_estim_4pi import _batch_4pi
 
     torch.manual_seed(17)
     dense = _batch_4pi(B=2, T=6, C=4, H=24, W=24, n=4, K=11, cin_det=8, seed=1)
@@ -82,11 +82,11 @@ def test_4pi_iso_fraction_step_and_eval():
     dense['iso'] = iso_raw
     dense['step'] = 1
 
-    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+    net = F4.IntensityEstimator4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
                                 own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
     torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
     sv = _SmoothFourPiSolve('cpu')
-    task = TF4.Framewise4PiTask()
+    task = TF4.IntensityEstimator4PiTask()
     cfg = dict(TF4.DEFAULTS, batch=8, stage='solve', val_solve=True, w_anchor=0.5, max_solve=16,
                solve_kin='none', solve_iters=15, solve_zstarts=(0.0,), slope_start=0, slope_ramp=0,
                slope_gain=0.0, slope_min_count=1, iso_fraction=0.2, iso_weight=1.0,

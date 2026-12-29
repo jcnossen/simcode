@@ -1,10 +1,10 @@
-"""CPU unit tests of the 4Pi framewise 3-map intensity estimator (framewise_int_4pi, train_framewise_4pi)."""
+"""CPU unit tests of the 4Pi 3-map intensity estimator (intensity_estim_4pi, train_intensity_estim_4pi)."""
 import math
 import torch
 
 from simcode.intensity_solve import direct_int as DI
-from simcode.intensity_solve import framewise_int_4pi as F4
-from simcode.intensity_solve import train_framewise_4pi as TF4
+from simcode.intensity_solve import intensity_estim_4pi as F4
+from simcode.intensity_solve import train_intensity_estim_4pi as TF4
 from simcode.intensity_solve.emitter_net import save_intensity_net
 from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
 
@@ -52,7 +52,7 @@ def _batch_4pi(B=2, T=6, C=4, H=24, W=24, n=6, K=11, cin_det=8, seed=0):
 def test_framewise_4pi_forward_backward_empty_and_reload(tmp_path):
     torch.manual_seed(0)
     v = _batch_4pi(cin_det=8)
-    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+    net = F4.IntensityEstimator4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
                                 own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2)
     torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
     net.train()
@@ -79,13 +79,13 @@ def test_framewise_4pi_forward_backward_empty_and_reload(tmp_path):
 
     # Save & reload via load_fourpi_intensity_net
     net.pre_rms.fill_(0.33); net.ctl_frozen.fill_(1.0)
-    wp = tmp_path / 'framewise_int_4pi.pt'
+    wp = tmp_path / 'intensity_estim_4pi.pt'
     save_intensity_net(wp, net, dict(model=net.kwargs(), wls_free=True))
     net2, meta2 = load_fourpi_intensity_net(wp, dev='cpu')
-    assert meta2['arch'] == 'framewise_int_4pi' and abs(float(net2.pre_rms) - 0.33) < 1e-6 and float(net2.ctl_frozen) == 1.0
+    assert meta2['arch'] == 'intensity_estim_4pi' and abs(float(net2.pre_rms) - 0.33) < 1e-6 and float(net2.ctl_frozen) == 1.0
 
     # Task step_loss on non-empty and empty batches (DDP safety)
-    task = TF4.Framewise4PiTask()
+    task = TF4.IntensityEstimator4PiTask()
     cfg = dict(TF4.DEFAULTS, w_slope=0.8, slope_start=0, slope_ramp=10, slope_min_count=1)
     task.cfg = cfg; task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1)
     task.w = {}
@@ -99,7 +99,7 @@ def test_framewise_4pi_per_ch_scale_independence(tmp_path):
     """With per_ch_scale=True, perturbing channel 3 pixels & read-noise leaves channel 0 bg/em bit-identical."""
     torch.manual_seed(7)
     v = _batch_4pi(cin_det=8)
-    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+    net = F4.IntensityEstimator4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
                                 own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
     net.eval()
     with torch.no_grad():
@@ -138,11 +138,11 @@ def test_framewise_4pi_stage2_solve_loss_and_eval():
     v['on_all'] = torch.ones(m)
     v['lut_i'] = torch.zeros(m, dtype=torch.long)
 
-    net = F4.FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
+    net = F4.IntensityEstimator4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
                                 own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
     torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
     sv = _SmoothFourPiSolve('cpu')
-    task = TF4.Framewise4PiTask()
+    task = TF4.IntensityEstimator4PiTask()
     cfg = dict(TF4.DEFAULTS, stage='solve', val_solve=True, w_anchor=0.5, max_solve=16,
                solve_iters=15, solve_zstarts=(0.0,), slope_start=0, slope_ramp=0, slope_gain=0.0, slope_min_count=1)
     task.cfg = cfg; task.stage = 'solve'; task.val_solve = True
@@ -171,8 +171,8 @@ def test_framewise_4pi_cov_pool_per_frame_and_compat(tmp_path):
     v = _batch_4pi(cin_det=8)
     kw = dict(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=16,
               own_mode='free', bf16=False, cov_hidden=32, chunk=3, dil=2, per_ch_scale=True)
-    net_mean = F4.FramewiseIntNet4Pi(**kw)
-    net_pf = F4.FramewiseIntNet4Pi(**kw, cov_pool='per_frame')
+    net_mean = F4.IntensityEstimator4Pi(**kw)
+    net_pf = F4.IntensityEstimator4Pi(**kw, cov_pool='per_frame')
     assert 'cov_pool' not in net_mean.kwargs()
     assert net_pf.kwargs()['cov_pool'] == 'per_frame'
     assert net_mean.cov[0].in_features == 16 + 24 + 1 + 3 + 1 + 1 + 2

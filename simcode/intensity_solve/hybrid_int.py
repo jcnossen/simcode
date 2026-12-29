@@ -191,7 +191,7 @@ def own_targets(sc, gi, ctr, K, T0, T):
 def prepare(S, A, sc, p_min, K=41, calibration=None, feats=False):
     """TIRF SimWindow scene (rs.record_psf, rs.record_em on) -> batch dict for HybridIntNet: frames, rn2, truth maps, all detections
     at p >= p_min (matched: true own map, It, position truth; unmatched: zero own map). feats: also 'S' = the detector's shared
-    per-frame features [B, T, C_s, H, W] of the same detection pass (framewise_int)."""
+    per-frame features [B, T, C_s, H, W] of the same detection pass (intensity_estim)."""
     from .templates import match_rows
     lab = S.labels(sc)
     frames = S.window_frames(sc)

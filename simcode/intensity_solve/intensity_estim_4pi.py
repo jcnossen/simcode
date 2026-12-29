@@ -1,5 +1,5 @@
-"""4Pi 'Framewise 3-map' intensity estimator (FramewiseIntNet4Pi, arch 'framewise_int_4pi', T = 6 frames, C = 4 native channels, d = 3):
-the exact 4Pi counterpart of framewise_int.FramewiseIntNet (PSF-free, 3-map decomposition y = bg + own + others + noise).
+"""4Pi 3-map intensity estimator (IntensityEstimator4Pi, arch 'intensity_estim_4pi', T = 6 frames, C = 4 native channels, d = 3):
+the exact 4Pi counterpart of intensity_estim.IntensityEstimator (PSF-free, 3-map decomposition y = bg + own + others + noise).
 
 1. Native unwarped 4-channel frames img [B, T, C, H, W] (no interpolation blur on raw Poisson pixels) + frozen 4Pi DetectorNet shared
    per-frame features Sf [B, T, C_s, H, W] (ch0 coords). A shared 1 x 1 conv reduces Sf -> cs channels in ch0 coords, then warps to
@@ -18,7 +18,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from . import direct_int as DI
-from .framewise_int import gather_cl
+from .intensity_estim import gather_cl
 from .hybrid_int import UNet, decode_cov_head, matched_outputs, pixel_nll_from, pixel_var_from
 
 
@@ -63,8 +63,8 @@ def _expand_rn2(rn2, B, C, H, W, dev):
     return t.expand(B, C, H, W)
 
 
-class FramewiseIntNet4Pi(nn.Module):
-    arch = 'framewise_int_4pi'
+class IntensityEstimator4Pi(nn.Module):
+    arch = 'intensity_estim_4pi'
     wls_free = True
 
     def __init__(self, T=6, C=4, K=17, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=64, d=3,
@@ -272,7 +272,7 @@ class FramewiseIntNet4Pi(nn.Module):
 
 # ------------------------------------------------------------------------------------------------ training data & loss
 def prepare_4pi(S, A, sc, p_min, K=17, calibration=None):
-    """4Pi Sim4Pi scene -> batch dict for FramewiseIntNet4Pi (exact 4Pi counterpart of hybrid_int.prepare)."""
+    """4Pi Sim4Pi scene -> batch dict for IntensityEstimator4Pi (exact 4Pi counterpart of hybrid_int.prepare)."""
     from .templates import match_rows
     lab = S.labels(sc)
     frames_det = S.window_frames(sc)                                                      # [B, 6, H, W] registered sum
@@ -394,7 +394,7 @@ def pixel_nll_4pi(fd, v):
 
 
 def hybrid_loss_4pi(fd, ho, v, w, map_norm='sum'):
-    """Exact 4Pi counterpart of hybrid_int.hybrid_loss (without slope, which train_framewise_4pi schedules per bin)."""
+    """Exact 4Pi counterpart of hybrid_int.hybrid_loss (without slope, which train_intensity_estim_4pi schedules per bin)."""
     mt = map_terms_4pi(fd, ho, v, norm=map_norm)
     lp = pixel_nll_4pi(fd, v)
     o = matched_outputs_4pi(ho, v)

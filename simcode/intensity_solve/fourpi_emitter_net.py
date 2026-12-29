@@ -750,9 +750,9 @@ def build_fourpi_intensity_net(arch, wls_free=None, **kwargs):
         return FourPi24IntensityUNet(**kwargs)
     if arch == 'fourpi_3_unet':
         return FourPi3BasisIntensityUNet(**kwargs)
-    if arch == 'framewise_int_4pi':
-        from .framewise_int_4pi import FramewiseIntNet4Pi
-        return FramewiseIntNet4Pi(**kwargs)
+    if arch in ('intensity_estim_4pi', 'framewise_int_4pi'):
+        from .intensity_estim_4pi import IntensityEstimator4Pi
+        return IntensityEstimator4Pi(**kwargs)
     raise ValueError(f'unknown 4Pi intensity net arch {arch!r}')
 
 
@@ -770,7 +770,7 @@ def load_fourpi_intensity_net(weights, meta=None, dev='cuda', linear_readout=Fal
     # Backwards compat: legacy 'fourpi_intensity_unet' checkpoints without wls_free=True belong to FourPiIntensityUNet_WLS
     wls_free = bool(info.get('wls_free', False))
     model_kw = dict(info['model'])
-    if info['arch'] not in ('fourpi_resid_wls', 'framewise_int_4pi') and linear_readout:
+    if info['arch'] not in ('fourpi_resid_wls', 'intensity_estim_4pi', 'framewise_int_4pi') and linear_readout:
         model_kw['linear_readout'] = True
         model_kw['dxy_sigma_scale'] = float(dxy_sigma_scale)
     net = build_fourpi_intensity_net(info['arch'], wls_free=wls_free, **model_kw).to(dev).eval()

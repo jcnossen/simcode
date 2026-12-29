@@ -56,9 +56,11 @@ class WidefieldFront:
         mode = str(C.get('mode', 'physics'))
         if mode == 'emitter_net':
             raise ValueError("WidefieldFront intensity mode 'emitter_net' (FullEmitterIntNet) was removed on 2026-12-07; "
-                             "use 'intensity_unet', 'framewise_int', 'resid_wls', or 'physics'")
-        if mode not in ('physics', 'resid_wls', 'intensity_unet', 'framewise_int'):
-            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', 'intensity_unet', or 'framewise_int'")
+                             "use 'intensity_estim', 'intensity_unet', 'resid_wls', or 'physics'")
+        if mode == 'framewise_int':
+            mode = 'intensity_estim'
+        if mode not in ('physics', 'resid_wls', 'intensity_unet', 'intensity_estim'):
+            raise ValueError(f"WidefieldFront intensity mode {mode!r}: expected 'physics', 'resid_wls', 'intensity_unet', or 'intensity_estim'")
         self.cfg = dict(
             mode=mode,
             bg_poly=int(C.get('bg_poly', 1)),
@@ -81,7 +83,7 @@ class WidefieldFront:
         self.tmpl = None
         self.stats = dict(n_unconverged=0, n=0, n_lowp=0)
 
-        if mode == 'framewise_int':
+        if mode == 'intensity_estim':
             from simcode.intensity_solve.emitter_net import load_intensity_net
             self.int_net, self.int_meta = load_intensity_net(C['weights'], C.get('meta'), dev=dev)
         elif psf_path is not None:
@@ -103,16 +105,16 @@ class WidefieldFront:
                     self.tmpl = PI.PSFTemplate(psf_path, P=self.int_net.P, device=dev)
 
     def _detector_forward(self, frames, rn2=None):
-        """Run DetectorNet; for framewise_int also return shared per-frame U-Net features [B, T, C_s, H, W] from the same pass."""
+        """Run DetectorNet; for intensity_estim also return shared per-frame U-Net features [B, T, C_s, H, W] from the same pass."""
         rn2_arg = rn2 if getattr(self.net, 'use_rn', False) else None
-        if self.cfg['mode'] == 'framewise_int':
+        if self.cfg['mode'] == 'intensity_estim':
             out, sf = self.net.forward_with_features(frames, rn2_arg)
             return out, sf.detach()
         return self.net(frames, rn2_arg), None
 
     def _solve_intensities(self, frames, bgA, p_map, d, d_raw, rn2, S_feats=None):
         n = len(d['b']); dev = frames.device; T = frames.shape[1]
-        if self.cfg['mode'] == 'framewise_int':
+        if self.cfg['mode'] == 'intensity_estim':
             from simcode.intensity_solve import hybrid_int as HI
             B, _, H, W = frames.shape
             b = d['b'].long()
@@ -165,14 +167,14 @@ class WidefieldFront:
 
     @torch.no_grad()
     def intensities(self, frames, d, d_raw, ctx):
-        """Per-frame intensity read-out (0-param WLS, ResidWLSNet, IntensityUNet, or FramewiseIntNet)."""
+        """Per-frame intensity read-out (0-param WLS, ResidWLSNet, IntensityUNet, or IntensityEstimator)."""
         if self.C is None and self.int_net is None:
             raise NotImplementedError('WidefieldFront requires calib (or int_cfg with psf) unless intensities() is overridden')
         bgA = (ctx.get('bgA') if ctx.get('bgA') is not None else ctx.pop('_bgA', None)) if isinstance(ctx, dict) else None
         p_map = (ctx.get('p_map') if ctx.get('p_map') is not None else ctx.pop('_p_map', None)) if isinstance(ctx, dict) else None
         S_feats = (ctx.get('S_feats') if ctx.get('S_feats') is not None else ctx.pop('_S_feats', None)) if isinstance(ctx, dict) else None
         mode = self.cfg['mode']
-        if bgA is None or (mode == 'intensity_unet' and p_map is None) or (mode == 'framewise_int' and S_feats is None):
+        if bgA is None or (mode == 'intensity_unet' and p_map is None) or (mode == 'intensity_estim' and S_feats is None):
             out, sf = self._detector_forward(frames, ctx['rn2'] if isinstance(ctx, dict) else None)
             if bgA is None:
                 bgA = self._extract_bgA(out, frames)

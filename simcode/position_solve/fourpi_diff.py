@@ -1,5 +1,5 @@
 """Differentiable 4Pi production position solve (implicit function theorem at the converged optimum):
-exact 4Pi counterpart of position_solve/widefield_diff.py for Stage-2 fine-tuning of FramewiseIntNet4Pi.
+exact 4Pi counterpart of position_solve/widefield_diff.py for Stage-2 fine-tuning of IntensityEstimator4Pi.
 
 For each candidate emitter, the production solver FourPiSolve.solve_flat finds the optimum theta* = (x, y, z, F [, t_on, t_off])
 minimizing the nonlinear least-squares cost:

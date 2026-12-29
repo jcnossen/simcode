@@ -241,7 +241,10 @@ def main(argv=None):
         if tb is not None and (step + 1) % 100 == 0:
             tb.train(step + 1, float(np.mean(run[-100:])), opt.param_groups[0]['lr'])
         if (step + 1) % cfg['log_every'] == 0:
-            v, ic = validate(step + 1, (step + 1) % cfg['tb_image_every'] == 0, (step + 1) % cfg['tb_crlb_every'] == 0)
+            img_every = int(cfg.get('tb_image_every') or 0)
+            crlb_every = int(cfg.get('tb_crlb_every') or 0)
+            v, ic = validate(step + 1, img_every > 0 and (step + 1) % img_every == 0,
+                             crlb_every > 0 and (step + 1) % crlb_every == 0)
             emit(dict(step=step + 1, train_loss=float(np.mean(run)), validation_loss=v, lr=opt.param_groups[0]['lr'],
                       s_per_step=(time.time() - t0) / len(run), **stream.log(len(run)), **({'int_crlb': ic} if ic else {})))
             run, t0 = [], time.time()

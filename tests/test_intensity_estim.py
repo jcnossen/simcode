@@ -1,4 +1,4 @@
-"""CPU unit tests of the framewise 3-map intensity estimator (simcode.intensity_solve.framewise_int & train_framewise):
+"""CPU unit tests of the 3-map intensity estimator (simcode.intensity_solve.intensity_estim & train_intensity_estim):
 gather_cl matches direct_int.gather_patches (values, valid mask, and backward), forward + checkpointed chunked backward
 with gradients to all stages, zero-detection handling, and persistent pre_rms / ctl_frozen buffer state across reload."""
 import math
@@ -8,10 +8,10 @@ import pytest
 import torch
 
 from simcode.intensity_solve import direct_int as DI
-from simcode.intensity_solve import framewise_int as FI
+from simcode.intensity_solve import intensity_estim as FI
 from simcode.intensity_solve import hybrid_int as HI
 from simcode.intensity_solve import isolated_crlb as ISO
-from simcode.intensity_solve import train_framewise as TF
+from simcode.intensity_solve import train_intensity_estim as TF
 
 
 def _batch(B=2, T=6, H=32, W=32, n=8, K=13, cin_det=8, seed=0):
@@ -65,7 +65,7 @@ def test_gather_cl_matches_gather_patches_forward_and_backward():
 def test_framewise_forward_checkpointed_backward_and_empty_batch():
     torch.manual_seed(1)
     v = _batch(cin_det=8)
-    net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
+    net = FI.IntensityEstimator(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
                              cov_hidden=16, chunk=3, dil=2)
     torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
     net.train()
@@ -85,15 +85,15 @@ def test_framewise_forward_checkpointed_backward_and_empty_batch():
 
 
 def test_framewise_pre_rms_buffer_persists_across_state_dict_reload():
-    net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    net = FI.IntensityEstimator(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
     assert math.isnan(float(net.pre_rms)) and float(net.ctl_frozen) == 0.0
     net.pre_rms.fill_(0.42)
     net.ctl_frozen.fill_(1.0)
-    net2 = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    net2 = FI.IntensityEstimator(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
     net2.load_state_dict(net.state_dict())
     assert abs(float(net2.pre_rms) - 0.42) < 1e-6 and float(net2.ctl_frozen) == 1.0
     # step_loss handles len(ie) == 0 cleanly (no DDP deadlock path)
-    task = TF.FramewiseIntensityTask()
+    task = TF.IntensityEstimatorTask()
     cfg = dict(TF.DEFAULTS, w_slope=0.8, slope_start=0, slope_ramp=10, slope_min_count=1)
     task.cfg = cfg; task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
     task.w = dict(slope=0.0, ratio=0.0)
@@ -104,7 +104,7 @@ def test_framewise_pre_rms_buffer_persists_across_state_dict_reload():
 
 
 def test_framewise_stage2_widefield_diff_step_and_grad():
-    """Stage-2 production-solve fine-tuning (widefield_diff) produces finite loss and gradients into FramewiseIntNet."""
+    """Stage-2 production-solve fine-tuning (widefield_diff) produces finite loss and gradients into IntensityEstimator."""
     torch.manual_seed(3)
     v = _batch(n=6, cin_det=8)
     k = 2*math.pi/2.6
@@ -113,10 +113,10 @@ def test_framewise_stage2_widefield_diff_step_and_grad():
     pt1 = torch.stack([k*torch.cos(ang), k*torch.sin(ang), ph, torch.full((6,), 0.9), torch.full((6,), 1/6)], -1)
     v['pt'] = pt1[None].expand(len(v['ie']), 6, 5).clone()
     v['step'] = 0
-    net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
+    net = FI.IntensityEstimator(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
                              cov_hidden=16, chunk=3, dil=2)
     torch.nn.init.normal_(net.cov[-1].weight, std=1e-3)
-    task = TF.FramewiseIntensityTask()
+    task = TF.IntensityEstimatorTask()
     cfg = dict(TF.DEFAULTS, stage='solve', w_slope=0.0, w_anchor=0.5, solve_cmult=0.1, solve_polish=2, max_solve=4)
     task.cfg = cfg; task.stage = 'solve'
     task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
@@ -192,9 +192,9 @@ def test_isolated_mixed_loss_and_gradient():
         pt[:, :, 3], pt[:, :, 4] = .9, 1/6
         v['pt'] = pt
     iso['var'] = torch.tensor([[.003, .005]])
-    net = FI.FramewiseIntNet(K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    net = FI.IntensityEstimator(K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
     cfg = dict(TF.DEFAULTS, stage='solve', iso_fraction=.2, iso_weight=1.5, solve_kin='none', w_slope=0.)
-    task = TF.FramewiseIntensityTask()
+    task = TF.IntensityEstimatorTask()
     task.cfg, task.stage = cfg, 'solve'
     task.slope_cfg = dict(bins=DI.SLOPE_BINS, min_count=1, norm='est', floor=0.1, ratio=False)
     task.w = dict(slope=0., ratio=0.)
@@ -223,14 +223,20 @@ def test_widefield_front_framewise_int(tmp_path):
     torch.save(det_net.state_dict(), tmp_path / 'detector.pt')
     (tmp_path / 'detector.json').write_text(json.dumps(dict(stage='base', model=det_kw)))
 
-    int_net = FI.FramewiseIntNet(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
+    int_net = FI.IntensityEstimator(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, own_mode='free', bf16=False,
                                  cov_hidden=16, chunk=8, dil=2).eval()
     torch.nn.init.normal_(int_net.cov[-1].weight, std=1e-2)
-    torch.save(int_net.state_dict(), tmp_path / 'framewise_int.pt')
-    (tmp_path / 'framewise_int.json').write_text(json.dumps(dict(arch='framewise_int', model=int_net.kwargs())))
-    (tmp_path / 'int.json').write_text(json.dumps(dict(mode='framewise_int', weights='framewise_int.pt', meta='framewise_int.json')))
+    torch.save(int_net.state_dict(), tmp_path / 'intensity_estim.pt')
+    (tmp_path / 'intensity_estim.json').write_text(json.dumps(dict(arch='intensity_estim', model=int_net.kwargs())))
+    (tmp_path / 'int.json').write_text(json.dumps(dict(mode='intensity_estim', weights='intensity_estim.pt', meta='intensity_estim.json')))
+    (tmp_path / 'int_legacy.json').write_text(json.dumps(dict(mode='framewise_int', weights='intensity_estim.pt', meta='intensity_estim.json')))
 
     front = WidefieldFront(tmp_path / 'detector.pt', int_cfg=tmp_path / 'int.json', dev='cpu')
+    front_legacy = WidefieldFront(tmp_path / 'detector.pt', int_cfg=tmp_path / 'int_legacy.json', dev='cpu')
+    assert front.cfg['mode'] == 'intensity_estim' and front_legacy.cfg['mode'] == 'intensity_estim'
+    from simcode.intensity_solve.train_intensity_estim import IntensityEstimatorTask
+    from simcode.intensity_solve.train_intensity_estim_4pi import IntensityEstimator4PiTask
+    assert IntensityEstimatorTask.weight_stem == 'intensity_estim' and IntensityEstimator4PiTask.weight_stem == 'intensity_estim_4pi'
     x = torch.rand(2, 6, 24, 24) * 50.0 + 10.0
     with torch.no_grad():
         out_f, sf = front._detector_forward(x)
@@ -265,8 +271,8 @@ def test_framewise_int_cov_pool_per_frame_and_compat(tmp_path):
 
     a4 = dict(T=6, K=25, cin_det=24, cs=24, ch=(24, 48, 80), cf=32, hc=32, d=2, own_mode='free',
               A_floor=50., bf16=False, cov_hidden=128, chunk=256, dil=1, diag_cov=False, red_blocks=1, m_ch=48)
-    net_base = FI.FramewiseIntNet(**a4)
-    net_pf = FI.FramewiseIntNet(**a4, cov_pool='per_frame')
+    net_base = FI.IntensityEstimator(**a4)
+    net_pf = FI.IntensityEstimator(**a4, cov_pool='per_frame')
 
     assert 'cov_pool' not in net_base.kwargs()
     assert net_pf.kwargs()['cov_pool'] == 'per_frame'
@@ -279,8 +285,8 @@ def test_framewise_int_cov_pool_per_frame_and_compat(tmp_path):
     # Forward + backward + empty detections + checkpoint round-trip + legacy compat (no cov_pool key in JSON)
     v = _batch(n=4)
     small = dict(T=6, K=13, cin_det=8, cs=4, ch=(8, 16, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
-    m_base = FI.FramewiseIntNet(**small)
-    m_pf = FI.FramewiseIntNet(**small, cov_pool='per_frame')
+    m_base = FI.IntensityEstimator(**small)
+    m_pf = FI.IntensityEstimator(**small, cov_pool='per_frame')
     fd, ho = m_pf(v['frames'], v['rn2'], v['det'], v['S'])
     assert ho['I'].shape == (4, 6, 1) and ho['L'].shape == (4, 6, 6)
     assert torch.isfinite(ho['I']).all() and torch.isfinite(ho['L']).all()

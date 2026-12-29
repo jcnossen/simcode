@@ -334,15 +334,15 @@ def test_solve_flat_accepts_k2_and_builds_all_angle_tables():
 
 def test_load_fourpi_framewise_ignores_linear_readout_and_front_rejects_emitter_net(tmp_path):
     import pytest
-    from simcode.intensity_solve.framewise_int_4pi import FramewiseIntNet4Pi
+    from simcode.intensity_solve.intensity_estim_4pi import IntensityEstimator4Pi
     from simcode.intensity_solve.emitter_net import save_intensity_net
     from simcode.intensity_solve.fourpi_emitter_net import load_fourpi_intensity_net
 
-    net = FramewiseIntNet4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
-    p = tmp_path / 'fw4.pt'
-    save_intensity_net(p, net, dict(arch='framewise_int_4pi', wls_free=True, model=net.kwargs()))
+    net = IntensityEstimator4Pi(T=6, C=4, K=11, cin_det=8, cs=4, ch=(8, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    p = tmp_path / 'intensity_estim_4pi.pt'
+    save_intensity_net(p, net, dict(arch='intensity_estim_4pi', wls_free=True, model=net.kwargs()))
     loaded, info = load_fourpi_intensity_net(p, dev='cpu', linear_readout=True, dxy_sigma_scale=15.0)
-    assert info['arch'] == 'framewise_int_4pi' and isinstance(loaded, FramewiseIntNet4Pi)
+    assert info['arch'] == 'intensity_estim_4pi' and isinstance(loaded, IntensityEstimator4Pi)
 
     # WidefieldFront must cleanly reject removed mode='emitter_net'
     from simcode.processing.front import WidefieldFront
@@ -364,8 +364,8 @@ def test_load_fourpi_framewise_ignores_linear_readout_and_front_rejects_emitter_
 
 def test_shared_3map_and_ift_helpers():
     from simcode.intensity_solve.hybrid_int import decode_cov_head, pixel_var_from, pixel_nll_from
-    from simcode.intensity_solve.framewise_int_4pi import FramewiseIntNet4Pi
-    from simcode.intensity_solve.train_framewise import step_slow_slope_controller, update_slope_freeze
+    from simcode.intensity_solve.intensity_estim_4pi import IntensityEstimator4Pi
+    from simcode.intensity_solve.train_intensity_estim import step_slow_slope_controller, update_slope_freeze
     from simcode.position_solve.widefield_diff import jacobi_damped_solve
 
     torch.manual_seed(11)
@@ -395,7 +395,7 @@ def test_shared_3map_and_ift_helpers():
     assert torch.allclose(stp, torch.tensor([[2.0, 0.0, 2.0]], dtype=torch.float64), atol=1e-10)
 
     # Slow slope controller + freeze rule
-    net = FramewiseIntNet4Pi(T=6, C=4, K=9, cin_det=8, cs=4, ch=(8, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
+    net = IntensityEstimator4Pi(T=6, C=4, K=9, cin_det=8, cs=4, ch=(8, 16), cf=8, hc=8, bf16=False, cov_hidden=16)
     cfg = dict(w_slope=0.8, slope_start=10, slope_ramp=10, slope_mode='slow', slope_ema_beta=0.5,
                slope_every=1, slope_gain=0.1, slope_tol=0.02, slope_lam_min=0.2, slope_lam_max=5.0,
                freeze_lt02=0.05, freeze_rms_rise=0.15)

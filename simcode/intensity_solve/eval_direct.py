@@ -280,7 +280,7 @@ class HybridModel:
 
 
 class FramewiseModel(HybridModel):
-    """the framewise 3-map estimator (framewise_int): hybrid_int.prepare with the detector's per-frame features"""
+    """the 3-map intensity estimator (intensity_estim): hybrid_int.prepare with the detector's per-frame features"""
     def run(self, ctx):
         from . import hybrid_int as HI
         u = HI.prepare(ctx['S'], ctx['A'], ctx['sc'], ctx['p'], self.net.K, ctx['cal'], feats=True)
@@ -552,7 +552,7 @@ def production_md(P, a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | hybrid_int | framewise_int | intensity_unet | fourpi')
+    ap.add_argument('--models', nargs='+', required=True, help='name=kind:weights, kind in direct_int | hybrid_int | intensity_estim | intensity_unet | fourpi')
     ap.add_argument('--base'); ap.add_argument('--live'); ap.add_argument('--sigma_scale'); ap.add_argument('--calib')
     ap.add_argument('--batches', type=int, default=32); ap.add_argument('--batch', type=int, default=16)
     ap.add_argument('--size', type=int, default=64); ap.add_argument('--label_min', type=float)
@@ -573,7 +573,7 @@ def main(argv=None):
         kind, path = rest.split(':', 1)
         specs.append((name, kind, path))
     dmeta = next((json.loads(Path(p).with_suffix('.json').read_text()) for _, k, p in specs
-                  if k in ('direct_int', 'hybrid_int', 'framewise_int')), {})
+                  if k in ('direct_int', 'hybrid_int', 'intensity_estim', 'framewise_int')), {})
     base = a.base or dmeta.get('base'); live = a.live or dmeta.get('live')
     sscale = a.sigma_scale if a.sigma_scale is not None else dmeta.get('sigma_scale')
     if not (base and live):
@@ -593,7 +593,7 @@ def main(argv=None):
             models.append((name, DirectModel(path, dev)))
         elif kind == 'hybrid_int':
             models.append((name, HybridModel(path, dev)))
-        elif kind == 'framewise_int':
+        elif kind in ('intensity_estim', 'framewise_int'):
             models.append((name, FramewiseModel(path, dev)))
         elif kind == 'intensity_unet':
             models.append((name, UNetModel(path, dev, calib)))

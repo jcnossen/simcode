@@ -306,8 +306,8 @@ def simulate_4pi(sim, size, N, cfg, generator, delta_rng=(-16.0, -8.0), delta_de
 
 @torch.no_grad()
 def prepare_4pi(S, size, detector, calibration, cfg, seed, n, validation=False):
-    """Build an isolated 4Pi batch matching FramewiseIntNet4Pi and _solve_4pi_batch interfaces."""
-    from .framewise_int_4pi import splat_map_4pi
+    """Build an isolated 4Pi batch matching IntensityEstimator4Pi and _solve_4pi_batch interfaces."""
+    from .intensity_estim_4pi import splat_map_4pi
     sim = S.sim
     dev = sim.dev
     C = sim.C
@@ -370,7 +370,7 @@ def prepare_4pi(S, size, detector, calibration, cfg, seed, n, validation=False):
 
 
 def mixed_forward_4pi(net, dense, iso):
-    """One DDP forward for FramewiseIntNet4Pi, keeping dense and isolated outputs separate."""
+    """One DDP forward for IntensityEstimator4Pi, keeping dense and isolated outputs separate."""
     nb = len(dense['img'])
     nd = len(dense['det']['b'])
     det = {k: torch.cat((v, iso['det'][k] + nb if k == 'b' else iso['det'][k]))
@@ -384,7 +384,7 @@ def mixed_forward_4pi(net, dense, iso):
 
 def errors_4pi(ho, v, sv_bank, cfg, training):
     """Untrimmed 3D squared errors (dx^2, dy^2, dz^2) on matched isolated 4Pi rows."""
-    from .train_framewise_4pi import _solve_4pi_batch
+    from .train_intensity_estim_4pi import _solve_4pi_batch
     ie = v['ie']
     if not len(ie):
         return ho['I'][:0, :3, 0]

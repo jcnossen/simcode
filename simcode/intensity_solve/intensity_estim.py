@@ -40,8 +40,8 @@ def gather_cl(field, b, ctr, K):
     return fl[idx].permute(0, 3, 1, 2), valid
 
 
-class FramewiseIntNet(nn.Module):
-    arch = 'framewise_int'
+class IntensityEstimator(nn.Module):
+    arch = 'intensity_estim'
 
     def __init__(self, T=6, K=41, cin_det=24, cs=16, ch=(48, 96, 160), cf=32, hc=32, d=2, own_mode='free', A_floor=50., bf16=True,
                  cov_hidden=128, chunk=256, dil=1, diag_cov=False, red_blocks=0, m_ch=32, cov_pool='mean'):
@@ -86,7 +86,7 @@ class FramewiseIntNet(nn.Module):
         nn.init.zeros_(self.cov[-1].weight); nn.init.zeros_(self.cov[-1].bias)
         self.register_buffer('tril', torch.tril_indices(T, T, -1), persistent=False)
         nb = len(DI.SLOPE_BINS)
-        # slow slope controller state (persistent; train_framewise): per true-photon bin the multiplier and the EMA of the slope;
+        # slow slope controller state (persistent; train_intensity_estim): per true-photon bin the multiplier and the EMA of the slope;
         # ctl_frozen = 1 once the safety rule froze the multipliers; pre_rms = pre-slope sum_rel_rmse baseline (persists across resume)
         self.register_buffer('slope_lambda', torch.zeros(nb)); self.register_buffer('slope_ema', torch.full((nb,), float('nan')))
         self.register_buffer('ctl_frozen', torch.zeros(())); self.register_buffer('pre_rms', torch.full((), float('nan')))

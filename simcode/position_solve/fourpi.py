@@ -110,7 +110,7 @@ class FourPiSolve:
             self.K = 3
             self.wins = (('inc', 0.0),) * 3
             self.build_k3_tables(tau=tau, ridge=ridge)
-        elif arch == 'framewise_int_4pi':
+        elif arch in ('intensity_estim_4pi', 'framewise_int_4pi'):
             self.K = 1
             self.wins = (('flat', 0.0),)
             self.build_flat_tables()
@@ -216,7 +216,7 @@ class FourPiSolve:
 
     def build_flat_tables(self, xr=2.0, hx=0.2, zr=None, hz=0.005, chunk=4096):
         """Tabulate K=1 flat-sum (w = 1 over the spline support) [inc, coh*cr, coh*ci] and PSF gradients per angle LUT
-        for FramewiseIntNet4Pi (whose I[t, c] = sum_{px} own[t, c, px] is the total rendered photons per frame & channel)."""
+        for IntensityEstimator4Pi (whose I[t, c] = sum_{px} own[t, c, px] is the total rendered photons per frame & channel)."""
         coh = self._build_angle_tables(1, lambda _lut, _pc, _v, ev: ev.sum(-1)[..., None],
                                        xr=xr, hx=hx, zr=zr, hz=hz, chunk=chunk)
         self._flat_meta = dict(coh=coh)
@@ -774,7 +774,7 @@ class FourPiSolve:
     def solve_flat(self, o, Phi0, doff, m, psi, mode='on', iters=20, Lam=0.257,
                    zstarts=(-0.5, 0.0, 0.5), prior_w=1.0, fit_phi=False, phistarts=None, kin0=None,
                    active_set=True, k2=None):
-        """Fast K=1 flat-sum LUT solver for FramewiseIntNet4Pi (total per-(frame, channel) photons + 24x24 L + 24x3 C)."""
+        """Fast K=1 flat-sum LUT solver for IntensityEstimator4Pi (total per-(frame, channel) photons + 24x24 L + 24x3 C)."""
         if getattr(self, 'tabs_angle', None) is None or getattr(self, '_flat_meta', None) is None or getattr(self, 'K', None) != 1:
             self.build_flat_tables()
         o_lut = {k: v for k, v in o.items() if k not in ('W', 'p0')}

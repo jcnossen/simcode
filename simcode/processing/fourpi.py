@@ -104,8 +104,8 @@ def context(c, device=None):
         int_net, int_meta = load_fourpi_intensity_net(
             f['intensity_net'], dev=d, linear_readout=lin_ro, dxy_sigma_scale=dxy_sc,
         )
-        if getattr(int_net, 'arch', '') == 'framewise_int_4pi' and A.window == 4 * T:
-            raise ValueError(f"{c['name']}: framewise_int_4pi requires a summed-channel DetectorNet (window={T}), got stacked window={A.window}")
+        if getattr(int_net, 'arch', '') in ('intensity_estim_4pi', 'framewise_int_4pi') and A.window == 4 * T:
+            raise ValueError(f"{c['name']}: intensity_estim_4pi requires a summed-channel DetectorNet (window={T}), got stacked window={A.window}")
         if torch.cuda.is_available() and str(d).startswith('cuda'):
             int_net = int_net.to(memory_format=torch.channels_last)
         mode_tag = 'WLS-free' if getattr(int_net, 'wls_free', False) else 'WLS'
@@ -187,7 +187,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
     d = ctx.get('dev', dev)
     int_net = ctx.get('int_net')
     wls_free = bool(int_net is not None and getattr(int_net, 'wls_free', False))
-    is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
+    is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') in ('intensity_estim_4pi', 'framewise_int_4pi'))
     field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
     sv = ctx['sv']
     P, XLIM, H, W, C = fr.P, fr.xlim, fr.H, fr.W, fr.C
@@ -240,7 +240,7 @@ def _stage_a_chunk(raw, a0, fr, ctx, a, grids=None, on_host_consumed=None):
                        p=r['p'].float(), N=r['N'].float(), sx=r['sx'].float(), sy=r['sy'].float(), sz=r['sz'].float())
             dd = nn_dist(b, cx, cy)
             if is_fw4:
-                from simcode.intensity_solve.framewise_int_4pi import splat_map_4pi
+                from simcode.intensity_solve.intensity_estim_4pi import splat_map_4pi
                 if grids is None:
                     grids = fr.native_grids()
                 pre = (det['p'] >= a.p_min) & (cx >= XLIM[0]) & (cx < XLIM[1]) & (cy >= h + 1) & (cy < H - h - 1)
@@ -368,7 +368,7 @@ def _run_solver(sv, int_net, a, wls_free, oo, *args, **kw):
             polish_iters = int(getattr(a, 'polish_iters', 3))
             return sv.solve_k3(oo, *args, polish_iters=polish_iters, tau=getattr(int_net, 'tau', 0.003),
                                ridge=getattr(int_net, 'ridge', 1e-6), **kw)
-        if getattr(int_net, 'arch', '') == 'framewise_int_4pi':
+        if getattr(int_net, 'arch', '') in ('intensity_estim_4pi', 'framewise_int_4pi'):
             return sv.solve_flat(oo, *args, **kw)
         wcan_tau = getattr(int_net, 'tau', 0.003)
         wcan_ridge = getattr(int_net, 'ridge', 1e-6)
@@ -486,7 +486,7 @@ def process_file(rd, fr, ctx, a, fi, nfr):
     plan = [(a0, min(a0 + a.chunk, nfr)) for a0 in range(0, nfr, a.chunk)]
     pf = Prefetch(rd, plan)
     field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
-    is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
+    is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') in ('intensity_estim_4pi', 'framewise_int_4pi'))
     keys = _stage_a_keys(wls_free, field, is_fw4=is_fw4)
     tmp_dir = os.environ.get('FOURPI_TMP_DIR') or getattr(a, 'tmp_dir', None)
     disk_keys = ('Wq', 'img', 'bt', 'Wp') if (tmp_dir and not wls_free) else ()
@@ -658,7 +658,7 @@ def _gpu_worker(worker_id, gpu_id, c, task_q, res_q, free_slots_q, ctrl_q):
         int_net = ctx.get('int_net')
         J = ctx['J']
         wls_free = bool(int_net is not None and getattr(int_net, 'wls_free', False))
-        is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') == 'framewise_int_4pi')
+        is_fw4 = bool(int_net is not None and getattr(int_net, 'arch', '') in ('intensity_estim_4pi', 'framewise_int_4pi'))
         field = (not wls_free) and (getattr(J, 'solve_mode', 'local') == 'field')
         K_out = ctx['sv'].K if wls_free else J.K
         res_q.put(('init_ok', worker_id, dict(wls_free=wls_free, is_fw4=is_fw4, field=field, K=K_out, px_nm=ctx['px_nm'])))
